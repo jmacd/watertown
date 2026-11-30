@@ -261,6 +261,7 @@ fn scan_temporal_bounds_detailed(
     let mut skipped: u64 = 0;
     let mut saw_empty_envelope = false;
     let mut offset = 0usize;
+    let otlp_time = field == "timeUnixNano" && unit == TimestampUnit::Nanoseconds;
 
     // Split on bytes rather than a lossy string so offsets stay exact even
     // when invalid UTF-8 is replaced.
@@ -287,13 +288,9 @@ fn scan_temporal_bounds_detailed(
             }
         };
         let mut line_acc: Option<(i64, i64)> = None;
-        let otlp_metrics = field == "timeUnixNano"
-            && unit == TimestampUnit::Nanoseconds
-            && value
-                .as_object()
-                .is_some_and(|obj| obj.len() == 1 && obj.contains_key("resourceMetrics"));
-        let complete = fold_timestamps(&value, field, unit, otlp_metrics, &mut line_acc);
-        if otlp_metrics
+        let complete = (!otlp_time || crate::format::oteljson::valid_metric_point_times(&value))
+            && fold_timestamps(&value, field, unit, &mut line_acc);
+        if otlp_time
             && complete
             && line_acc.is_none()
             && crate::format::oteljson::is_empty_metrics_request(&value)
@@ -345,7 +342,6 @@ fn fold_timestamps(
     value: &Value,
     field: &str,
     unit: TimestampUnit,
-    otlp_metrics: bool,
     acc: &mut Option<(i64, i64)>,
 ) -> bool {
     match value {
@@ -359,26 +355,13 @@ fn fold_timestamps(
                         Some((lo, hi)) => (lo.min(lower), hi.max(upper)),
                         None => (lower, upper),
                     });
-                } else {
-                    // A valid sibling or exemplar must not hide an untimed point.
-                    if otlp_metrics
-                        && key == "dataPoints"
-                        && child.as_array().is_none_or(|points| {
-                            !points.iter().all(crate::format::oteljson::valid_point_time)
-                        })
-                    {
-                        return false;
-                    }
-                    if !fold_timestamps(child, field, unit, otlp_metrics, acc) {
-                        return false;
-                    }
+                } else if !fold_timestamps(child, field, unit, acc) {
+                    return false;
                 }
             }
             true
         }
-        Value::Array(items) => items
-            .iter()
-            .all(|v| fold_timestamps(v, field, unit, otlp_metrics, acc)),
+        Value::Array(items) => items.iter().all(|v| fold_timestamps(v, field, unit, acc)),
         _ => true,
     }
 }
@@ -1934,6 +1917,56 @@ mod tests {
                     offset: prefix.len()
                 }),
                 "{bad}",
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_extensions_do_not_hide_an_untimed_point() {
+        for kind in [
+            "gauge",
+            "sum",
+            "histogram",
+            "exponentialHistogram",
+            "summary",
+        ] {
+            let record = serde_json::json!({
+                "producer": "station",
+                "resourceMetrics": [{"scopeMetrics": [{"metrics": [{
+                    (kind): {"dataPoints": [
+                        {"timeUnixNano": "1000"},
+                        {"exemplars": [{"timeUnixNano": "2000"}]}
+                    ]}
+                }]}]}]
+            });
+            assert_eq!(
+                scan_temporal_bounds_detailed(
+                    record.to_string().as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds
+                ),
+                Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 }),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_data_points_keys_do_not_require_point_timestamps() {
+        for record in [
+            serde_json::json!({"resourceMetrics": {"timeUnixNano": "1001", "dataPoints": [7]}}),
+            serde_json::json!({"resourceMetrics": [{"scopeMetrics": [{
+                "scope": {"name": "modbus", "extra": {"dataPoints": [7]}},
+                "metrics": [{"gauge": {"dataPoints": [{"timeUnixNano": "1001", "asDouble": 7}]}}]
+            }]}]}),
+        ] {
+            assert_eq!(
+                scan_temporal_bounds_detailed(
+                    record.to_string().as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds
+                ),
+                Ok(TemporalCoverage::Bounded(1, 2))
             );
         }
     }

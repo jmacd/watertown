@@ -50,7 +50,9 @@ warnings still apply.
 
 With `timeUnixNano` in nanoseconds, a `resourceMetrics` envelope can legitimately
 contain zero data points. Actual OTLP points require their own nonnegative
-integer nanosecond timestamp representable by the `oteljson` reader.
+integer nanosecond timestamp representable by the `oteljson` reader, even
+when the request includes extra top-level fields. This check applies to
+`dataPoints` in OTLP metric payloads, not to unrelated JSON keys of that name.
 Ingest stores the empty envelope's original bytes and advances the
 offset immediately, even if it is the entire append or the last record before
 rotation. In a mixed append, only the points contribute to the time range.

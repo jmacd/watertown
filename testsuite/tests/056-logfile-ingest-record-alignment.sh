@@ -203,4 +203,18 @@ check_contains /tmp/056-opaque-log.txt \
   "storing null bounds without an extractor is logged, not silent" \
   'null event-time bounds'
 
+# An exporter extension is ignored by the OTLP decoder. It must not bypass
+# timestamp validation for a real point next to a correctly timed sibling.
+cat >> /var/log/torn/well.json <<'EOF'
+{"producer":"station","resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"well","gauge":{"dataPoints":[{"timeUnixNano":"1784088000000000000","asDouble":1},{"asDouble":7}]}}]}]}]}
+EOF
+RUN_RC=0
+pond run /system/run/10-well > /tmp/056-untimed-point-log 2>&1 || RUN_RC=$?
+check "[ '$RUN_RC' -ne 0 ]" "an untimed OTLP point rejects the append even with an extra root field"
+check_contains /tmp/056-untimed-point-log \
+  "the diagnostic identifies the offending record in the active file" \
+  "byte offset $(wc -c < /tmp/056-resumed | tr -d ' ')"
+pond cat /ingest/well.json > /tmp/056-after-rejection
+check "cmp /tmp/056-resumed /tmp/056-after-rejection" "a rejected point does not advance the stored bytes"
+
 check_finish

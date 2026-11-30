@@ -51,8 +51,40 @@ pub(crate) fn is_empty_metrics_request(record: &Value) -> bool {
     empty_point_lists(record).is_some() && ExportMetricsServiceRequest::deserialize(record).is_ok()
 }
 
+fn payload_metadata(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "gauge" | "summary" => Some(&[]),
+        "histogram" | "exponentialHistogram" => Some(&["aggregationTemporality"]),
+        "sum" => Some(&["aggregationTemporality", "isMonotonic"]),
+        _ => None,
+    }
+}
+
+/// Check the wire points before protobuf defaults a missing time to zero.
+/// Only collections on the OTLP metric path are point lists.
+pub(crate) fn valid_metric_point_times(record: &Value) -> bool {
+    fn members<'a>(parent: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+        parent
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    }
+    members(record, "resourceMetrics")
+        .flat_map(|resource| members(resource, "scopeMetrics"))
+        .flat_map(|scope| members(scope, "metrics"))
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter(|(kind, _)| payload_metadata(kind).is_some())
+        .filter_map(|(_, payload)| payload.get("dataPoints"))
+        .all(|list| {
+            list.as_array()
+                .is_some_and(|points| points.iter().all(valid_point_time))
+        })
+}
+
 /// OTLP's uint64 nanoseconds must fit the reader's signed Arrow timestamp.
-pub(crate) fn valid_point_time(point: &Value) -> bool {
+fn valid_point_time(point: &Value) -> bool {
     let time = match point.get("timeUnixNano") {
         Some(Value::String(s)) => s.parse::<u64>().ok(),
         Some(Value::Number(n)) => n.as_u64(),
@@ -81,12 +113,7 @@ fn empty_point_lists(record: &Value) -> Option<()> {
                     !matches!(k.as_str(), "name" | "description" | "unit" | "metadata")
                 });
                 let (kind, payload) = payloads.next()?;
-                let extra: &[&str] = match kind.as_str() {
-                    "gauge" | "summary" => &[],
-                    "histogram" | "exponentialHistogram" => &["aggregationTemporality"],
-                    "sum" => &["aggregationTemporality", "isMonotonic"],
-                    _ => return None,
-                };
+                let extra = payload_metadata(kind)?;
                 if payloads.next().is_some() {
                     return None;
                 }
