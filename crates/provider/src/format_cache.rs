@@ -173,7 +173,8 @@ pub async fn listing_table_from_cache_bounded(
     let live = LiveVersions::from_persistence(*node_id, versions.to_vec());
     node_sidecars(cache_dir, scheme, node_id)
         .cached_set(&live, |v| {
-            bounds.retains(version_max_event_time(v), v.version as i64)
+            !crate::format::oteljson::known_empty_version(scheme, v)
+                && bounds.retains(version_max_event_time(v), v.version as i64)
         })
         .table_provider()
         .await
@@ -227,7 +228,8 @@ pub fn glob_cached_set_bounded(
         let live = LiveVersions::from_persistence(*node_id, versions.clone());
         set.extend(
             node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
-                bounds.retains(version_max_event_time(v), v.version as i64)
+                !crate::format::oteljson::known_empty_version(scheme, v)
+                    && bounds.retains(version_max_event_time(v), v.version as i64)
             }),
         );
     }

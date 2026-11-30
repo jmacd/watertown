@@ -45,6 +45,11 @@ For format-backed inputs such as `csv://` and `jsonlogs://`, replacement files
 invalidates its previous aggregates; stored revisions are not extra observations.
 Append-only file series continue to contribute all live chunks.
 
+For rotating `oteljson` inputs, a replacement file containing only verified
+zero-point batches cannot supply metric names. When the same output partition
+also matches an archive with readings, schema discovery uses that archive
+until the active file has a metric-bearing version.
+
 ### Grouping dimensions
 
 Set `group_by: [site_id, page_uri]` to produce one row per time bucket and

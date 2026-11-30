@@ -124,6 +124,22 @@ UNBOUNDED_FULL=$(count_unbounded "$POND")
 check "[ '$UNBOUNDED_FULL' -eq 0 ]" \
   "still no unbounded version after the append (found $UNBOUNDED_FULL sentinels)"
 
+# Rotation before the next tick: the old file ends in a complete, undated
+# OTLP envelope, and the replacement file initially contains only that envelope.
+empty='{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}'
+printf '%s' "$empty" >> /var/log/torn/well.json
+mv /var/log/torn/well.json /var/log/torn/well.json.1
+printf '%s\n' "$empty" > /var/log/torn/well.json
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json.1 > /tmp/056-rotated
+pond cat /ingest/well.json > /tmp/056-empty-active
+check "cmp /tmp/056-rotated /var/log/torn/well.json.1" "rotation retains the final zero-point record"
+check "cmp /tmp/056-empty-active /var/log/torn/well.json" "even a new empty-only log advances immediately"
+record 1784084400 >> /var/log/torn/well.json
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json > /tmp/056-resumed
+check "cmp /tmp/056-resumed /var/log/torn/well.json" "subsequent readings resume at the exact offset"
+
 # ---- A field that does not match the data must fail loudly -----------------
 echo ""
 echo "--- A mismatched timestamp_field fails the run ---"

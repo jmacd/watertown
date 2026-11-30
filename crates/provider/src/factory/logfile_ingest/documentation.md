@@ -46,11 +46,21 @@ this mode, and numeric modes do not automatically interpret date strings.
 
 Active input is ingested only through its last complete newline-delimited
 record; an incomplete tail waits for a later append. Existing corrupt-line
-warnings still apply, and a temporal append with no usable timestamp fails
-rather than publishing an unbounded version.
+warnings still apply.
+
+With `timeUnixNano` in nanoseconds, a `resourceMetrics` envelope can legitimately
+contain zero data points. Actual OTLP points require their own nonnegative
+integer nanosecond timestamp representable by the `oteljson` reader.
+Ingest stores the empty envelope's original bytes and advances the
+offset immediately, even if it is the entire append or the last record before
+rotation. In a mixed append, only the points contribute to the time range.
+An append made up entirely of verified empty metric envelopes gets the logical
+attribute `watertown.oteljson.metric_points: "0"` instead of made-up timestamps.
+`oteljson` rollups have no buckets to update for that version. Raw reads and
+checksums still include it, and other formats do not assume it has zero rows.
 
 Syntactically broken JSON lines are skipped with a warning, because readers
-skip them too. A well-formed JSON record whose configured timestamp is missing
+skip them too. Otherwise, a well-formed JSON record whose configured timestamp is missing
 or unusable is different: readers return it, so the bounds would not cover it.
 The whole append is rejected, nothing is written, and the ingest offset does
 not advance. The error names the host file, the record's absolute byte offset,

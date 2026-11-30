@@ -53,7 +53,8 @@
 //! single pass.
 //!
 //! **Caveat -- schema inference shortcut:** The column schema is discovered from
-//! the lexicographically last matching file (the newest for timestamped names).
+//! the lexicographically last matching file (the newest for timestamped names),
+//! skipping proven zero-point OTLP files when another candidate is available.
 //! This works well when columns are only added over time (the newest file has
 //! the most complete schema).  If files have **incompatible schemas** (e.g.,
 //! columns renamed or removed), schema discovery may be incorrect.
@@ -825,16 +826,18 @@ impl TemporalReduceSqlFile {
         // Previously this went directly through as_queryable() on the raw file node, which
         // assumes Parquet format and fails for non-Parquet data files.
         let source_url = if self.source_path.contains(['*', '?', '[']) {
-            let source_files = self.resolve_source_files().await?;
-            let representative = source_files
-                .iter()
-                .max_by_key(|node_path| node_path.path.as_os_str())
-                .ok_or_else(|| {
-                    tinyfs::Error::Other(format!(
-                        "temporal-reduce source '{}' matched no files",
-                        self.pattern_url
-                    ))
-                })?;
+            let representative = schema_representative(
+                self.resolve_source_files().await?,
+                self.config.in_pattern.scheme(),
+                &self.context,
+            )
+            .await?
+            .ok_or_else(|| {
+                tinyfs::Error::Other(format!(
+                    "temporal-reduce source '{}' matched no files",
+                    self.pattern_url
+                ))
+            })?;
             self.source_url_for_path(&representative.path.to_string_lossy())
         } else {
             self.source_url()
@@ -2388,6 +2391,11 @@ impl TemporalReduceSqlFile {
             }
 
             for v in &versions {
+                // This append changes the byte stream, not the OTLP input rows.
+                // Leaving it out of the metric source map permits Plan::Reuse.
+                if crate::format::oteljson::known_empty_version(scheme, v) {
+                    continue;
+                }
                 let _ = discovered
                     .identities
                     .insert(source_version_key(&source_node_id, v), source_range(v));
@@ -3580,7 +3588,7 @@ impl TemporalReduceDirectory {
     }
 
     /// Discover source files using the in_pattern and generate output names using out_pattern
-    async fn discover_source_files(&self) -> TinyFSResult<Vec<(String, String)>> {
+    async fn discover_source_files(&self) -> TinyFSResult<Vec<(tinyfs::NodePath, String)>> {
         #[cfg(test)]
         {
             _ = self
@@ -3603,17 +3611,15 @@ impl TemporalReduceDirectory {
         match root.collect_matches(pattern).await {
             Ok(matches) => {
                 for (node_path, captured) in matches {
-                    let source_path = node_path.path.to_string_lossy().to_string();
-
                     // Generate output name using out_pattern and captured groups
                     let output_name =
                         self.substitute_pattern(&self.config.out_pattern, &captured)?;
                     log::debug!(
                         "TemporalReduceDirectory::discover_source_files - found match {} -> output {}",
-                        source_path,
+                        node_path.path.display(),
                         output_name
                     );
-                    source_files.push((source_path, output_name));
+                    source_files.push((node_path, output_name));
                 }
             }
             Err(e) => {
@@ -3647,23 +3653,6 @@ impl TemporalReduceDirectory {
         }
 
         Ok(result)
-    }
-
-    /// Get source node by path from discovered source files
-    async fn get_source_node_by_path(&self, source_path: &str) -> TinyFSResult<Node> {
-        // Use context.root() to respect effective_root for cross-pond imports
-        let root = self.context.root().await?;
-
-        let matches = root.collect_matches(source_path).await?;
-
-        if matches.is_empty() {
-            return Err(tinyfs::Error::NotFound(std::path::PathBuf::from(
-                "Source file not found",
-            )));
-        }
-
-        let (node_path, _) = matches.into_iter().next().expect("checked");
-        Ok(node_path.node)
     }
 
     /// Create a site directory node with consistent logic (eliminates duplication)
@@ -3733,31 +3722,22 @@ impl Directory for TemporalReduceDirectory {
         // Discover all source files first
         let source_files = self.discover_source_files().await?;
 
-        // Group source files by output_name, collecting all paths per output.
-        // The last path (lexicographically) is used as the representative for
-        // schema discovery.  For rotating log files with timestamps in the
-        // filename this picks the newest file, which has the most complete
-        // schema (columns are only ever added over time).
-        let mut sites: HashMap<String, Vec<String>> = HashMap::new();
-        for (source_path, output_name) in source_files {
-            sites.entry(output_name).or_default().push(source_path);
-        }
-
-        // Look for the requested site directory name
-        if let Some(source_paths) = sites.get(name) {
-            // Use the lexicographically last path as the schema representative.
-            // For timestamped filenames (casparwater-2022-*.json, ...-2025-*.json)
-            // this picks the newest file with the most complete schema.
-            let representative_path = source_paths.iter().max().unwrap_or(&source_paths[0]);
-
-            // Get the source node for this site (any representative file works)
-            let source_node = self.get_source_node_by_path(representative_path).await?;
+        let candidates: Vec<_> = source_files
+            .into_iter()
+            .filter_map(|(node, output)| (output == name).then_some(node))
+            .collect();
+        let multi_file = candidates.len() > 1;
+        if let Some(representative) =
+            schema_representative(candidates, self.config.in_pattern.scheme(), &self.context)
+                .await?
+        {
+            let representative_path = representative.path.to_string_lossy().into_owned();
 
             // Build the pattern URL.  When multiple source files map to the
             // same output name, use the original in_pattern glob so that
             // SqlDerivedFile expands and UNIONs all matching files.  When
             // there is a 1:1 mapping, use the concrete source URL.
-            let pattern_url = if source_paths.len() > 1 {
+            let pattern_url = if multi_file {
                 self.config.in_pattern.to_string()
             } else {
                 let scheme = self.config.in_pattern.full_scheme();
@@ -3771,8 +3751,8 @@ impl Directory for TemporalReduceDirectory {
             // Create the site directory using shared helper
             let node_ref = self.create_site_directory_node(
                 name.to_string(),
-                representative_path.clone(),
-                source_node,
+                representative_path,
+                representative.node,
                 pattern_url,
             );
 
@@ -3815,15 +3795,12 @@ impl Directory for TemporalReduceDirectory {
         // Discover all source files - fail fast on error
         let source_files = self.discover_source_files().await?;
 
-        // Group source files by output_name, collecting all paths per output
-        let mut sites: HashMap<String, Vec<String>> = HashMap::new();
-        for (source_path, output_name) in source_files {
-            sites.entry(output_name).or_default().push(source_path);
-        }
+        let sites: std::collections::BTreeSet<_> =
+            source_files.into_iter().map(|(_, output)| output).collect();
 
         // Create DirectoryEntry for each unique output_name (site)
         let mut entries = Vec::new();
-        for (site_name, _source_path) in sites {
+        for site_name in sites {
             // Get the actual node to extract its real node_id - fail fast on error
             let node = self.get(&site_name).await?.ok_or_else(|| {
                 tinyfs::Error::Other(format!(
@@ -4132,6 +4109,41 @@ register_dynamic_factory!(
     file: create_temporal_reduce_series_handle,
     validate: validate_temporal_reduce_series_config
 );
+
+/// Prefer the newest filename in this output partition. A rotated OTLP file
+/// containing only proven zero-point versions cannot supply metric columns;
+/// a file with even one older sample-bearing (or unclassified) version can.
+async fn schema_representative(
+    mut files: Vec<tinyfs::NodePath>,
+    scheme: &str,
+    context: &crate::FactoryContext,
+) -> TinyFSResult<Option<tinyfs::NodePath>> {
+    let by_name =
+        |a: &tinyfs::NodePath, b: &tinyfs::NodePath| a.path.as_os_str().cmp(b.path.as_os_str());
+    if scheme != "oteljson" || files.len() < 2 {
+        return Ok(files.into_iter().max_by(by_name));
+    }
+
+    files.sort_unstable_by(by_name);
+    while let Some(file) = files.pop() {
+        if files.is_empty() || file.id().entry_type() != EntryType::FilePhysicalSeries {
+            return Ok(Some(file));
+        }
+        let versions = context
+            .context
+            .persistence
+            .list_file_versions(file.id())
+            .await?;
+        if versions.is_empty()
+            || versions
+                .iter()
+                .any(|v| v.size > 0 && !crate::format::oteljson::known_empty_version(scheme, v))
+        {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
 
 /// Content identity of one live source version: its blake3, qualified by node so
 /// two nodes with byte-identical versions stay distinct entries.

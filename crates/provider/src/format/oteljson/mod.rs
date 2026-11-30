@@ -24,10 +24,80 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
+
+/// Canonical logical attributes on a nonempty byte-version proven to contain
+/// zero OTLP metric points. Other formats can still produce rows from it.
+pub(crate) const NO_POINTS_ATTRIBUTES: &str = r#"{"watertown.oteljson.metric_points":"0"}"#;
+
+pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
+    scheme == "oteljson"
+        && version.entry_type == tinyfs::EntryType::FilePhysicalSeries
+        && version.extended_metadata.as_ref().is_some_and(|md| {
+            !md.contains_key("min_event_time")
+                && !md.contains_key("max_event_time")
+                && md.get("extended_attributes").map(String::as_str) == Some(NO_POINTS_ATTRIBUTES)
+        })
+}
+
+/// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
+/// unknown fields, so check the envelope shape before accepting its defaults.
+pub(crate) fn is_empty_metrics_request(record: &Value) -> bool {
+    empty_point_lists(record).is_some() && ExportMetricsServiceRequest::deserialize(record).is_ok()
+}
+
+/// OTLP's uint64 nanoseconds must fit the reader's signed Arrow timestamp.
+pub(crate) fn valid_point_time(point: &Value) -> bool {
+    let time = match point.get("timeUnixNano") {
+        Some(Value::String(s)) => s.parse::<u64>().ok(),
+        Some(Value::Number(n)) => n.as_u64(),
+        _ => None,
+    };
+    time.is_some_and(|ns| i64::try_from(ns).is_ok())
+}
+
+fn empty_point_lists(record: &Value) -> Option<()> {
+    fn repeated<'a>(value: &'a Value, key: &str, other: &[&str]) -> Option<&'a [Value]> {
+        let obj = value.as_object()?;
+        if !obj.keys().all(|k| k == key || other.contains(&k.as_str())) {
+            return None;
+        }
+        match obj.get(key) {
+            None => Some(&[]),
+            Some(values) => values.as_array().map(Vec::as_slice),
+        }
+    }
+
+    _ = record.get("resourceMetrics")?;
+    for resource in repeated(record, "resourceMetrics", &[])? {
+        for scope in repeated(resource, "scopeMetrics", &["resource", "schemaUrl"])? {
+            for metric in repeated(scope, "metrics", &["scope", "schemaUrl"])? {
+                let mut payloads = metric.as_object()?.iter().filter(|(k, _)| {
+                    !matches!(k.as_str(), "name" | "description" | "unit" | "metadata")
+                });
+                let (kind, payload) = payloads.next()?;
+                let extra: &[&str] = match kind.as_str() {
+                    "gauge" | "summary" => &[],
+                    "histogram" | "exponentialHistogram" => &["aggregationTemporality"],
+                    "sum" => &["aggregationTemporality", "isMonotonic"],
+                    _ => return None,
+                };
+                if payloads.next().is_some() {
+                    return None;
+                }
+                if !repeated(payload, "dataPoints", extra)?.is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
+}
 
 /// OpenTelemetry JSON format provider
 pub struct OtelJsonProvider;

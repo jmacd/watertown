@@ -86,8 +86,8 @@ pub struct LogfileIngestConfig {
 
     /// JSON key holding the event time of a record, looked up at any depth in
     /// each line. Example: "timeUnixNano" for OTLP metrics JSON.
-    /// When configured, every parsed JSON record must contain usable values
-    /// for this key; missing or malformed timestamps reject the write.
+    /// When configured, records must carry usable timestamps, except for
+    /// OTLP metric envelopes verified to contain no data points.
     ///
     /// Absent by default, which leaves versions without event-time bounds.
     /// That is not free: `temporal-reduce` reads these bounds to decide which
@@ -211,8 +211,8 @@ impl LogfileIngestConfig {
 /// Event-time bounds of one version's content, in microseconds, `max`
 /// inclusive -- the shape `set_temporal_metadata` wants.
 ///
-/// Returns `None` when no timestamp is found or any parsed JSON record cannot
-/// be fully bounded. A configured temporal writer then rejects the version.
+/// Returns only numeric bounds for the scanner tests below. The writer also
+/// distinguishes a proven zero-point metrics append from an unbounded one.
 ///
 /// The correctness condition is that the bounds cover every record the reader
 /// will actually produce from this content -- not every byte. Bounds that are
@@ -229,7 +229,16 @@ impl LogfileIngestConfig {
 /// append path passes only the new tail.
 #[cfg(test)]
 fn scan_temporal_bounds(content: &[u8], field: &str, unit: TimestampUnit) -> Option<(i64, i64)> {
-    scan_temporal_bounds_detailed(content, field, unit).ok()
+    match scan_temporal_bounds_detailed(content, field, unit).ok()? {
+        TemporalCoverage::Bounded(lo, hi) => Some((lo, hi)),
+        TemporalCoverage::EmptyOtelMetrics => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TemporalCoverage {
+    Bounded(i64, i64),
+    EmptyOtelMetrics,
 }
 
 /// Why [`scan_temporal_bounds`] could not bound a slice.
@@ -247,9 +256,10 @@ fn scan_temporal_bounds_detailed(
     content: &[u8],
     field: &str,
     unit: TimestampUnit,
-) -> Result<(i64, i64), TemporalScanFailure> {
+) -> Result<TemporalCoverage, TemporalScanFailure> {
     let mut acc: Option<(i64, i64)> = None;
     let mut skipped: u64 = 0;
+    let mut saw_empty_envelope = false;
     let mut offset = 0usize;
 
     // Split on bytes rather than a lossy string so offsets stay exact even
@@ -277,7 +287,20 @@ fn scan_temporal_bounds_detailed(
             }
         };
         let mut line_acc: Option<(i64, i64)> = None;
-        let complete = fold_timestamps(&value, field, unit, &mut line_acc);
+        let otlp_metrics = field == "timeUnixNano"
+            && unit == TimestampUnit::Nanoseconds
+            && value
+                .as_object()
+                .is_some_and(|obj| obj.len() == 1 && obj.contains_key("resourceMetrics"));
+        let complete = fold_timestamps(&value, field, unit, otlp_metrics, &mut line_acc);
+        if otlp_metrics
+            && complete
+            && line_acc.is_none()
+            && crate::format::oteljson::is_empty_metrics_request(&value)
+        {
+            saw_empty_envelope = true;
+            continue;
+        }
         let Some((lo, hi)) = line_acc.filter(|_| complete) else {
             log::warn!(
                 "logfile-ingest: JSON record on line {} has missing or unusable '{}' timestamps; refusing partial event-time bounds",
@@ -301,8 +324,11 @@ fn scan_temporal_bounds_detailed(
         );
     }
 
+    if acc.is_none() && saw_empty_envelope && skipped == 0 {
+        return Ok(TemporalCoverage::EmptyOtelMetrics);
+    }
     let (min_raw, max_raw) = acc.ok_or(TemporalScanFailure::NoBounds)?;
-    Ok((
+    Ok(TemporalCoverage::Bounded(
         unit.to_micros_floor(min_raw)
             .ok_or(TemporalScanFailure::NoBounds)?,
         unit.to_micros_ceil(max_raw)
@@ -319,6 +345,7 @@ fn fold_timestamps(
     value: &Value,
     field: &str,
     unit: TimestampUnit,
+    otlp_metrics: bool,
     acc: &mut Option<(i64, i64)>,
 ) -> bool {
     match value {
@@ -332,13 +359,26 @@ fn fold_timestamps(
                         Some((lo, hi)) => (lo.min(lower), hi.max(upper)),
                         None => (lower, upper),
                     });
-                } else if !fold_timestamps(child, field, unit, acc) {
-                    return false;
+                } else {
+                    // A valid sibling or exemplar must not hide an untimed point.
+                    if otlp_metrics
+                        && key == "dataPoints"
+                        && child.as_array().is_none_or(|points| {
+                            !points.iter().all(crate::format::oteljson::valid_point_time)
+                        })
+                    {
+                        return false;
+                    }
+                    if !fold_timestamps(child, field, unit, otlp_metrics, acc) {
+                        return false;
+                    }
                 }
             }
             true
         }
-        Value::Array(items) => items.iter().all(|v| fold_timestamps(v, field, unit, acc)),
+        Value::Array(items) => items
+            .iter()
+            .all(|v| fold_timestamps(v, field, unit, otlp_metrics, acc)),
         _ => true,
     }
 }
@@ -427,11 +467,10 @@ fn complete_lines(slice: &[u8]) -> &[u8] {
 /// Naming a `timestamp_field` is the operator saying "this node carries logs or
 /// metrics". A slice whose bounds cannot then be determined fails the ingest
 /// rather than storing an unbounded version: with line-aligned slices the
-/// benign cause (a torn trailing line) can no longer occur, so what remains is
-/// a real problem -- the wrong field name, the wrong unit, or corrupt input --
-/// and silently degrading it only reappears later as a slow, memory-hungry
-/// rollup. The error names the host file and absolute byte offset of the first
-/// unusable record so an operator can find it; the offset does not advance.
+/// torn trailing line has already been withheld. A proven zero-point metrics
+/// append instead declares exactly that, with no numerical range. The error
+/// for an unusable record names its host file and absolute byte offset; the
+/// offset does not advance.
 ///
 /// `source_offset` is the host-file byte offset at which `content` begins.
 fn temporal_bounds(
@@ -440,7 +479,7 @@ fn temporal_bounds(
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<Option<(i64, i64)>> {
+) -> TinyFSResult<Option<TemporalCoverage>> {
     let Some(field) = config.timestamp_field.as_deref() else {
         debug!(
             "No timestamp_field configured for {}; storing {} bytes with null event-time bounds. \
@@ -478,28 +517,36 @@ fn temporal_bounds(
 
 /// Declare and attach bounds computed by [`temporal_bounds`]. Must be called
 /// after the content is written and before `shutdown`, which is when the
-/// metadata is folded into the oplog entry. The requirement stays declared on
-/// the writer so tlogfs still refuses an unbounded version.
+/// metadata is folded into the oplog entry. A proven empty metrics append
+/// carries its own logical attribute instead of declaring numerical bounds.
 fn attach_temporal_bounds(
     writer: &mut std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
     config: &LogfileIngestConfig,
-    bounds: Option<(i64, i64)>,
+    bounds: Option<TemporalCoverage>,
     pond_dest: &str,
 ) {
     let Some(field) = config.timestamp_field.as_deref() else {
         return;
     };
-    writer.require_temporal_metadata(field.to_string());
-    if let Some((min_us, max_us)) = bounds {
-        debug!(
-            "Temporal bounds for {}: [{}, {}] us from '{}'",
-            pond_dest, min_us, max_us, field
-        );
-        writer.set_temporal_metadata(min_us, max_us, field.to_string());
-        writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
-            field,
-            config.timestamp_unit.as_str(),
-        ));
+    match bounds {
+        Some(TemporalCoverage::EmptyOtelMetrics) => {
+            debug!("Preserving zero-point OTLP metrics append to {pond_dest}");
+            writer.set_exact_logical_attributes(
+                crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        Some(TemporalCoverage::Bounded(min_us, max_us)) => {
+            writer.require_temporal_metadata(field.to_string());
+            debug!("Temporal bounds for {pond_dest}: [{min_us}, {max_us}] us from '{field}'");
+            writer.set_temporal_metadata(min_us, max_us, field.to_string());
+            writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
+                field,
+                config.timestamp_unit.as_str(),
+            ));
+        }
+        None => writer.require_temporal_metadata(field.to_string()),
     }
 }
 
@@ -1845,16 +1892,50 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_the_field_yields_no_bounds() {
-        let content = r#"{"resourceMetrics":[{"scopeMetrics":[]}]}"#;
+    fn empty_otlp_envelopes_are_a_positive_result_not_missing_bounds() {
+        let empty_scope =
+            r#"{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}"#;
+        let empty = format!("{empty_scope}\n{}\n", otlp_line(&[]));
+        let scan = |s: &str| {
+            scan_temporal_bounds_detailed(s.as_bytes(), "timeUnixNano", TimestampUnit::Nanoseconds)
+        };
+        assert_eq!(scan(&empty), Ok(TemporalCoverage::EmptyOtelMetrics));
+        let mixed = format!("{}\n{empty}{}\n", otlp_line(&["2001"]), otlp_line(&["999"]));
+        assert_eq!(scan(&mixed), Ok(TemporalCoverage::Bounded(0, 3)));
         assert_eq!(
-            scan_temporal_bounds(
-                content.as_bytes(),
-                "timeUnixNano",
-                TimestampUnit::Nanoseconds
-            ),
-            None
+            scan(&format!("{empty}torn\n")),
+            Err(TemporalScanFailure::NoBounds)
         );
+        assert_eq!(
+            scan_temporal_bounds_detailed(empty.as_bytes(), "ts", TimestampUnit::Seconds),
+            Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
+        );
+    }
+
+    #[test]
+    fn invalid_envelopes_and_untimed_points_still_block_the_append() {
+        let prefix = format!("{}\n", otlp_line(&["1234"]));
+        for bad in [
+            r#"{"resourceMetrics":[{"scopeMetrics":"broken"}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrcs":[]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1234"},{}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"sum":{"dataPoints":[{"asInt":"1"}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1.5","asInt":"1"}]}}]}]}]}"#,
+            r#"{"value":7}"#,
+        ] {
+            assert_eq!(
+                scan_temporal_bounds_detailed(
+                    format!("{prefix}{bad}\n").as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds,
+                ),
+                Err(TemporalScanFailure::UnusableRecord {
+                    line: 2,
+                    offset: prefix.len()
+                }),
+                "{bad}",
+            );
+        }
     }
 
     #[test]

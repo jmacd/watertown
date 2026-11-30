@@ -1195,6 +1195,9 @@ impl Provider {
                 };
             retain_file_query_versions(file_id, &mut versions);
             for version in versions {
+                if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
+                    continue;
+                }
                 let metadata = version.extended_metadata.as_ref();
                 let parse = |name: &str| {
                     metadata
