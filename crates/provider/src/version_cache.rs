@@ -87,8 +87,8 @@ pub struct LiveVersions {
 impl LiveVersions {
     /// Build from the result of a `list_file_versions` call.
     ///
-    /// Named for its obligation: `versions` must be the node's live set, as
-    /// returned by the persistence layer, not a filtered or remembered subset.
+    /// For reconciliation, `versions` must include every live version that
+    /// requires a sidecar for this format, not a query-pruned or remembered subset.
     /// Pruning for a query's bounds happens later, in [`SidecarDir::cached_set`],
     /// so that reconciliation still sees the whole live set and does not delete
     /// sidecars merely because this query did not need them.
@@ -299,6 +299,7 @@ impl SidecarDir {
                 .iter()
                 .map(|v| self.sidecar_path(live.node_id(), v))
                 .collect(),
+            empty_schema: None,
         }
     }
 
@@ -338,6 +339,9 @@ pub struct CachedSet {
     /// Every query-selected live sidecar, before row pruning. Explicit paths
     /// exclude superseded versions and other nodes even for an empty scan.
     schema_files: Vec<PathBuf>,
+    /// Schema of a proven rowless member when no sidecars supply a schema.
+    /// Within a single format this must be a subset of every populated schema.
+    empty_schema: Option<SchemaRef>,
 }
 
 impl CachedSet {
@@ -375,6 +379,9 @@ impl CachedSet {
         self.files.extend(other.files);
         self.missing.extend(other.missing);
         self.schema_files.extend(other.schema_files);
+        if self.empty_schema.is_none() {
+            self.empty_schema = other.empty_schema;
+        }
     }
 
     /// An empty set with no schema members yet.
@@ -384,6 +391,14 @@ impl CachedSet {
             files: Vec::new(),
             missing: Vec::new(),
             schema_files: Vec::new(),
+            empty_schema: None,
+        }
+    }
+
+    pub(crate) fn empty_with_schema(schema: SchemaRef) -> Self {
+        Self {
+            empty_schema: Some(schema),
+            ..Self::empty()
         }
     }
 
@@ -394,7 +409,10 @@ impl CachedSet {
     /// only occurrences are in pruned versions. Superseded and unselected
     /// versions contribute neither rows nor schemas.
     pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
-        let merged_schema = cached_parquet_schema(&self.schema_files).await?;
+        let merged_schema = match &self.empty_schema {
+            Some(schema) if self.schema_files.is_empty() => schema.clone(),
+            _ => cached_parquet_schema(&self.schema_files).await?,
+        };
 
         if self.files.is_empty() {
             // Everything pruned: retain the full live schema without scanning

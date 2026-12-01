@@ -35,6 +35,10 @@ Provider query options are ignored. Supported reader layers are `+gzip`,
 ## Behavior and limitations
 
 The implementation buffers observations and schema before emitting a batch.
+For pond versions that `logfile-ingest` verified contain zero metric points,
+the OTLP cache needs no Parquet file. If all selected versions have that
+marker, the result has zero rows and the usual nanosecond `timestamp` column.
+The raw bytes and other format views, such as `jsonlogs`, are unchanged.
 Corrupt lines are skipped with a warning; a completed query does not certify
 that every source record was accepted. Unit tests cover parser cases, but the
 example above is usage guidance, not a runnable documentation fixture.

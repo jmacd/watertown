@@ -164,6 +164,11 @@ rollup_files() {
 }
 rollup_files > /tmp/054-rollup-before
 check "test -s /tmp/054-rollup-before" "the warm rollup has output files"
+otel_sidecars() {
+    find "$POND/cache" -type f -path '*/oteljson_*/*.parquet' | sort
+}
+otel_sidecars > /tmp/054-sidecars-before
+check "test -s /tmp/054-sidecars-before" "sample-bearing OTLP versions have cached Parquets"
 printf '%s\n' '{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}' \
     >> /var/log/well/well.json
 pond run /system/run/10-well >/dev/null
@@ -195,6 +200,13 @@ check "cmp /tmp/054-after-empty /tmp/054-after-rotation" \
 rollup_files > /tmp/054-rollup-rotated
 check "cmp /tmp/054-rollup-before /tmp/054-rollup-rotated" \
     "the empty-only replacement file leaves the warm aggregate files unchanged"
+pond cat oteljson:///ingest/well.json --format=table --sql 'SELECT COUNT(timestamp) AS n FROM source' \
+    > /tmp/054-empty-active-metrics
+check "grep -qE '^\| *0 *\|' /tmp/054-empty-active-metrics" \
+    "the new empty-only OTLP file exposes a queryable timestamp column"
+otel_sidecars > /tmp/054-sidecars-rotated
+check "cmp /tmp/054-sidecars-before /tmp/054-sidecars-rotated" \
+    "neither the empty append nor the empty replacement file creates an OTLP sidecar"
 
 # The incremental append.
 cat /tmp/054-next.jsonl >> /var/log/well/well.json

@@ -221,7 +221,7 @@ async fn read_all(
 }
 
 /// Create Arrow schema from discovered metric names
-fn create_arrow_schema(metric_names: &[String]) -> SchemaRef {
+pub(crate) fn create_arrow_schema(metric_names: &[String]) -> SchemaRef {
     let mut fields = vec![Field::new(
         "timestamp",
         DataType::Timestamp(TimeUnit::Nanosecond, None),

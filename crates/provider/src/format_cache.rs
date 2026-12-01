@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tinyfs::FileVersionInfo;
 
-use crate::version_cache::{LiveVersions, SidecarDir, SidecarNaming};
+use crate::version_cache::{CachedSet, LiveVersions, SidecarDir, SidecarNaming};
 
 /// Result type for format cache operations
 type Result<T> = std::result::Result<T, crate::error::Error>;
@@ -60,6 +60,24 @@ pub fn cache_version_path(
     node_sidecars(cache_dir, scheme, node_id).sidecar_path(node_id, version)
 }
 
+/// Project the supplied versions onto the sidecars this format needs, before
+/// filesystem I/O. For reconciliation the input is always the full live set;
+/// query bounds must never participate in deciding which files to delete.
+fn sidecar_versions(
+    scheme: &str,
+    node_id: &tinyfs::NodeID,
+    versions: &[FileVersionInfo],
+) -> LiveVersions {
+    LiveVersions::from_persistence(
+        *node_id,
+        versions
+            .iter()
+            .filter(|v| !crate::format::oteljson::known_empty_version(scheme, v))
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Check which of a node's live versions are missing from the cache.
 ///
 /// Adds only; never deletes. Use it when `versions` may be a SUBSET of the
@@ -76,7 +94,7 @@ pub fn find_uncached_versions(
     node_id: &tinyfs::NodeID,
     versions: &[FileVersionInfo],
 ) -> Vec<FileVersionInfo> {
-    let live = LiveVersions::from_persistence(*node_id, versions.to_vec());
+    let live = sidecar_versions(scheme, node_id, versions);
     node_sidecars(cache_dir, scheme, node_id).missing(&live)
 }
 
@@ -103,7 +121,7 @@ pub fn reconcile_cached_versions(
     node_id: &tinyfs::NodeID,
     versions: &[FileVersionInfo],
 ) -> Result<Vec<FileVersionInfo>> {
-    let live = LiveVersions::from_persistence(*node_id, versions.to_vec());
+    let live = sidecar_versions(scheme, node_id, versions);
     let rec = node_sidecars(cache_dir, scheme, node_id).reconcile(&live)?;
     if !rec.removed.is_empty() {
         log::debug!(
@@ -170,14 +188,26 @@ pub async fn listing_table_from_cache_bounded(
     bounds: &tinyfs::SeriesReadBounds,
     _ctx: &SessionContext,
 ) -> Result<Arc<dyn TableProvider>> {
-    let live = LiveVersions::from_persistence(*node_id, versions.to_vec());
-    node_sidecars(cache_dir, scheme, node_id)
-        .cached_set(&live, |v| {
-            !crate::format::oteljson::known_empty_version(scheme, v)
-                && bounds.retains(version_max_event_time(v), v.version as i64)
-        })
+    node_cached_set(cache_dir, scheme, node_id, versions, bounds)
         .table_provider()
         .await
+}
+
+fn node_cached_set(
+    cache_dir: &Path,
+    scheme: &str,
+    node_id: &tinyfs::NodeID,
+    versions: &[FileVersionInfo],
+    bounds: &tinyfs::SeriesReadBounds,
+) -> CachedSet {
+    let live = sidecar_versions(scheme, node_id, versions);
+    if !versions.is_empty() && live.is_empty() {
+        // Every input was proven empty by OTLP, not merely pruned by bounds.
+        return CachedSet::empty_with_schema(crate::format::oteljson::create_arrow_schema(&[]));
+    }
+    node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
+        bounds.retains(version_max_event_time(v), v.version as i64)
+    })
 }
 
 /// The cached Parquets of the live versions of EVERY node matched by a glob,
@@ -205,7 +235,7 @@ pub fn glob_cached_set(
     cache_dir: &Path,
     scheme: &str,
     nodes: &[(tinyfs::NodeID, Vec<FileVersionInfo>)],
-) -> crate::version_cache::CachedSet {
+) -> CachedSet {
     glob_cached_set_bounded(cache_dir, scheme, nodes, &tinyfs::SeriesReadBounds::NONE)
 }
 
@@ -222,16 +252,12 @@ pub fn glob_cached_set_bounded(
     scheme: &str,
     nodes: &[(tinyfs::NodeID, Vec<FileVersionInfo>)],
     bounds: &tinyfs::SeriesReadBounds,
-) -> crate::version_cache::CachedSet {
-    let mut set = crate::version_cache::CachedSet::empty();
+) -> CachedSet {
+    let mut set = CachedSet::empty();
     for (node_id, versions) in nodes {
-        let live = LiveVersions::from_persistence(*node_id, versions.clone());
-        set.extend(
-            node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
-                !crate::format::oteljson::known_empty_version(scheme, v)
-                    && bounds.retains(version_max_event_time(v), v.version as i64)
-            }),
-        );
+        set.extend(node_cached_set(
+            cache_dir, scheme, node_id, versions, bounds,
+        ));
     }
     set
 }

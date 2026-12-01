@@ -1354,6 +1354,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_otel_reads_skip_zero_point_versions_before_io() {
+        use tinyfs::PersistenceLayer;
+        use tokio::io::AsyncWriteExt;
+
+        let persistence = MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let root = fs.root().await.unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let session = Arc::new(SessionContext::new());
+        let context = crate::ProviderContext::new(session.clone(), Arc::new(persistence.clone()))
+            .with_cache_dir(cache.path().to_owned());
+        let provider = Provider::with_context(fs.clone(), Arc::new(context));
+
+        for path in ["/one.json", "/two.json"] {
+            let mut writer = root
+                .async_writer_path_with_type(path, tinyfs::EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            writer
+                .write_all(b"{\"resourceMetrics\":[]}\n")
+                .await
+                .unwrap();
+            writer.set_exact_logical_attributes(
+                crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                    .as_bytes()
+                    .to_vec(),
+            );
+            writer.shutdown().await.unwrap();
+        }
+        // A previous build may already have written a sidecar for this version.
+        let id = root.get_node_path("/one.json").await.unwrap().id();
+        let version = persistence
+            .list_file_versions(id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let obsolete = crate::format_cache::cache_version_path(
+            cache.path(),
+            "oteljson",
+            &id.node_id(),
+            &version,
+        );
+        std::fs::create_dir_all(obsolete.parent().unwrap()).unwrap();
+        std::fs::write(&obsolete, b"obsolete sidecar").unwrap();
+
+        persistence.reset_metrics();
+        for url in ["oteljson:///one.json", "oteljson:///*.json"] {
+            let table = provider
+                .create_provider_for_url(url, &session)
+                .await
+                .unwrap();
+            let schema = table.schema();
+            assert_eq!(schema.fields().len(), 1);
+            assert_eq!(schema.field(0).name(), "timestamp");
+            assert_eq!(
+                schema.field(0).data_type(),
+                &arrow::datatypes::DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Nanosecond,
+                    None
+                )
+            );
+            assert_eq!(session.read_table(table).unwrap().count().await.unwrap(), 0);
+        }
+        assert_eq!(
+            persistence.metrics().version_reads,
+            0,
+            "no OTLP input needed parsing"
+        );
+        assert!(
+            !obsolete.exists(),
+            "reconciliation retires the obsolete OTLP sidecar"
+        );
+
+        let raw = provider
+            .create_provider_for_url("jsonlogs:///*.json", &session)
+            .await
+            .unwrap();
+        assert_eq!(session.read_table(raw).unwrap().count().await.unwrap(), 2);
+
+        let point = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        _ = create_file_with_type(
+            &fs,
+            "/two.json",
+            point.to_vec(),
+            tinyfs::EntryType::FilePhysicalSeries,
+        )
+        .await
+        .unwrap();
+        persistence.reset_metrics();
+        let mixed = provider
+            .create_provider_for_url("oteljson:///*.json", &session)
+            .await
+            .unwrap();
+        assert!(mixed.schema().field_with_name("flow").is_ok());
+        assert_eq!(session.read_table(mixed).unwrap().count().await.unwrap(), 1);
+        assert_eq!(
+            persistence.metrics().version_reads,
+            1,
+            "only the new data version needs a sidecar"
+        );
+    }
+
+    #[tokio::test]
     async fn format_queries_distinguish_replacement_files_from_series() {
         for entry_type in [
             tinyfs::EntryType::FilePhysicalVersion,
