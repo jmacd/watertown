@@ -150,9 +150,13 @@ struct Observation {
     value: f64,
 }
 
+pub(crate) fn decode_request(line: &str) -> serde_json::Result<ExportMetricsServiceRequest> {
+    serde_json::from_str(line)
+}
+
 /// Parse a single JSON line using official OTLP types and extract gauge observations
 fn parse_line(line: &str) -> Result<Vec<Observation>> {
-    let request: ExportMetricsServiceRequest = serde_json::from_str(line)
+    let request = decode_request(line)
         .map_err(|e| Error::Arrow(format!("Failed to parse OTLP JSON: {}", e)))?;
 
     let mut observations = Vec::new();

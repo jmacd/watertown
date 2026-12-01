@@ -295,6 +295,17 @@ fn scan_temporal_runs(
         let value = match serde_json::from_str::<Value>(trimmed) {
             Ok(value) => value,
             Err(_) => {
+                // The OTLP decoder can ignore extension values that `Value`
+                // cannot represent. Never classify such a line as discarded.
+                if otlp_time
+                    && (std::str::from_utf8(raw_line).is_err()
+                        || crate::format::oteljson::decode_request(trimmed).is_ok())
+                {
+                    return Err(TemporalScanFailure::UnusableRecord {
+                        line: line_number + 1,
+                        offset: line_offset,
+                    });
+                }
                 skipped += 1;
                 continue;
             }
@@ -347,12 +358,7 @@ fn scan_temporal_runs(
         );
     }
 
-    if runs.is_empty()
-        || (skipped > 0
-            && runs
-                .iter()
-                .all(|r| r.coverage == TemporalCoverage::EmptyOtelMetrics))
-    {
+    if runs.is_empty() {
         return Err(TemporalScanFailure::NoBounds);
     }
     Ok(runs)
@@ -1918,10 +1924,10 @@ mod tests {
                 },
             ])
         );
-        assert_eq!(
-            scan(&format!("{empty}torn\n")),
-            Err(TemporalScanFailure::NoBounds)
-        );
+        for content in [format!("{empty}not-json\n"), format!("not-json\n{empty}")] {
+            assert_eq!(scan(&content), scan(&empty));
+        }
+        assert_eq!(scan("not-json\n"), Err(TemporalScanFailure::NoBounds));
         assert_eq!(
             scan_temporal_runs(empty.as_bytes(), "ts", TimestampUnit::Seconds),
             Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
@@ -1937,6 +1943,7 @@ mod tests {
             r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1234"},{}]}}]}]}]}"#,
             r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"sum":{"dataPoints":[{"asInt":"1"}]}}]}]}]}"#,
             r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1.5","asInt":"1"}]}}]}]}]}"#,
+            r#"{"extension":1e9999,"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"asDouble":7}]}}]}]}]}"#,
             r#"{"value":7}"#,
         ] {
             assert_eq!(

@@ -124,16 +124,18 @@ UNBOUNDED_FULL=$(count_unbounded "$POND")
 check "[ '$UNBOUNDED_FULL' -eq 0 ]" \
   "still no unbounded version after the append (found $UNBOUNDED_FULL sentinels)"
 
-# Rotation before the next tick: the old file ends in a complete, undated
-# OTLP envelope, and the replacement file initially contains only that envelope.
+# Rotation before the next tick: the missed tail has zero-point envelopes and
+# a corrupt line, including an envelope with no terminating newline.
 empty='{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}'
-printf '%s' "$empty" >> /var/log/torn/well.json
+printf '%s\nnot-json\n%s' "$empty" "$empty" >> /var/log/torn/well.json
 mv /var/log/torn/well.json /var/log/torn/well.json.1
 printf '%s\n' "$empty" > /var/log/torn/well.json
-pond run /system/run/10-well >/dev/null
+RUST_LOG=warn pond run /system/run/10-well > /tmp/056-rotation-log 2>&1
+check_contains /tmp/056-rotation-log \
+  "rotation reports the skipped corrupt line" 'skipped 1 unparseable JSON line'
 pond cat /ingest/well.json.1 > /tmp/056-rotated
 pond cat /ingest/well.json > /tmp/056-empty-active
-check "cmp /tmp/056-rotated /var/log/torn/well.json.1" "rotation retains the final zero-point record"
+check "cmp /tmp/056-rotated /var/log/torn/well.json.1" "rotation preserves the empty envelopes and corrupt bytes"
 check "cmp /tmp/056-empty-active /var/log/torn/well.json" "even a new empty-only log advances immediately"
 record 1784084400 >> /var/log/torn/well.json
 pond run /system/run/10-well >/dev/null
