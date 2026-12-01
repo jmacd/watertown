@@ -35,6 +35,30 @@ use tokio::io::AsyncRead;
 /// zero OTLP metric points. Other formats can still produce rows from it.
 pub(crate) const NO_POINTS_ATTRIBUTES: &str = r#"{"watertown.oteljson.metric_points":"0"}"#;
 
+/// Distinguish derived results from the former UNION of per-version pivots.
+/// The immutable per-version sidecars themselves have not changed format.
+pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v1";
+
+fn point_time_axis(attrs: &Value) -> bool {
+    attrs
+        .get("watertown.timestamp_column")
+        .and_then(Value::as_str)
+        == Some("timeUnixNano")
+        && attrs
+            .get("watertown.timestamp_unit")
+            .and_then(Value::as_str)
+            == Some("nanoseconds")
+}
+
+pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
+    version
+        .extended_metadata
+        .as_ref()
+        .and_then(|md| md.get("extended_attributes"))
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .is_some_and(|attrs| point_time_axis(&attrs))
+}
+
 pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
     scheme == "oteljson"
         && version.entry_type == tinyfs::EntryType::FilePhysicalSeries
@@ -282,6 +306,13 @@ fn build_record_batch(
 impl FormatProvider for OtelJsonProvider {
     fn name(&self) -> &str {
         "oteljson"
+    }
+
+    fn event_time_axis(&self, attributes: &Value) -> Option<crate::format::EventTimeAxis> {
+        point_time_axis(attributes).then(|| crate::format::EventTimeAxis {
+            column: "timestamp".to_owned(),
+            encoding: None,
+        })
     }
 
     async fn infer_schema(

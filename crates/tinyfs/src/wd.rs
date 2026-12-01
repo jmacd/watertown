@@ -271,42 +271,26 @@ impl WD {
         path: P,
         entry_type: EntryType,
     ) -> Result<(NodePath, Pin<Box<dyn crate::file::FileMetadataWriter>>)> {
-        let path_clone = path.as_ref().to_path_buf();
+        let (wd, entry) = self.resolve_path(path.as_ref()).await?;
+        wd.check_writable()?;
+        let node = match entry {
+            Lookup::NotFound(_, name) => wd.insert_pending_file(name, entry_type).await?,
+            Lookup::Found(_) => return Err(Error::already_exists(path)),
+            Lookup::Empty(_) => return Err(Error::empty_path()),
+        };
+        let writer = node.as_file().await?.async_writer().await?;
+        Ok((node, writer))
+    }
 
-        let node_path = self
-            .in_path(path.as_ref(), |wd, entry| async move {
-                wd.check_writable()?;
-                match entry {
-                    Lookup::NotFound(_, name) => {
-                        // Use the actual parent directory's node ID
-                        let parent_id = wd.id();
-
-                        // Create empty file node first with specified entry type
-                        let node = wd
-                            .fs
-                            .create_file_node_pending_write(parent_id, entry_type)
-                            .await?;
-
-                        // Store the node so it can be loaded later
-                        wd.fs.persistence.store_node(&node).await?;
-
-                        // Insert into the directory and return NodePath
-                        wd.dref.insert(name.clone(), node.clone()).await?;
-                        Ok(NodePath {
-                            node,
-                            path: wd.dref.path().join(&name),
-                        })
-                    }
-                    Lookup::Found(_) => Err(Error::already_exists(&path_clone)),
-                    Lookup::Empty(_) => Err(Error::empty_path()),
-                }
-            })
+    async fn insert_pending_file(&self, name: String, entry_type: EntryType) -> Result<NodePath> {
+        let node = self
+            .fs
+            .create_file_node_pending_write(self.id(), entry_type)
             .await?;
-
-        // Get streaming writer for the created file
-        let file_handle = node_path.as_file().await?;
-        let writer = file_handle.async_writer().await?;
-        Ok((node_path, writer))
+        self.fs.persistence.store_node(&node).await?;
+        let path = self.dref.path().join(&name);
+        self.dref.insert(name, node.clone()).await?;
+        Ok(NodePath { node, path })
     }
 
     /// Creates a file writer for the specified path (convenience method)
@@ -711,6 +695,19 @@ impl WD {
         path: P,
         entry_type: EntryType,
     ) -> Result<Pin<Box<dyn crate::file::FileMetadataWriter>>> {
+        self.open_file_for_write_with_type(path, entry_type)
+            .await?
+            .async_writer()
+            .await
+    }
+
+    /// Open or create a writable file of the requested type. Call `async_writer`
+    /// for each version to append to this node without resolving its path again.
+    pub async fn open_file_for_write_with_type<P: AsRef<Path>>(
+        &self,
+        path: P,
+        entry_type: EntryType,
+    ) -> Result<FileNode> {
         let path_ref = path.as_ref();
         let (wd, lookup) = self.resolve_path(path_ref).await?;
         match lookup {
@@ -729,18 +726,14 @@ impl WD {
                     path_ref.display(),
                     entry_type
                 );
-                node.as_file().await?.async_writer().await
+                node.as_file().await
             }
-            Lookup::NotFound(_, _) => {
-                log::debug!(
-                    "async_writer_path_with_type: file NOT found at path '{}', creating new file (WILL update directory)",
-                    path_ref.display()
-                );
-                // File doesn't exist, create it with the specified entry type
-                let (_, writer) = self
-                    .create_file_path_streaming_with_type(path, entry_type)
-                    .await?;
-                Ok(writer)
+            Lookup::NotFound(_, name) => {
+                wd.check_writable()?;
+                wd.insert_pending_file(name, entry_type)
+                    .await?
+                    .as_file()
+                    .await
             }
             Lookup::Empty(_) => Err(Error::empty_path()),
         }

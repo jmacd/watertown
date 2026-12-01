@@ -283,7 +283,7 @@ impl SidecarDir {
     pub fn cached_set(
         &self,
         live: &LiveVersions,
-        retain: impl Fn(&FileVersionInfo) -> bool,
+        mut retain: impl FnMut(&FileVersionInfo) -> bool,
     ) -> CachedSet {
         let (files, missing) = live
             .as_slice()
@@ -409,22 +409,32 @@ impl CachedSet {
     /// only occurrences are in pruned versions. Superseded and unselected
     /// versions contribute neither rows nor schemas.
     pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
-        let merged_schema = match &self.empty_schema {
-            Some(schema) if self.schema_files.is_empty() => schema.clone(),
-            _ => cached_parquet_schema(&self.schema_files).await?,
-        };
+        self.scan_members(self.schema().await?, 0..self.files.len())
+    }
 
-        if self.files.is_empty() {
+    pub(crate) async fn schema(&self) -> Result<SchemaRef> {
+        match &self.empty_schema {
+            Some(schema) if self.schema_files.is_empty() => Ok(schema.clone()),
+            _ => cached_parquet_schema(&self.schema_files).await,
+        }
+    }
+
+    pub(crate) fn scan_members(
+        &self,
+        merged_schema: SchemaRef,
+        members: impl IntoIterator<Item = usize>,
+    ) -> Result<Arc<dyn TableProvider>> {
+        let paths = members
+            .into_iter()
+            .map(|i| ListingTableUrl::parse(format!("file://{}", self.files[i].display())))
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        if paths.is_empty() {
             // Everything pruned: retain the full live schema without scanning
             // rows or admitting stale files from the cache directory.
             let table = datafusion::datasource::MemTable::try_new(merged_schema, vec![vec![]])?;
             return Ok(Arc::new(table));
         }
 
-        let mut paths = Vec::with_capacity(self.files.len());
-        for p in &self.files {
-            paths.push(ListingTableUrl::parse(format!("file://{}", p.display()))?);
-        }
         let listing_options =
             ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
         let config = ListingTableConfig::new_with_multi_paths(paths)

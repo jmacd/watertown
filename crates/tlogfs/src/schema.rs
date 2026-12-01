@@ -439,25 +439,6 @@ impl CollapseRange {
     }
 }
 
-/// Whether the row at index `i` of `rows` is superseded by some other row's
-/// merged range. `rows` pairs each row's `version` with its [`CollapseRange`].
-///
-/// This is *the* supersession rule. Every consumer that decides which series
-/// rows are live must go through it (directly or via [`live_series_entries`] /
-/// [`live_series_versions`]), because a reader using a different rule than the
-/// read path fails silently rather than loudly.
-#[must_use]
-fn is_superseded(i: usize, rows: &[(i64, CollapseRange)]) -> bool {
-    let (version, range) = rows[i];
-    rows.iter().enumerate().any(|(j, (other_version, run))| {
-        if j == i || !run.merged {
-            return false; // a run never supersedes itself; loose rows supersede nothing
-        }
-        // Identical ranges (should not occur) resolve to the newer row.
-        run.covers(&range) && (*run != range || *other_version > version)
-    })
-}
-
 /// Live subset of `(version, range)` pairs, ordered oldest content first.
 ///
 /// The version-keyed counterpart of [`live_series_entries`], for callers that
@@ -479,10 +460,36 @@ pub fn live_series_versions(rows: &[(i64, CollapseRange)]) -> Vec<i64> {
 /// Live row positions in content order, preserving each row's identity even
 /// when multiple historical records carry the same version number.
 pub(crate) fn live_series_indices(rows: &[(i64, CollapseRange)]) -> Vec<usize> {
-    let mut live: Vec<usize> = (0..rows.len())
-        .filter(|i| !is_superseded(*i, rows))
-        .collect();
-    live.sort_by_key(|i| rows[*i].1.sort_key());
+    use std::cmp::Reverse;
+
+    let mut ordered: Vec<_> = (0..rows.len()).collect();
+    ordered.sort_by_key(|i| rows[*i].1.sort_key());
+    if !rows.iter().any(|(_, range)| range.merged) {
+        return ordered;
+    }
+
+    let mut live = Vec::new();
+    let mut widest = None;
+    for group in ordered.chunk_by(|a, b| rows[*a].1.lo == rows[*b].1.lo) {
+        // All eligible covering runs start at or before this group. Prefer
+        // the furthest end, then the earliest start, then the newest version
+        // of an identical range. Equal-version duplicate runs stay live.
+        for &i in group {
+            let (version, range) = rows[i];
+            if range.merged {
+                widest = widest.max(Some((range.hi, Reverse(range.lo), version)));
+            }
+        }
+        for &i in group {
+            let (version, range) = rows[i];
+            if widest.is_none_or(|cover| {
+                cover.0 < range.hi
+                    || (range.merged && cover == (range.hi, Reverse(range.lo), version))
+            }) {
+                live.push(i);
+            }
+        }
+    }
     live
 }
 
@@ -493,9 +500,7 @@ pub(crate) fn live_series_indices(rows: &[(i64, CollapseRange)]) -> Vec<usize> {
 /// could only express "everything up to K is dead" and so forced collapse to
 /// merge the entire series history on every cycle.
 ///
-/// Cost is `O(rows x runs)`, not `O(rows^2)`: only merged rows can supersede
-/// anything, and they are few, while a single node can accumulate thousands of
-/// loose versions.
+/// One content-order sort followed by a linear range-containment sweep.
 #[must_use]
 pub fn live_series_entries(records: &[OplogEntry]) -> Vec<&OplogEntry> {
     let rows: Vec<(i64, CollapseRange)> = records
@@ -1163,7 +1168,7 @@ pub fn decode_directory_entries(
 mod tests {
     use super::*;
 
-    /// `live_series_versions`/`is_superseded` must use RANGE CONTAINMENT, not
+    /// `live_series_versions` must use RANGE CONTAINMENT, not
     /// a scalar `max(collapsed_through)` watermark: a merged run is allocated
     /// a fresh (highest) version while standing for content earlier in the
     /// stream, so "everything at or below the highest `collapsed_through` is
@@ -1228,6 +1233,20 @@ mod tests {
             "this fixture must contain a live version at or below the watermark, or it cannot \
              distinguish range containment from a watermark rule"
         );
+    }
+
+    #[test]
+    fn live_series_indices_preserve_duplicate_winners_and_partial_overlaps() {
+        let run = |v, lo, hi| (v, CollapseRange::new(v, Some(lo), Some(hi)));
+        let rows = [
+            run(8, 2, 5), // same end as the wider [1,5]
+            run(7, 1, 5), // older copy of [1,5]
+            run(9, 1, 5),
+            run(10, 4, 7), // overlapping but not contained
+            run(9, 1, 5),
+            (7, CollapseRange::new(7, None, None)),
+        ];
+        assert_eq!(live_series_indices(&rows), [2, 4, 3]);
     }
 
     /// `live_series_entries` (the `OplogEntry`-based counterpart) must agree

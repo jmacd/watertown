@@ -257,10 +257,17 @@ struct IngestRun {
 /// Why [`scan_temporal_runs`] could not safely partition a slice.
 #[derive(Debug, PartialEq, Eq)]
 enum TemporalScanFailure {
+    InvalidUtf8 {
+        line: usize,
+        offset: usize,
+    },
     /// A retained JSON record whose timestamp is missing or unusable.
     /// `line` is 1-based and `offset` is the record's byte offset, both
     /// relative to the scanned slice.
-    UnusableRecord { line: usize, offset: usize },
+    UnusableRecord {
+        line: usize,
+        offset: usize,
+    },
     /// No record carries a timestamp, or a bound is out of range.
     NoBounds,
 }
@@ -275,18 +282,22 @@ fn scan_temporal_runs(
     let mut offset = 0usize;
     let otlp_time = field == "timeUnixNano" && unit == TimestampUnit::Nanoseconds;
 
-    // Split on bytes rather than a lossy string so offsets stay exact even
-    // when invalid UTF-8 is replaced.
+    // Split on bytes so error offsets refer to the original source.
     for (line_number, raw_line) in content.split_inclusive(|b| *b == b'\n').enumerate() {
         let line_offset = offset;
         offset += raw_line.len();
-        // Lossy rather than strict: invalid UTF-8 is corruption of the same
-        // kind as a torn line. Strip NUL bytes (flash-storage corruption), as
-        // the reader does.
-        let cleaned: String = String::from_utf8_lossy(raw_line)
-            .chars()
-            .filter(|c| *c != '\0')
-            .collect();
+        // A verified OTLP run must be readable by the format's UTF-8 reader.
+        let line = if otlp_time {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(raw_line).map_err(|error| {
+                TemporalScanFailure::InvalidUtf8 {
+                    line: line_number + 1,
+                    offset: line_offset + error.valid_up_to(),
+                }
+            })?)
+        } else {
+            String::from_utf8_lossy(raw_line)
+        };
+        let cleaned: String = line.chars().filter(|c| *c != '\0').collect();
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             continue;
@@ -297,10 +308,7 @@ fn scan_temporal_runs(
             Err(_) => {
                 // The OTLP decoder can ignore extension values that `Value`
                 // cannot represent. Never classify such a line as discarded.
-                if otlp_time
-                    && (std::str::from_utf8(raw_line).is_err()
-                        || crate::format::oteljson::decode_request(trimmed).is_ok())
-                {
+                if otlp_time && crate::format::oteljson::decode_request(trimmed).is_ok() {
                     return Err(TemporalScanFailure::UnusableRecord {
                         line: line_number + 1,
                         offset: line_offset,
@@ -511,6 +519,15 @@ fn plan_ingest_runs(
     let end = source_offset + content.len() as u64;
     match scan_temporal_runs(content, field, config.timestamp_unit) {
         Ok(runs) => Ok(runs),
+        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => {
+            Err(tinyfs::Error::Other(format!(
+                "logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {line} of the new \
+                 bytes [{source_offset}, {end})); nothing was written to {pond_dest} and the \
+                 ingest offset did not advance",
+                source.display(),
+                source_offset + offset as u64,
+            )))
+        }
         Err(TemporalScanFailure::UnusableRecord { line, offset }) => {
             Err(tinyfs::Error::Other(format!(
                 "logfile-ingest: refusing to ingest {} into {pond_dest}: the JSON record at byte \
@@ -546,11 +563,15 @@ async fn write_ingest_runs(
     let mut runs = plan_ingest_runs(config, content, pond_dest, source, source_offset)?
         .into_iter()
         .peekable();
+    if runs.peek().is_none() {
+        return Ok(());
+    }
+    let file = root
+        .open_file_for_write_with_type(pond_dest, EntryType::FilePhysicalSeries)
+        .await?;
     while let Some(run) = runs.next() {
         let end = runs.peek().map_or(content.len(), |next| next.start);
-        let mut writer = root
-            .async_writer_path_with_type(pond_dest, EntryType::FilePhysicalSeries)
-            .await?;
+        let mut writer = file.async_writer().await?;
         writer
             .write_all(&content[run.start..end])
             .await
@@ -1931,6 +1952,23 @@ mod tests {
         assert_eq!(
             scan_temporal_runs(empty.as_bytes(), "ts", TimestampUnit::Seconds),
             Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_in_an_empty_otlp_scope_rejects_the_whole_append() {
+        let mut content = format!(
+            "{}\n{}",
+            otlp_line(&["1234"]),
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":""#
+        )
+        .into_bytes();
+        let offset = content.len();
+        content.push(0xff);
+        content.extend_from_slice(b"\"}}]}]}\n");
+        assert_eq!(
+            scan_temporal_runs(&content, "timeUnixNano", TimestampUnit::Nanoseconds),
+            Err(TemporalScanFailure::InvalidUtf8 { line: 2, offset })
         );
     }
 

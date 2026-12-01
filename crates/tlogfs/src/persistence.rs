@@ -105,8 +105,13 @@ pub struct InnerState {
     /// later `store_node`, so a replicated mtime has to survive the gap; it is
     /// consumed when the row is written.
     pending_mtimes: HashMap<FileID, i64>,
-    /// Track pre-allocated version numbers for async writes in progress
-    allocated_versions: HashMap<FileID, Vec<i64>>,
+    /// Version allocation state for the lifetime of this Delta snapshot.
+    versions: HashMap<FileID, VersionWatermark>,
+    /// Pending rows already reflected in `versions`, including explicit imports.
+    indexed_records: usize,
+    /// The last series writer's partial Bao block. The pending-row count
+    /// invalidates it on any intervening append, including explicit imports.
+    series_tail: Option<(FileID, usize, Vec<u8>)>,
     /// Reason the transaction was poisoned by a failed write, if any. Commit
     /// must fail while this is set, and it carries the originating message so
     /// the commit error can say what actually went wrong rather than only that
@@ -120,6 +125,78 @@ pub struct InnerState {
     /// Used by cross-pond import to register imported files in the same
     /// Delta commit as the normal OpLog records. Each entry is (path, size, part_id).
     external_add_actions: Vec<ExternalAddAction>,
+}
+
+#[derive(Default)]
+struct VersionWatermark {
+    pending_or_reserved: i64,
+    committed: Option<i64>,
+    /// An imported merge can occupy a range other than its physical version.
+    max_collapse_bound: i64,
+}
+
+fn pending_record_owner(row: &OplogEntry) -> Result<FileID, TLogFSError> {
+    let pond = row.pond_id.parse().map_err(|e| {
+        TLogFSError::Internal(format!(
+            "invalid pending pond_id {:?} for node {} version {}: {e}",
+            row.pond_id, row.node_id, row.version
+        ))
+    })?;
+    Ok(FileID::new_from_ids(row.part_id, row.node_id, pond))
+}
+
+pub(crate) struct WriterHead {
+    pub entry_type: EntryType,
+    pub previous: Option<utilities::bao_outboard::SeriesOutboard>,
+    pub pending_bytes: Vec<u8>,
+    pub version: i64,
+    pub store_path: PathBuf,
+    pub record_count: usize,
+}
+
+#[derive(Deserialize)]
+struct MetadataCandidate {
+    version: i64,
+    timestamp: i64,
+    size: Option<i64>,
+    collapsed_from: Option<i64>,
+    collapsed_through: Option<i64>,
+    #[serde(skip)]
+    pending_index: Option<usize>,
+}
+
+impl MetadataCandidate {
+    fn live_content(rows: &[Self]) -> impl DoubleEndedIterator<Item = &Self> {
+        let ranges: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.version,
+                    crate::schema::CollapseRange::new(
+                        row.version,
+                        row.collapsed_from,
+                        row.collapsed_through,
+                    ),
+                )
+            })
+            .collect();
+        crate::schema::live_series_indices(&ranges)
+            .into_iter()
+            .map(move |index| &rows[index])
+            .filter(|row| row.size.unwrap_or(0) > 0)
+    }
+
+    fn predicate(&self, id: FileID) -> String {
+        format!(
+            "pond_id = '{}' AND part_id = '{}' AND node_id = '{}' AND version = {} \
+                 AND timestamp = to_timestamp_micros({})",
+            id.pond_id(),
+            id.part_id(),
+            id.node_id(),
+            self.version,
+            self.timestamp
+        )
+    }
 }
 
 /// An external parquet file to register as a Delta Add action at commit time.
@@ -272,6 +349,15 @@ fn file_version_info_from_metadata(
             }
             if let Some(attributes) = &record.extended_attributes {
                 _ = metadata.insert("extended_attributes".to_string(), attributes.clone());
+            }
+            if let Some(through) = record.collapsed_through {
+                // A merged row has a fresh physical version but contributes bytes
+                // at the original range position, including for format-cache reads.
+                _ = metadata.insert(
+                    "collapsed_from".to_string(),
+                    record.collapsed_from.unwrap_or(0).to_string(),
+                );
+                _ = metadata.insert("collapsed_through".to_string(), through.to_string());
             }
             if let Some(fingerprint) = &record.series_schema_fingerprint {
                 _ = metadata.insert("series_schema_fingerprint".to_string(), fingerprint.clone());
@@ -1942,8 +2028,13 @@ impl State {
     /// uses, or a caller could silently commit a `FilePhysicalSeries`/
     /// `TablePhysicalSeries` row with no logical leaf identity (item 5,
     /// `docs/logical-series-identity-design.md`).
-    pub async fn add_oplog_entry(&self, entry: OplogEntry) -> Result<(), TLogFSError> {
+    pub async fn add_oplog_entry(&self, mut entry: OplogEntry) -> Result<(), TLogFSError> {
         let _mutation = self.begin_mutation()?;
+        // Commit assigns unstamped rows to the local pond. Make that identity
+        // visible immediately to subsequent same-transaction write allocation.
+        if entry.pond_id.is_empty() {
+            entry.pond_id.clone_from(&self.pond_id);
+        }
         self.inner.lock().await.push_stamped_entry(entry).await?;
         self.mark_mutated()?;
         Ok(())
@@ -2196,7 +2287,7 @@ impl PersistenceLayer for State {
             let has_pending = !inner.records.is_empty()
                 || !inner.pending_files.is_empty()
                 || !inner.pending_mtimes.is_empty()
-                || !inner.allocated_versions.is_empty()
+                || inner.versions.values().any(|v| v.pending_or_reserved > 0)
                 || !inner.external_add_actions.is_empty()
                 || inner
                     .directories
@@ -2401,6 +2492,116 @@ impl State {
     pub async fn allocate_version_for_write(&self, id: FileID) -> Result<i64, TLogFSError> {
         self.coherence.ensure_open().map_other()?;
         self.inner.lock().await.allocate_version_for_write(id).await
+    }
+
+    /// Reserve a version and capture its Bao baseline from the same view of
+    /// pending rows, including its partial block on a cold append.
+    pub(crate) async fn writer_head(
+        &self,
+        id: FileID,
+        collapse_prior: bool,
+    ) -> TinyFSResult<WriterHead> {
+        use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+        self.coherence.ensure_open()?;
+        let mut inner = self.inner.lock().await;
+        let record_count = inner.records.len();
+        let cached = inner
+            .series_tail
+            .take_if(|(file, count, _)| *file == id && *count == record_count);
+        let (metadata, candidates, tail) = match cached {
+            Some((_, _, pending)) if !inner.pending_files.contains_key(&id) => (
+                inner
+                    .records
+                    .last()
+                    .expect("cached series append")
+                    .metadata(),
+                Vec::new(),
+                Some(pending),
+            ),
+            _ => {
+                let (meta, rows) = inner.metadata_and_candidates(id).await?;
+                (meta, rows, None)
+            }
+        };
+        let version = inner.allocate_version_for_write(id).await.map_other()?;
+        let previous = if !collapse_prior
+            && metadata.entry_type == EntryType::FilePhysicalSeries
+            && version > 1
+        {
+            if metadata.bao_outboard.is_none() {
+                warn!(
+                    "FilePhysicalSeries {id} has no previous bao_outboard, cumulative_blake3 may be incorrect"
+                );
+            }
+            metadata
+                .bao_outboard
+                .as_deref()
+                .map(SeriesOutboard::from_bytes)
+                .transpose()
+                .map_other_context("Failed to deserialize previous bao_outboard")?
+        } else {
+            None
+        };
+        let pending_bytes = match (&previous, tail) {
+            (Some(_), Some(bytes)) => bytes,
+            (Some(prev), None) => {
+                let size = (prev.cumulative_size % BLOCK_SIZE as u64) as usize;
+                inner
+                    .read_series_tail(id, version, size, &candidates)
+                    .await?
+            }
+            (None, _) => Vec::new(),
+        };
+        Ok(WriterHead {
+            entry_type: metadata.entry_type,
+            previous,
+            pending_bytes,
+            version,
+            store_path: inner.path.clone(),
+            record_count,
+        })
+    }
+
+    pub(crate) async fn remember_series_tail(
+        &self,
+        id: FileID,
+        version: i64,
+        before: usize,
+        pending: Vec<u8>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        // Only a new, nonempty loose row beyond every prior version/range
+        // is necessarily the live tail. Overrides and intervening imports
+        // must go through the ordinary content-order selection instead.
+        if inner.records.len() == before + 1
+            && let Some(row) = inner.records.last()
+            && row.node_id == id.node_id()
+            && row.part_id == id.part_id()
+            && row.pond_id == id.pond_id().to_string()
+            && row.file_type == EntryType::FilePhysicalSeries
+            && row.version == version
+            && row.size.is_some_and(|size| size > 0)
+            && row.collapsed_through.is_none()
+            && version > inner.versions[&id].max_collapse_bound
+        {
+            inner.series_tail = Some((id, before + 1, pending));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_series_tail(
+        &self,
+        id: FileID,
+        before_version: i64,
+        size: usize,
+    ) -> TinyFSResult<Vec<u8>> {
+        self.coherence.ensure_open()?;
+        let inner = self.inner.lock().await;
+        let rows = inner.metadata_candidates(id).await?;
+        inner
+            .read_series_tail(id, before_version, size, &rows)
+            .await
     }
 
     /// Mark transaction as poisoned (failed write)
@@ -2696,7 +2897,9 @@ impl InnerState {
             directories: HashMap::new(),
             pending_files: HashMap::new(),
             pending_mtimes: HashMap::new(),
-            allocated_versions: HashMap::new(),
+            versions: HashMap::new(),
+            indexed_records: 0,
+            series_tail: None,
             poisoned: None,
             session_context: ctx,
             txn_seq,
@@ -2845,9 +3048,15 @@ impl InnerState {
     }
 
     /// Begin a new transaction
+    fn take_records(&mut self) -> Vec<OplogEntry> {
+        self.versions.clear();
+        self.indexed_records = 0;
+        self.series_tail = None;
+        std::mem::take(&mut self.records)
+    }
+
     async fn begin_impl(&mut self) -> Result<(), TLogFSError> {
-        // Clear any stale state (should be clean already, but just in case)
-        self.records.clear();
+        drop(self.take_records());
         self.directories.clear();
 
         debug!("Started transaction");
@@ -2957,88 +3166,64 @@ impl InnerState {
         Ok(())
     }
 
-    /// Get the next version number for a specific node (current max + 1)
-    async fn get_next_version_for_node(&mut self, id: FileID) -> Result<i64, TLogFSError> {
-        debug!("get_next_version_for_node called for node_id={id}");
-
-        // Query all records for this node and find the maximum version
-        match self.query_records(id).await {
-            Ok(records) => {
-                let record_count = records.len();
-                debug!("get_next_version_for_node found {record_count} existing records");
-
-                // Log all versions found for debugging duplicates
-                if !records.is_empty() {
-                    let versions: Vec<i64> = records.iter().map(|r| r.version).collect();
-                    debug!(
-                        "get_next_version_for_node existing versions for {id}: {:?}",
-                        versions
-                    );
-                }
-
-                let next_version = if records.is_empty() {
-                    // This is a new node - check allocated_versions first
-                    let allocated = self.allocated_versions.get(&id).and_then(|v| v.last());
-                    if let Some(&max_allocated) = allocated {
-                        // Someone already allocated versions for this file
-                        debug!(
-                            "get_next_version_for_node: new node with allocated versions, max_allocated={max_allocated}, returning next_version={}",
-                            max_allocated + 1
-                        );
-                        max_allocated + 1
-                    } else {
-                        debug!("get_next_version_for_node: new node, starting with version 1");
-                        1
-                    }
-                } else {
-                    // This is an existing node Find max version from both records and allocated.
-                    let max_record_version = records
-                        .iter()
-                        .map(|r| r.version)
-                        .max()
-                        .expect("records is non-empty");
-
-                    let max_allocated = self
-                        .allocated_versions
-                        .get(&id)
-                        .and_then(|v| v.last())
-                        .copied()
-                        .unwrap_or(0);
-
-                    let max_version = std::cmp::max(max_record_version, max_allocated);
-                    let next_version = max_version + 1;
-                    debug!(
-                        "get_next_version_for_node: existing node with max_record_version={max_record_version}, max_allocated={max_allocated}, returning next_version={next_version}"
-                    );
-                    next_version
-                };
-
-                Ok(next_version)
-            }
-            Err(e) => {
-                let error_str = format!("{:?}", e);
-                debug!("get_next_version_for_node query failed: {error_str}");
-                // Critical error: cannot determine proper version sequence
-                Err(TLogFSError::ArrowMessage(format!(
-                    "Cannot determine next version for node {id}: query failed: {e}"
-                )))
-            }
-        }
+    async fn allocate_version_for_write(&mut self, id: FileID) -> Result<i64, TLogFSError> {
+        let next = self.get_next_version_for_node(id).await?;
+        self.versions
+            .get_mut(&id)
+            .expect("seeded watermark")
+            .pending_or_reserved = next;
+        Ok(next)
     }
 
-    /// Pre-allocate version number for async write
-    /// This is called when async_writer() is created, BEFORE any data is written
-    async fn allocate_version_for_write(&mut self, id: FileID) -> Result<i64, TLogFSError> {
-        let next_version = self.get_next_version_for_node(id).await?;
-
-        // Track this allocated version
-        self.allocated_versions
-            .entry(id)
-            .or_default()
-            .push(next_version);
-
-        debug!("Allocated version {next_version} for file {id} (pending write)");
-        Ok(next_version)
+    /// Get the next version number for a specific node (current max + 1)
+    async fn get_next_version_for_node(&mut self, id: FileID) -> Result<i64, TLogFSError> {
+        for row in &self.records[self.indexed_records..] {
+            let owner = pending_record_owner(row)?;
+            let watermark = self.versions.entry(owner).or_default();
+            watermark.pending_or_reserved = watermark.pending_or_reserved.max(row.version);
+            if let Some(hi) = row.collapsed_through {
+                watermark.max_collapse_bound = watermark
+                    .max_collapse_bound
+                    .max(hi)
+                    .max(row.collapsed_from.unwrap_or(0));
+            }
+        }
+        self.indexed_records = self.records.len();
+        let committed = if let Some(version) = self.versions.get(&id).and_then(|v| v.committed) {
+            version
+        } else {
+            #[derive(Deserialize)]
+            struct Maxima {
+                version: Option<i64>,
+                range_start: Option<i64>,
+                range_end: Option<i64>,
+            }
+            let rows: Vec<Maxima> = self
+                .query_oplog_rows(&format!(
+                    "SELECT MAX(version) AS version, MAX(collapsed_from) AS range_start, \
+                 MAX(collapsed_through) AS range_end FROM delta_table \
+                 WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}'",
+                    id.pond_id(),
+                    id.part_id(),
+                    id.node_id()
+                ))
+                .await?;
+            let maxima = rows.first().ok_or_else(|| {
+                TLogFSError::Internal(format!("missing version aggregate for {id}"))
+            })?;
+            let committed = maxima.version.unwrap_or(0);
+            let watermark = self.versions.entry(id).or_default();
+            watermark.committed = Some(committed);
+            watermark.max_collapse_bound = watermark
+                .max_collapse_bound
+                .max(maxima.range_start.unwrap_or(0))
+                .max(maxima.range_end.unwrap_or(0));
+            committed
+        };
+        committed
+            .max(self.versions[&id].pending_or_reserved)
+            .checked_add(1)
+            .ok_or_else(|| TLogFSError::Internal(format!("version overflow for node {id}")))
     }
 
     /// Poison the transaction due to write failure
@@ -3309,7 +3494,7 @@ impl InnerState {
 
         self.flush_directory_operations().await?;
 
-        let mut records = std::mem::take(&mut self.records);
+        let mut records = self.take_records();
 
         if records.is_empty() && self.external_add_actions.is_empty() {
             debug!("Committing read-only transaction");
@@ -3529,7 +3714,6 @@ impl InnerState {
             finalized.version, record_count, external_count,
         );
 
-        self.records.clear();
         self.directories.clear();
 
         Ok(Some(finalized))
@@ -3706,7 +3890,9 @@ impl InnerState {
     /// `TablePhysicalSeries` row must use in place of `self.records.push`
     /// directly (see [`Self::stamp_and_validate_series_entry`]).
     async fn push_stamped_entry(&mut self, mut entry: OplogEntry) -> Result<(), TLogFSError> {
+        let owner = pending_record_owner(&entry)?;
         self.stamp_and_validate_series_entry(&mut entry).await?;
+        _ = self.pending_files.remove(&owner);
         self.records.push(entry);
         Ok(())
     }
@@ -3745,22 +3931,7 @@ impl InnerState {
             debug!("Using pre-allocated version {allocated} for file {id}");
             allocated
         } else {
-            // Legacy path: calculate version now (for backward compatibility)
-            // Check if there's already an entry for this node in this transaction
-            let existing_entry = self.records.iter().find(|e| {
-                e.node_id == id.node_id()
-                    && e.part_id == id.part_id()
-                    && e.pond_id == id.pond_id().to_string()
-            });
-
-            if existing_entry.is_some() {
-                // There's already a version in this transaction.
-                // ALWAYS get next version - never reuse (this is an immutable log).
-                self.get_next_version_for_node(id).await?
-            } else {
-                // New entry - calculate next version
-                self.get_next_version_for_node(id).await?
-            }
+            self.get_next_version_for_node(id).await?
         };
 
         let txn_seq = self.txn_seq; // Capture for use in match arms
@@ -3926,9 +4097,6 @@ impl InnerState {
             "Appending new version {} for node {id} (immutable log - no replacements)",
             entry.version
         );
-
-        // Remove from pending_files since it now has actual content
-        _ = self.pending_files.remove(&id);
 
         // Set bao_outboard if provided
         let mut entry = entry;
@@ -4278,10 +4446,7 @@ impl InnerState {
             }
         }
 
-        // Get the current version from existing records to increment it
-        let records = self.query_records(id).await?;
-        let current_version = records.first().map(|r| r.version).unwrap_or(0);
-        let new_version = current_version + 1;
+        let new_version = self.get_next_version_for_node(id).await?;
 
         let entry = OplogEntry::new_dynamic_node(
             id,
@@ -4704,33 +4869,7 @@ impl InnerState {
         node_factory::create_symlink_node(id, target, state)
     }
 
-    async fn metadata(&mut self, id: FileID) -> TinyFSResult<NodeMetadata> {
-        debug!("metadata: querying id={id}");
-
-        // Check if this is a pending file (created but not yet written)
-        if let Some(&entry_type) = self.pending_files.get(&id) {
-            debug!("metadata: found pending file {id}, returning default metadata");
-            return Ok(NodeMetadata {
-                entry_type,
-                size: Some(0),
-                blake3: None,
-                bao_outboard: None, // No bao-tree data yet
-                version: 0,         // No version yet - will be 1 when first written
-                timestamp: Utc::now().timestamp_micros(),
-            });
-        }
-
-        #[derive(Deserialize)]
-        struct Candidate {
-            version: i64,
-            timestamp: i64,
-            size: Option<i64>,
-            collapsed_from: Option<i64>,
-            collapsed_through: Option<i64>,
-            #[serde(skip)]
-            pending_index: Option<usize>,
-        }
-
+    async fn metadata_candidates(&self, id: FileID) -> TinyFSResult<Vec<MetadataCandidate>> {
         let pond_id = id.pond_id().to_string();
         let predicate = format!(
             "pond_id = '{pond_id}' AND part_id = '{}' AND node_id = '{}'",
@@ -4739,7 +4878,7 @@ impl InnerState {
         );
         let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
         let limit = if byte_series { "" } else { " LIMIT 1" };
-        let mut candidates: Vec<Candidate> = self
+        let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
                 "SELECT version, timestamp, size, collapsed_from, collapsed_through \
                  FROM delta_table WHERE {predicate} ORDER BY version DESC, timestamp DESC{limit}"
@@ -4755,7 +4894,7 @@ impl InnerState {
                         && record.node_id == id.node_id()
                         && record.pond_id == pond_id
                 })
-                .map(|(index, record)| Candidate {
+                .map(|(index, record)| MetadataCandidate {
                     version: record.version,
                     timestamp: record.timestamp,
                     size: record.size,
@@ -4765,52 +4904,110 @@ impl InnerState {
                 }),
         );
         candidates.sort_by_key(|row| std::cmp::Reverse((row.version, row.timestamp)));
+        Ok(candidates)
+    }
 
-        // For a FilePhysicalSeries the newest *content* is not necessarily the
-        // highest *version*: size-tiered collapse appends a merged run with a
-        // fresh (highest) version number while that run stands for versions in
-        // the middle of the byte stream. The append path resumes its cumulative
-        // bao state from this record, so it must be the row covering the end of
-        // the stream -- the last live row in range order -- not the highest version.
-        let selected = if byte_series {
-            let ranges: Vec<_> = candidates
-                .iter()
-                .map(|row| {
-                    (
-                        row.version,
-                        crate::schema::CollapseRange::new(
-                            row.version,
-                            row.collapsed_from,
-                            row.collapsed_through,
-                        ),
-                    )
-                })
-                .collect();
-            crate::schema::live_series_indices(&ranges)
-                .into_iter()
-                .rfind(|index| candidates[*index].size.unwrap_or(0) > 0)
-                .unwrap_or(0)
+    /// Reconstruct only the missing partial block on a cold append. Merged
+    /// historical rows occupy their range position, not their version order.
+    async fn read_series_tail(
+        &self,
+        id: FileID,
+        before_version: i64,
+        size: usize,
+        rows: &[MetadataCandidate],
+    ) -> TinyFSResult<Vec<u8>> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut tail = vec![0; size];
+        let mut remaining = size;
+        for row in MetadataCandidate::live_content(rows).rev() {
+            if remaining == 0 {
+                break;
+            }
+            if row.version >= before_version {
+                continue;
+            }
+            let record = if let Some(index) = row.pending_index {
+                self.records[index].clone()
+            } else {
+                let records: Vec<OplogEntry> = self
+                    .query_oplog_rows(&format!(
+                        "SELECT * FROM delta_table WHERE {} LIMIT 1",
+                        row.predicate(id)
+                    ))
+                    .await
+                    .map_err(error_utils::to_tinyfs_error)?;
+                records.into_iter().next().ok_or_else(|| {
+                    tinyfs::Error::not_found(format!("Node {id} version {}", row.version))
+                })?
+            };
+            let end = record.content.as_ref().map_or_else(
+                || row.size.expect("nonempty live row") as u64,
+                |content| content.len() as u64,
+            );
+            let start = end.saturating_sub(remaining as u64);
+            let bytes = self.read_file_record_range(record, start..end).await?;
+            tail[remaining - bytes.len()..remaining].copy_from_slice(&bytes);
+            remaining -= bytes.len();
+        }
+        if remaining != 0 {
+            return Err(tinyfs::Error::Other(format!(
+                "Could not read {size} pending bytes from file {id}: {remaining} bytes missing"
+            )));
+        }
+        Ok(tail)
+    }
+
+    async fn metadata(&self, id: FileID) -> TinyFSResult<NodeMetadata> {
+        self.metadata_and_candidates(id).await.map(|(meta, _)| meta)
+    }
+
+    async fn metadata_and_candidates(
+        &self,
+        id: FileID,
+    ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
+        if let Some(&entry_type) = self.pending_files.get(&id) {
+            return Ok((
+                NodeMetadata {
+                    entry_type,
+                    size: Some(0),
+                    blake3: None,
+                    bao_outboard: None,
+                    version: 0,
+                    timestamp: Utc::now().timestamp_micros(),
+                },
+                Vec::new(),
+            ));
+        }
+
+        let candidates = self.metadata_candidates(id).await?;
+        // A merged historical run can have the highest version without
+        // covering the end of the stream. Resume from the last live bytes.
+        let selected = if id.entry_type() == EntryType::FilePhysicalSeries {
+            MetadataCandidate::live_content(&candidates)
+                .next_back()
+                .or(candidates.first())
         } else {
-            0
+            candidates.first()
         };
-        let Some(selected) = candidates.get(selected) else {
+        let Some(selected) = selected else {
             return Err(tinyfs::Error::not_found(format!("Node {id}")));
         };
         if let Some(index) = selected.pending_index {
-            return Ok(self.records[index].metadata());
+            return Ok((self.records[index].metadata(), candidates));
         }
 
         // Fetch the selected outboard, never the history's contents/outboards.
         let records: Vec<crate::schema::NodeMetadataRecord> = self
             .query_oplog_rows(&format!(
                 "SELECT file_type, timestamp, version, blake3, size, bao_outboard \
-                 FROM delta_table WHERE {predicate} AND version = {} \
-                 AND timestamp = to_timestamp_micros({}) LIMIT 1",
-                selected.version, selected.timestamp
+                 FROM delta_table WHERE {} LIMIT 1",
+                selected.predicate(id)
             ))
             .await
             .map_err(error_utils::to_tinyfs_error)?;
-        records
+        let metadata = records
             .into_iter()
             .next()
             .map(crate::schema::NodeMetadataRecord::into_metadata)
@@ -4819,7 +5016,8 @@ impl InnerState {
                     "Selected metadata revision ({}, {}) for node {id} disappeared from the snapshot",
                     selected.version, selected.timestamp
                 ))
-            })
+            })?;
+        Ok((metadata, candidates))
     }
 
     // Versioning operations implementation
@@ -7835,6 +8033,194 @@ mod metadata_query_tests {
             .expect("series writer");
         writer.write_all(bytes).await.expect("write series");
         writer.shutdown().await.expect("close series");
+    }
+
+    #[tokio::test]
+    async fn reservations_and_imports_share_one_node_scoped_version_watermark() {
+        let (_dir, mut persistence, id) = fixture().await;
+        commit_rows(&mut persistence, vec![row(id, 9), row(id, 2)]).await;
+        let tx = persistence.begin_test().await.expect("begin write");
+        let state = tx.state().expect("state");
+        let scans = record_scans(&state).await;
+        assert_eq!(
+            state.allocate_version_for_write(id).await.expect("reserve"),
+            10
+        );
+        assert_eq!(
+            state.allocate_version_for_write(id).await.expect("reserve"),
+            11
+        );
+
+        let foreign = FileID::new_from_ids(id.part_id(), id.node_id(), uuid7::uuid7());
+        state
+            .add_oplog_entry(row(foreign, 100))
+            .await
+            .expect("foreign import");
+        let mut local = row(id, 40);
+        local.pond_id.clear();
+        state.add_oplog_entry(local).await.expect("local import");
+        state
+            .add_oplog_entry(row(id, 15))
+            .await
+            .expect("older import");
+        state
+            .store_file_content_ref(
+                id,
+                crate::file_writer::ContentRef::Small(vec![1]),
+                crate::file_writer::FileMetadata::Data,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("unreserved write");
+        assert_eq!(
+            state.allocate_version_for_write(id).await.expect("reserve"),
+            42
+        );
+        {
+            let scans = scans.lock().expect("scans");
+            assert_eq!(scans.len(), 1, "{scans:?}");
+            assert!(
+                !scans[0]
+                    .columns
+                    .iter()
+                    .any(|c| c == "content" || c == "bao_outboard")
+            );
+        }
+        let mut malformed = row(id, 50);
+        malformed.pond_id = "invalid-owner".to_string();
+        state.inner.lock().await.records.push(malformed);
+        let err = state
+            .allocate_version_for_write(id)
+            .await
+            .expect_err("malformed pending owner");
+        assert!(err.to_string().contains("invalid-owner"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn consecutive_series_writers_preserve_runs_without_history_scans() {
+        use tokio::io::AsyncWriteExt;
+        use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+        let (_dir, mut persistence, _) = fixture().await;
+        let path = "/series.log";
+        let mut stream = vec![b'x'; BLOCK_SIZE - 4];
+        let tx = persistence.begin_test().await.expect("begin seed");
+        let root = tx.root().await.expect("root");
+        append_series(&root, path, &stream).await;
+        tx.commit_test().await.expect("commit seed");
+
+        let tx = persistence.begin_test().await.expect("begin append");
+        let root = tx.root().await.expect("root");
+        let state = tx.state().expect("state");
+        let id = root.get_node_path(path).await.expect("file").id();
+        append_series(&root, path, b"\n").await;
+        stream.push(b'\n');
+        let file = root
+            .open_file_for_write_with_type(path, EntryType::FilePhysicalSeries)
+            .await
+            .expect("open destination");
+        let scans = record_scans(&state).await;
+        for i in 0..8 {
+            let (bytes, attrs, time) = if i % 2 == 0 {
+                (
+                    b"timed\n".as_slice(),
+                    r#"{"watertown.timestamp_column":"ts"}"#,
+                    Some(i),
+                )
+            } else {
+                (b"empty\n".as_slice(), r#"{"points":"none"}"#, None)
+            };
+            let mut writer = file.async_writer().await.expect("writer");
+            writer.write_all(bytes).await.expect("write");
+            if let Some(t) = time {
+                writer.set_temporal_metadata(t, t, "ts".to_string());
+            }
+            writer.set_exact_logical_attributes(attrs.as_bytes().to_vec());
+            writer.shutdown().await.expect("shutdown");
+            stream.extend_from_slice(bytes);
+
+            let inner = state.inner.lock().await;
+            let record = inner.records.last().expect("queued run");
+            assert_eq!(record.version, i + 3);
+            assert_eq!(record.content.as_deref(), Some(bytes));
+            assert_eq!(record.extended_attributes.as_deref(), Some(attrs));
+            assert_eq!((record.min_event_time, record.max_event_time), (time, time));
+            let leaf =
+                sync_store::content::file_leaf_hash(bytes, time, time, Some(attrs)).expect("hash");
+            assert_eq!(record.logical_leaf_hash, Some(leaf.to_hex()));
+            let outboard =
+                SeriesOutboard::from_bytes(record.bao_outboard.as_deref().expect("outboard"))
+                    .expect("decode");
+            assert_eq!(outboard.cumulative_size, stream.len() as u64);
+            assert_eq!(
+                outboard.cumulative_blake3,
+                SeriesOutboard::first_version(&stream).cumulative_blake3
+            );
+        }
+        assert!(
+            scans.lock().expect("scans").is_empty(),
+            "reopened writers scanned Delta"
+        );
+
+        // An explicitly versioned import between writers must invalidate the
+        // hot partial block as well as advance the next version.
+        let mut imported = OplogEntry::new_small_file(id, 10, 70, b"import".to_vec(), 3);
+        stream.extend_from_slice(b"import");
+        let mut outboard = SeriesOutboard::first_version(&stream);
+        outboard.version_size = 6;
+        imported.set_bao_outboard(outboard.to_bytes());
+        state.add_oplog_entry(imported).await.expect("import");
+        append_series(&root, path, b"end").await;
+        stream.extend_from_slice(b"end");
+        let meta = state.metadata(id).await.expect("latest");
+        assert_eq!(meta.version, 71);
+        assert_eq!(
+            SeriesOutboard::from_bytes(&meta.bao_outboard.expect("outboard"))
+                .expect("decode")
+                .cumulative_blake3,
+            SeriesOutboard::first_version(&stream).cumulative_blake3
+        );
+    }
+
+    #[tokio::test]
+    async fn series_writer_only_reuses_a_live_append_as_its_tail() {
+        use utilities::bao_outboard::SeriesOutboard;
+
+        let (_dir, mut persistence, _) = fixture().await;
+        let path = "/series.log";
+        let tx = persistence.begin_test().await.expect("begin seed");
+        let root = tx.root().await.expect("root");
+        append_series(&root, path, b"").await;
+        let id = root.get_node_path(path).await.expect("file").id();
+        // A raw import can carry a range beyond its physical version. The
+        // next two allocated loose versions will not be the live stream tail.
+        let mut merged = OplogEntry::new_small_file(id, 20, 2, b"prefix".to_vec(), 2);
+        merged.collapsed_through = Some(4);
+        merged.set_bao_outboard(SeriesOutboard::first_version(b"prefix").to_bytes());
+        tx.state()
+            .expect("state")
+            .add_oplog_entry(merged)
+            .await
+            .expect("import");
+        tx.commit_test().await.expect("commit fixture");
+
+        let tx = persistence.begin_test().await.expect("begin append");
+        let root = tx.root().await.expect("root");
+        for bytes in [b"hidden one".as_slice(), b"hidden two", b"tail"] {
+            append_series(&root, path, bytes).await;
+        }
+        let meta = tx.state().expect("state").metadata(id).await.expect("tail");
+        assert_eq!(meta.version, 5);
+        let outboard =
+            SeriesOutboard::from_bytes(&meta.bao_outboard.expect("outboard")).expect("decode");
+        assert_eq!(
+            outboard.cumulative_blake3,
+            SeriesOutboard::first_version(b"prefixtail").cumulative_blake3
+        );
     }
 
     #[tokio::test]

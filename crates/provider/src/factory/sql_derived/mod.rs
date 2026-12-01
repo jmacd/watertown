@@ -1414,20 +1414,6 @@ impl SqlDerivedFile {
             return Ok(Some(unique_table_name));
         }
 
-        let scheme = pattern.scheme();
-        let is_format_provider = crate::FormatRegistry::get_provider(scheme).is_some();
-
-        let listing_table_provider = if is_format_provider {
-            self.build_format_provider_table(pattern_name, scheme, &queryable_files, bounds)
-                .await?
-        } else if queryable_files.len() == 1 {
-            self.build_single_file_provider(pattern_name, &queryable_files[0], context, bounds)
-                .await?
-        } else {
-            self.build_multi_file_provider(pattern_name, &queryable_files, context, bounds)
-                .await?
-        };
-
         debug!(
             "[SEARCH] SQL-DERIVED: Registering table '{}' (pattern: '{}') with DataFusion...",
             unique_table_name, pattern_name
@@ -1435,7 +1421,7 @@ impl SqlDerivedFile {
 
         // Apply user transforms first (before scope prefix)
         let table_provider = self
-            .apply_transforms(listing_table_provider, pattern_name)
+            .table_for_files(pattern_name, pattern, &queryable_files, context, bounds)
             .await?;
 
         // Then wrap with ScopePrefixTableProvider if scope prefix is configured
@@ -1767,6 +1753,28 @@ impl SqlDerivedFile {
     ) -> TinyFSResult<(HashMap<String, String>, std::collections::HashSet<String>)> {
         self.register_source_tables_bounded(id, context, tinyfs::SeriesReadBounds::NONE, None)
             .await
+    }
+
+    pub(crate) async fn table_for_files(
+        &self,
+        pattern_name: &str,
+        pattern: &crate::Url,
+        files: &[tinyfs::NodePath],
+        context: &tinyfs::ProviderContext,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> TinyFSResult<Arc<dyn TableProvider>> {
+        let scheme = pattern.scheme();
+        let provider = if crate::FormatRegistry::get_provider(scheme).is_some() {
+            self.build_format_provider_table(pattern_name, scheme, files, bounds)
+                .await?
+        } else if let [file] = files {
+            self.build_single_file_provider(pattern_name, file, context, bounds)
+                .await?
+        } else {
+            self.build_multi_file_provider(pattern_name, files, context, bounds)
+                .await?
+        };
+        self.apply_transforms(provider, pattern_name).await
     }
 
     /// Qualify event-time bounds against each input before constructing it.

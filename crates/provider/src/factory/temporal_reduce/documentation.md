@@ -48,7 +48,12 @@ Append-only file series continue to contribute all live chunks.
 For rotating `oteljson` inputs, a replacement file containing only verified
 zero-point batches cannot supply metric names. When the same output partition
 also matches an archive with readings, schema discovery uses that archive
-until the active file has a metric-bearing version.
+until the active file has a metric-bearing version. If all matches are
+verified empty, an ungrouped reduction with explicit metric columns returns
+the same typed empty result as it does before the first file arrives.
+For example, with `in_pattern: oteljson:///logs/*/*.json` and
+`out_pattern: $0`, each site's files supply only that site's rollup. An
+empty-only rotation leaves its cached buckets unchanged.
 
 ### Grouping dimensions
 

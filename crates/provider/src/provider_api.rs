@@ -832,6 +832,38 @@ impl Provider {
                 .await;
         }
 
+        let matches = self
+            .root()
+            .await?
+            .collect_matches(path)
+            .await
+            .map_err(|e| {
+                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
+            })?;
+        let files = matches
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        self.create_provider_for_nodes_bounded(&url, &files, ctx, bounds)
+            .await
+    }
+
+    pub(crate) async fn create_provider_for_nodes_bounded(
+        &self,
+        url: &Url,
+        files: &[tinyfs::NodePath],
+        ctx: &SessionContext,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        if files.is_empty() {
+            return Err(Error::NoFilesMatched(url.to_string()));
+        }
+        if let [file] = files {
+            let file_url = url.with_path(&file.path().to_string_lossy());
+            return self
+                .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
+                .await;
+        }
         let scheme = url.scheme();
 
         // For external formats with cache: glob-cache path
@@ -842,28 +874,9 @@ impl Provider {
             let format_provider = FormatRegistry::get_provider(scheme)
                 .ok_or_else(|| Error::InvalidUrl(format!("Unknown format: {}", scheme)))?;
 
-            // Expand pattern via TinyFS
-            let root = self.root().await?;
-            let matches = root.collect_matches(path).await.map_err(|e| {
-                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
-            })?;
-
-            if matches.is_empty() {
-                return Err(Error::NoFilesMatched(url_str.to_string()));
-            }
-
-            if matches.len() == 1 {
-                // Single match -- per-node ListingTable
-                let (node_path, _) = &matches[0];
-                let file_url = url.with_path(&node_path.path().to_string_lossy());
-                return self
-                    .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
-                    .await;
-            }
-
             // Multi-file: cache and scan each file's query-selected versions.
-            let mut nodes = Vec::with_capacity(matches.len());
-            for (node_path, _) in &matches {
+            let mut nodes = Vec::with_capacity(files.len());
+            for node_path in files {
                 let file_url = url.with_path(&node_path.path().to_string_lossy());
 
                 nodes.push(
@@ -879,25 +892,22 @@ impl Provider {
 
             log::debug!(
                 "[OK] Glob cache ListingTable for {} files (pattern '{}')",
-                matches.len(),
-                url_str,
+                files.len(),
+                url,
             );
 
             return Ok(provider);
         }
 
         // Fallback: individual providers + typed same-scope combine.
-        let mut table_providers = Vec::new();
-        let _ = self
-            .for_each_match_bounded(url_str, bounds, |tp, file_path| {
-                log::debug!("Matched file: {}", file_path);
-                table_providers.push((file_path, tp));
-                async { Ok(()) }
-            })
-            .await?;
-
-        if table_providers.len() == 1 {
-            return Ok(table_providers.into_iter().next().expect("len == 1").1);
+        let mut table_providers = Vec::with_capacity(files.len());
+        for file in files {
+            let path = file.path();
+            let file_url = url.with_path(&path.to_string_lossy());
+            let provider = self
+                .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
+                .await?;
+            table_providers.push((path.display().to_string(), provider));
         }
 
         if scheme == "hledger" {
@@ -905,9 +915,7 @@ impl Provider {
                 .iter()
                 .map(|(_, table)| table.schema().as_ref().clone());
             _ = arrow::datatypes::Schema::try_merge(schemas).map_err(|e| {
-                Error::Hledger(format!(
-                    "Incompatible annotation schemas for '{url_str}': {e}"
-                ))
+                Error::Hledger(format!("Incompatible annotation schemas for '{url}': {e}"))
             })?;
         }
 
@@ -930,7 +938,7 @@ impl Provider {
         Ok(Arc::new(ViewTable::new(
             combined.logical_plan().clone(),
             Some(format!(
-                "typed PreserveAll combine for wildcard source {url_str}"
+                "typed PreserveAll combine for wildcard source {url}"
             )),
         )))
     }
@@ -1135,7 +1143,7 @@ impl Provider {
     ) -> Result<Option<tinyfs::QueryLineage>> {
         let url = Url::parse(url_str)?;
         let root = self.root().await?;
-        let mut matches = if url.path().contains('*') || url.path().contains('?') {
+        let matches = if url.path().contains('*') || url.path().contains('?') {
             root.collect_matches(url.path()).await.map_err(|error| {
                 Error::InvalidUrl(format!(
                     "Lineage pattern expansion failed for '{}': {error}",
@@ -1145,12 +1153,25 @@ impl Provider {
         } else {
             vec![(self.resolve_url_node(&url).await?, Vec::new())]
         };
-        matches.sort_by_key(|(node, _)| node.path());
-        matches.dedup_by_key(|(node, _)| node.id());
+        self.query_lineage_for_nodes(&url, matches.into_iter().map(|(node, _)| node).collect())
+            .await
+    }
 
-        let mut lineage = tinyfs::QueryLineage::new(format!("pattern:{url}"));
+    pub(crate) async fn query_lineage_for_nodes(
+        &self,
+        url: &Url,
+        mut files: Vec<tinyfs::NodePath>,
+    ) -> Result<Option<tinyfs::QueryLineage>> {
+        files.sort_by_key(tinyfs::NodePath::path);
+        files.dedup_by_key(|node| node.id());
+        let recipe = if url.scheme() == "oteljson" {
+            format!("{}:pattern:{url}", crate::format::oteljson::ROW_RECIPE)
+        } else {
+            format!("pattern:{url}")
+        };
+        let mut lineage = tinyfs::QueryLineage::new(recipe);
         lineage.timestamp_local = true;
-        for (node_path, _) in matches {
+        for node_path in files {
             let file_id = node_path.id();
             if file_id.entry_type().is_dynamic() {
                 let file_node = node_path.as_file().await.map_err(|error| {
@@ -1204,17 +1225,37 @@ impl Provider {
                         .and_then(|values| values.get(name))
                         .and_then(|value| value.parse::<i64>().ok())
                 };
+                let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
+                    crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
+                } else {
+                    (parse("min_event_time"), parse("max_event_time"))
+                };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
-                    identity: match version.blake3 {
-                        Some(hash) => format!("{node_id}:{hash}"),
-                        None => format!("{node_id}:v{}", version.version),
-                    },
-                    min_event_time: parse("min_event_time"),
-                    max_event_time: parse("max_event_time"),
+                    identity: source_version_key(url.scheme(), &node_id, &version),
+                    min_event_time,
+                    max_event_time,
                 });
             }
         }
         Ok(Some(lineage))
+    }
+}
+
+/// An OTLP series is ordered: A, B and A, B, A need distinct freshness
+/// keys even on storage that reports a per-chunk (not cumulative) hash.
+pub(crate) fn source_version_key(
+    scheme: &str,
+    node_id: &tinyfs::NodeID,
+    v: &tinyfs::FileVersionInfo,
+) -> String {
+    match &v.blake3 {
+        Some(hash)
+            if scheme == "oteljson" && v.entry_type == tinyfs::EntryType::FilePhysicalSeries =>
+        {
+            format!("{node_id}:v{}:{hash}", v.version)
+        }
+        Some(hash) => format!("{node_id}:{hash}"),
+        None => format!("{node_id}:v{}", v.version),
     }
 }
 

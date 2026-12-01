@@ -25,8 +25,10 @@ Quote URLs; see the [shared URL rules](../concepts.md) for roots and layering.
 Each line must be an OTLP `ExportMetricsServiceRequest`. Only gauge points
 are extracted; attributes and other metric kinds are not retained. Output is
 `timestamp` (nanoseconds, no Arrow timezone) plus nullable Float64 metric-name
-columns. Points sharing a timestamp form a wide row; repeated metric/timestamp
-values overwrite in encounter order.
+columns. Points sharing a timestamp in **one file** form a wide row, even across
+appended versions. Each metric keeps its last observed value in file order.
+Different files matched by a glob contribute separate rows at the same timestamp.
+Cached reads and temporal reductions use these same rules.
 
 There is no typed provider-specific option object or YAML configuration.
 Provider query options are ignored. Supported reader layers are `+gzip`,

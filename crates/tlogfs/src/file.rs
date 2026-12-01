@@ -4,18 +4,19 @@
 
 use crate::persistence::State;
 use async_trait::async_trait;
-use log::{debug, error, warn};
+use log::{debug, error};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tinyfs::ResultExt;
 use tinyfs::{
-    AsyncReadSeek, Error as TinyFSError, File, FileID, FileMetadataWriter, Metadata, NodeID,
-    NodeMetadata, PartID, persistence::PersistenceLayer,
+    AsyncReadSeek, File, FileID, FileMetadataWriter, Metadata, NodeID, NodeMetadata, PartID,
+    persistence::PersistenceLayer,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::RwLock;
+use utilities::bao_outboard::SeriesOutboard;
 
 /// TLogFS file with transaction-integrated state management
 /// - Integrates write state with Delta Lake transaction lifecycle
@@ -160,20 +161,8 @@ impl OpLogFile {
 
         debug!("OpLogFile::async_writer()");
 
-        // Get the current entry type from metadata to preserve it
-        let metadata = self.state.metadata(self.id).await?;
-        let entry_type = metadata.entry_type;
-
-        // Get store path for HybridWriter
-        let store_path = self.state.store_path().await;
-
-        // PRE-ALLOCATE version number NOW (not in shutdown)
-        // This ensures correct ordering even if multiple writes happen concurrently
-        let allocated_version = self
-            .state
-            .allocate_version_for_write(self.id)
-            .await
-            .map_other()?;
+        let head = self.state.writer_head(self.id, collapse_prior).await?;
+        let allocated_version = head.version;
 
         debug!(
             "Pre-allocated version {allocated_version} for file {}",
@@ -190,46 +179,16 @@ impl OpLogFile {
         // so that cumulative_blake3 is correct for all file sizes. A collapsing
         // write instead starts a fresh baseline: it replaces the prior versions
         // rather than continuing them.
-        let storage = if !collapse_prior
-            && entry_type == tinyfs::EntryType::FilePhysicalSeries
-            && allocated_version > 1
-        {
-            let prev_outboard = metadata.bao_outboard.as_ref().and_then(|bao_bytes| {
-                utilities::bao_outboard::SeriesOutboard::from_bytes(bao_bytes).ok()
-            });
-
-            match prev_outboard {
-                Some(prev) => {
-                    let pending_len = (prev.cumulative_size
-                        % utilities::bao_outboard::BLOCK_SIZE as u64)
-                        as usize;
-
-                    let verified_pending = if pending_len > 0 {
-                        read_pending_bytes(&persistence, file_id, allocated_version, pending_len)
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-
-                    crate::large_files::HybridWriter::resume_from_with_options(
-                        store_path,
-                        &prev,
-                        &verified_pending,
-                        options,
-                    )
-                    .map_other_context("Failed to resume bao state for series append")?
-                }
-                None => {
-                    warn!(
-                        "FilePhysicalSeries version {} has no valid bao_outboard, \
-                         cumulative_blake3 may be incorrect",
-                        allocated_version - 1
-                    );
-                    crate::large_files::HybridWriter::with_options(store_path, options)
-                }
-            }
+        let storage = if let Some(prev) = &head.previous {
+            crate::large_files::HybridWriter::resume_from_with_options(
+                head.store_path,
+                prev,
+                &head.pending_bytes,
+                options,
+            )
+            .map_other_context("Failed to resume bao state for series append")?
         } else {
-            crate::large_files::HybridWriter::with_options(store_path, options)
+            crate::large_files::HybridWriter::with_options(head.store_path, options)
         };
 
         let mut state = self.transaction_state.write().await;
@@ -241,75 +200,14 @@ impl OpLogFile {
             file_id,
             transaction_state,
             writer_guard,
-            entry_type,
+            head.entry_type,
             storage,
             allocated_version,
             collapse_prior,
+            head.previous,
+            head.record_count,
         )))
     }
-}
-
-/// Read the pending tail bytes from previous versions of a FilePhysicalSeries.
-///
-/// The pending bytes are the last `pending_len` bytes of the cumulative content
-/// (all live versions concatenated). They are needed to correctly resume the
-/// bao-tree incremental hash state.
-///
-/// Walks the *live* rows backward in series byte order. Counting down through
-/// version numbers would be wrong once size-tiered collapse is in play: a merged
-/// run is appended with a fresh, highest version number while standing for
-/// content in the middle of the stream, and the versions it superseded still
-/// exist as rows, so a numeric walk would both mis-order the tail and
-/// double-count superseded bytes.
-pub(crate) async fn read_pending_bytes(
-    state: &State,
-    file_id: FileID,
-    allocated_version: i64,
-    pending_len: usize,
-) -> tinyfs::Result<Vec<u8>> {
-    debug!(
-        "Reading {} pending bytes for file {} (versions below {})",
-        pending_len, file_id, allocated_version
-    );
-
-    let records = state
-        .query_records(file_id)
-        .await
-        .map_other_context("read_pending_bytes: query records")?;
-    let live_versions: Vec<u64> = crate::schema::live_series_entries(&records)
-        .into_iter()
-        .filter(|r| r.size.unwrap_or(0) > 0 && r.version < allocated_version)
-        .map(|r| r.version as u64)
-        .collect();
-
-    let mut collected: Vec<u8> = Vec::with_capacity(pending_len);
-
-    for version in live_versions.iter().rev() {
-        if collected.len() >= pending_len {
-            break;
-        }
-        let version_content = state.read_file_version(file_id, *version).await?;
-        let needed = pending_len - collected.len();
-        let start = version_content.len().saturating_sub(needed);
-        let mut new_collected = version_content[start..].to_vec();
-        new_collected.extend_from_slice(&collected);
-        collected = new_collected;
-    }
-
-    if collected.len() != pending_len {
-        return Err(TinyFSError::Other(format!(
-            "Could not read {} pending bytes from file {} versions: only got {} bytes",
-            pending_len,
-            file_id,
-            collected.len()
-        )));
-    }
-
-    debug!(
-        "Successfully read {} pending bytes for file {}",
-        pending_len, file_id
-    );
-    Ok(collected)
 }
 
 /// Writer integrated with Delta Lake transactions
@@ -338,6 +236,8 @@ pub struct OpLogFileWriter {
     /// to `allocated_version - 1`, superseding every earlier version of this
     /// node (see [`FileMetadataWriter::set_collapse_prior`]).
     collapse_prior: bool,
+    previous_outboard: Option<SeriesOutboard>,
+    opening_record_count: usize,
     /// Exact canonical logical-attributes bytes to persist verbatim, set by
     /// [`FileMetadataWriter::set_exact_logical_attributes`] (release blocker
     /// item 2, `docs/logical-series-identity-design.md`). Independent of
@@ -361,6 +261,8 @@ impl OpLogFileWriter {
         storage: crate::large_files::HybridWriter,
         allocated_version: i64,
         collapse_prior: bool,
+        previous_outboard: Option<SeriesOutboard>,
+        opening_record_count: usize,
     ) -> Self {
         Self {
             storage,
@@ -376,6 +278,8 @@ impl OpLogFileWriter {
             required_timestamp_column: None,
             allocated_version,
             collapse_prior,
+            previous_outboard,
+            opening_record_count,
             precomputed_exact_attributes: None,
         }
     }
@@ -547,6 +451,8 @@ impl AsyncWrite for OpLogFileWriter {
             let required_timestamp_column = this.required_timestamp_column.clone();
             let allocated_version = this.allocated_version;
             let collapse_prior = this.collapse_prior;
+            let previous_outboard = this.previous_outboard.take();
+            let opening_record_count = this.opening_record_count;
             let precomputed_exact_attributes = this.precomputed_exact_attributes.clone();
 
             let future = Box::pin(async move {
@@ -580,34 +486,9 @@ impl AsyncWrite for OpLogFileWriter {
                     // Compute bao_outboard automatically based on entry_type
                     let bao_outboard = match entry_type {
                         tinyfs::EntryType::FilePhysicalSeries => {
-                            // For series files, compute incremental bao_outboard
-                            // Get previous version's bao_outboard (if any)
-                            let prev_version = if allocated_version > 1 {
-                                allocated_version - 1
-                            } else {
-                                0
-                            };
-
-                            let prev_bao = if prev_version > 0 && !collapse_prior {
-                                // Get bao_outboard from metadata instead of separate method
-                                state.metadata(file_id).await.ok().and_then(|meta| meta.bao_outboard)
-                            } else {
-                                // First version, or the reserved index's bounded
-                                // rewrite that replaces its prior pointer.
-                                None
-                            };
-
-                            let series_outboard = if let Some(prev_bao_bytes) = prev_bao {
-                                // Deserialize previous SeriesOutboard
-                                let prev_outboard = utilities::bao_outboard::SeriesOutboard::from_bytes(&prev_bao_bytes)
-                                    .map_other_context("Failed to deserialize previous bao_outboard")?;
-
-                                // The HybridWriter's bao_state was resumed from the
-                                // previous frontier in async_writer(), so
-                                // from_incremental_state produces the correct
-                                // cumulative_blake3 for all file sizes.
-                                utilities::bao_outboard::SeriesOutboard::from_incremental_state(
-                                    &prev_outboard,
+                            let series_outboard = if let Some(prev) = previous_outboard {
+                                SeriesOutboard::from_incremental_state(
+                                    &prev,
                                     &bao_state,
                                     content_len as u64,
                                 )
@@ -615,7 +496,7 @@ impl AsyncWrite for OpLogFileWriter {
                                 // First version - use bao_state from HybridWriter
                                 // This correctly handles large files where content is empty but
                                 // bao_state.total_size has the actual size
-                                utilities::bao_outboard::SeriesOutboard::from_first_version_state(&bao_state, content_len as u64)
+                                SeriesOutboard::from_first_version_state(&bao_state, content_len as u64)
                             };
 
                             Some(series_outboard.to_bytes())
@@ -722,7 +603,11 @@ impl AsyncWrite for OpLogFileWriter {
                     let collapsed_through = collapse_prior.then(|| allocated_version - 1);
 
                     state.store_file_content_ref(file_id, content_ref, metadata, Some(allocated_version), bao_outboard, collapsed_through, precomputed_mtime, precomputed_exact_attributes).await
-                        .map_other_context("Failed to store file")
+                        .map_other_context("Failed to store file")?;
+                    if entry_type == tinyfs::EntryType::FilePhysicalSeries && content_len > 0 && !collapse_prior {
+                        state.remember_series_tail(file_id, allocated_version, opening_record_count, bao_state.pending_block).await;
+                    }
+                    Ok(())
                 }.await;
 
                 match result {

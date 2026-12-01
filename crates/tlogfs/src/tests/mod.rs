@@ -3726,7 +3726,7 @@ async fn test_corruption_metadata_describes_stream_tail_not_highest_version() {
     );
 }
 
-/// Corruption #3: `read_pending_bytes` must walk live rows backward in *range*
+/// Corruption #3: `read_series_tail` must walk live rows backward in *range*
 /// order.
 ///
 /// It reconstructs the trailing partial bao block, so it must return the true
@@ -3754,9 +3754,10 @@ async fn test_corruption_read_pending_bytes_walks_range_order() {
     // enough that every existing row is in scope.
     let allocated = 10_000;
     for pending_len in [9usize, 27, cumulative.len()] {
-        let tail = crate::file::read_pending_bytes(&state, id, allocated, pending_len)
+        let tail = state
+            .read_series_tail(id, allocated, pending_len)
             .await
-            .expect("read_pending_bytes");
+            .expect("read series tail");
         assert_eq!(
             tail,
             cumulative[cumulative.len() - pending_len..].to_vec(),

@@ -53,6 +53,8 @@ contain zero data points. Actual OTLP points require their own nonnegative
 integer nanosecond timestamp representable by the `oteljson` reader, even
 when the request includes extra top-level fields. This check applies to
 `dataPoints` in OTLP metric payloads, not to unrelated JSON keys of that name.
+An invalid UTF-8 byte in this mode rejects the whole append at that byte's
+source offset, before any record can be marked empty.
 Ingest stores the empty envelope's original bytes and advances the
 offset immediately, even if it is the entire append or the last record before
 rotation. When a single ingest contains both timed records and empty envelopes,

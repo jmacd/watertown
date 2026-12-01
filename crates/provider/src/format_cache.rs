@@ -13,11 +13,14 @@
 //!   so there is nothing to invalidate.
 //! - Incremental: only uncached versions are parsed; cached versions are free.
 //! - Throwaway: `rm -rf {POND}/cache/` is always safe.
-//! - Returns `ListingTable` over cached Parquet files for full DataFusion pushdown.
+//! - Scans selected Parquets directly, except where OTLP chunks of the same
+//!   file can contribute observations at the same timestamp.
 
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
+use datafusion::dataframe::DataFrame;
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::{LogicalPlan, Union};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tinyfs::FileVersionInfo;
@@ -158,14 +161,25 @@ pub async fn cache_write_version(
 /// event-time bound -- a missing bound must never drop data).
 #[must_use]
 pub fn version_max_event_time(v: &FileVersionInfo) -> Option<i64> {
-    v.extended_metadata
-        .as_ref()?
-        .get("max_event_time")?
-        .parse::<i64>()
-        .ok()
+    metadata_number(v, "max_event_time")
 }
 
-/// Build a `ListingTable` over only the cached version Parquets retained by
+fn metadata_number(v: &FileVersionInfo, key: &str) -> Option<i64> {
+    v.extended_metadata.as_ref()?.get(key)?.parse().ok()
+}
+
+/// Bounds can index a different JSON field from the one OTLP pivots on.
+/// Only the declared point-time axis proves that chunks cannot share a row.
+pub(crate) fn version_event_time_range(scheme: &str, v: &FileVersionInfo) -> Option<(i64, i64)> {
+    if scheme == "oteljson" && !crate::format::oteljson::has_point_time_bounds(v) {
+        return None;
+    }
+    let lo = metadata_number(v, "min_event_time")?;
+    let hi = version_max_event_time(v)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Build a table over only the cached version Parquets retained by
 /// `bounds` (per-version event-time / watermark prune), so a bounded reader
 /// scans only the hot files instead of all cached history.
 ///
@@ -188,30 +202,190 @@ pub async fn listing_table_from_cache_bounded(
     bounds: &tinyfs::SeriesReadBounds,
     _ctx: &SessionContext,
 ) -> Result<Arc<dyn TableProvider>> {
-    node_cached_set(cache_dir, scheme, node_id, versions, bounds)
-        .table_provider()
-        .await
+    let mut set = FormatCachedSet::new(scheme);
+    set.add_node(cache_dir, scheme, node_id, versions, bounds);
+    set.table_provider().await
 }
 
-fn node_cached_set(
-    cache_dir: &Path,
-    scheme: &str,
-    node_id: &tinyfs::NodeID,
-    versions: &[FileVersionInfo],
-    bounds: &tinyfs::SeriesReadBounds,
-) -> CachedSet {
-    let live = sidecar_versions(scheme, node_id, versions);
-    if !versions.is_empty() && live.is_empty() {
-        // Every input was proven empty by OTLP, not merely pruned by bounds.
-        return CachedSet::empty_with_schema(crate::format::oteljson::create_arrow_schema(&[]));
+/// A format scan preserves file boundaries until overlapping OTLP chunks have
+/// been pivoted. Other formats, and OTLP chunks with disjoint times, are
+/// ordinary concatenations and share a single listing scan.
+#[derive(Debug, Clone)]
+pub struct FormatCachedSet {
+    sidecars: CachedSet,
+    otel: bool,
+    /// Each group indexes sidecars from ONE file, in byte-stream order.
+    overlaps: Vec<Vec<usize>>,
+}
+
+impl FormatCachedSet {
+    fn new(scheme: &str) -> Self {
+        Self {
+            sidecars: CachedSet::empty(),
+            otel: scheme == "oteljson",
+            overlaps: Vec::new(),
+        }
     }
-    node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
-        bounds.retains(version_max_event_time(v), v.version as i64)
-    })
+
+    fn add_node(
+        &mut self,
+        cache_dir: &Path,
+        scheme: &str,
+        node_id: &tinyfs::NodeID,
+        versions: &[FileVersionInfo],
+        bounds: &tinyfs::SeriesReadBounds,
+    ) {
+        let live = sidecar_versions(scheme, node_id, versions);
+        if !versions.is_empty() && live.is_empty() {
+            // Every input was proven empty by OTLP, not merely pruned by bounds.
+            self.sidecars.extend(CachedSet::empty_with_schema(
+                crate::format::oteljson::create_arrow_schema(&[]),
+            ));
+            return;
+        }
+        let offset = self.files().len();
+        let mut intervals = Vec::new();
+        let set = node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
+            if !self.otel {
+                return bounds.retains(version_max_event_time(v), v.version as i64);
+            }
+            let range = version_event_time_range(scheme, v);
+            let through = metadata_number(v, "collapsed_through");
+            if !bounds.retains(range.map(|(_, hi)| hi), through.unwrap_or(v.version as i64)) {
+                return false;
+            }
+            if live.len() > 1 {
+                let seq = if through.is_some() {
+                    metadata_number(v, "collapsed_from").unwrap_or(0)
+                } else {
+                    v.version as i64
+                };
+                let (lo, hi) = range.unwrap_or((i64::MIN, i64::MAX));
+                intervals.push((lo, hi, seq, offset + intervals.len()));
+            }
+            true
+        });
+        if intervals.len() > 1 && set.missing().is_empty() {
+            intervals.sort_unstable();
+            let mut remaining = intervals.as_mut_slice();
+            while let Some(&(_, mut hi, _, _)) = remaining.first() {
+                // Closed intervals: equality at a chunk boundary is precisely
+                // the case where a raw UNION can double-count a timestamp.
+                let mut end = 1;
+                while let Some(&(lo, next_hi, _, _)) = remaining.get(end)
+                    && lo <= hi
+                {
+                    hi = hi.max(next_hi);
+                    end += 1;
+                }
+                let (group, rest) = remaining.split_at_mut(end);
+                if group.len() > 1 {
+                    group.sort_unstable_by_key(|&(_, _, seq, i)| (seq, i));
+                    self.overlaps
+                        .push(group.iter().map(|&(_, _, _, i)| i).collect());
+                }
+                remaining = rest;
+            }
+        }
+        self.sidecars.extend(set);
+    }
+
+    #[must_use]
+    pub fn files(&self) -> &[PathBuf] {
+        self.sidecars.files()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sidecars.is_empty()
+    }
+
+    #[must_use]
+    pub fn missing(&self) -> &[PathBuf] {
+        self.sidecars.missing()
+    }
+
+    pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
+        use datafusion::common::Column;
+        use datafusion::functions_aggregate::first_last::last_value_udaf;
+        use datafusion::logical_expr::{ExprFunctionExt, expr::NullTreatment};
+        use datafusion::prelude::{col, lit};
+
+        if !self.otel {
+            return self.sidecars.table_provider().await;
+        }
+        if let Some(path) = self.missing().first() {
+            return Err(crate::Error::Arrow(format!(
+                "Missing OTLP sidecar '{}'",
+                path.display()
+            )));
+        }
+        let schema = self.sidecars.schema().await?;
+        let mut metrics: Vec<_> = schema
+            .fields()
+            .iter()
+            .filter(|f| f.name() != "timestamp")
+            .map(|f| f.name().clone())
+            .collect();
+        metrics.sort_unstable();
+        let schema = crate::format::oteljson::create_arrow_schema(&metrics);
+        let all = 0..self.files().len();
+        if self.overlaps.is_empty() {
+            return self.sidecars.scan_members(schema, all);
+        }
+        let ctx = SessionContext::new();
+        let mut order = "__wt_order".to_owned();
+        while schema.field_with_name(&order).is_ok() {
+            order.push('_');
+        }
+        let aggs = metrics
+            .iter()
+            .map(|metric| {
+                Ok(last_value_udaf()
+                    .call(vec![col(Column::from_name(metric))])
+                    .order_by(vec![col(Column::from_name(&order)).sort(true, true)])
+                    .null_treatment(NullTreatment::IgnoreNulls)
+                    .build()?
+                    .alias(metric))
+            })
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+
+        let mut pivoted = vec![false; self.files().len()];
+        let mut outputs = Vec::new();
+        for group in &self.overlaps {
+            let mut versions = Vec::with_capacity(group.len());
+            for (seq, &i) in group.iter().enumerate() {
+                pivoted[i] = true;
+                let scan = self.sidecars.scan_members(schema.clone(), [i])?;
+                let tagged = ctx.read_table(scan)?.with_column(&order, lit(seq as u64))?;
+                versions.push(Arc::new(tagged.into_unoptimized_plan()));
+            }
+            let rows =
+                union_plans(&ctx, versions)?.aggregate(vec![col("timestamp")], aggs.clone())?;
+            outputs.push(Arc::new(rows.into_unoptimized_plan()));
+        }
+        if pivoted.contains(&false) {
+            let plain = self
+                .sidecars
+                .scan_members(schema, all.filter(|&i| !pivoted[i]))?;
+            outputs.push(Arc::new(ctx.read_table(plain)?.into_unoptimized_plan()));
+        }
+        Ok(union_plans(&ctx, outputs)?.into_view())
+    }
+}
+
+/// Keep plans flat even for a historical file with many untimed chunks.
+fn union_plans(ctx: &SessionContext, mut inputs: Vec<Arc<LogicalPlan>>) -> Result<DataFrame> {
+    let plan = if inputs.len() == 1 {
+        Arc::unwrap_or_clone(inputs.pop().expect("one input"))
+    } else {
+        LogicalPlan::Union(Union::try_new(inputs)?)
+    };
+    Ok(DataFrame::new(ctx.state(), plan))
 }
 
 /// The cached Parquets of the live versions of EVERY node matched by a glob,
-/// as one explicit [`CachedSet`].
+/// as one explicit [`FormatCachedSet`].
 ///
 /// Replaces a symlink farm. The former mechanism built
 /// `{cache_dir}/{scheme}_glob_{hash}/` full of symlinks to per-node cache files
@@ -235,7 +409,7 @@ pub fn glob_cached_set(
     cache_dir: &Path,
     scheme: &str,
     nodes: &[(tinyfs::NodeID, Vec<FileVersionInfo>)],
-) -> CachedSet {
+) -> FormatCachedSet {
     glob_cached_set_bounded(cache_dir, scheme, nodes, &tinyfs::SeriesReadBounds::NONE)
 }
 
@@ -252,12 +426,10 @@ pub fn glob_cached_set_bounded(
     scheme: &str,
     nodes: &[(tinyfs::NodeID, Vec<FileVersionInfo>)],
     bounds: &tinyfs::SeriesReadBounds,
-) -> CachedSet {
-    let mut set = CachedSet::empty();
+) -> FormatCachedSet {
+    let mut set = FormatCachedSet::new(scheme);
     for (node_id, versions) in nodes {
-        set.extend(node_cached_set(
-            cache_dir, scheme, node_id, versions, bounds,
-        ));
+        set.add_node(cache_dir, scheme, node_id, versions, bounds);
     }
     set
 }
@@ -320,6 +492,67 @@ mod tests {
 
     fn test_node_id() -> tinyfs::NodeID {
         tinyfs::NodeID::new(uuid7::uuid7().to_string())
+    }
+
+    #[tokio::test]
+    async fn otel_legacy_collapse_is_read_before_the_loose_tail() {
+        use arrow::array::{Float64Array, TimestampNanosecondArray};
+
+        let cache = tempfile::tempdir().unwrap();
+        let node = test_node_id();
+        let tail = test_series_version(6, "tail", 100);
+        let mut merged = test_series_version(9, "merged", 100);
+        // A pre-tiering run without collapsed_from covers [0, 5], even
+        // though its physical version was allocated after the loose tail.
+        _ = merged
+            .extended_metadata
+            .as_mut()
+            .unwrap()
+            .insert("collapsed_through".into(), "5".into());
+        let schema = crate::format::oteljson::create_arrow_schema(&["value".into()]);
+        for (v, value) in [(&tail, 2.), (&merged, 5.)] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(vec![100_000])),
+                    Arc::new(Float64Array::from(vec![value])),
+                ],
+            )
+            .unwrap();
+            _ = cache_write_version(
+                cache.path(),
+                "oteljson",
+                &node,
+                v,
+                schema.clone(),
+                Box::pin(futures::stream::iter([Ok(batch)])),
+            )
+            .await
+            .unwrap();
+        }
+        let ctx = SessionContext::new();
+        let table = listing_table_from_cache_bounded(
+            cache.path(),
+            "oteljson",
+            &node,
+            &[tail, merged],
+            &tinyfs::SeriesReadBounds::NONE,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let batches = ctx.read_table(table).unwrap().collect().await.unwrap();
+        let batch = arrow::compute::concat_batches(&schema, &batches).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0),
+            2.
+        );
     }
 
     /// Reconciling retires the sidecars of versions that are no longer live and
