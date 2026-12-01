@@ -55,8 +55,12 @@ when the request includes extra top-level fields. This check applies to
 `dataPoints` in OTLP metric payloads, not to unrelated JSON keys of that name.
 Ingest stores the empty envelope's original bytes and advances the
 offset immediately, even if it is the entire append or the last record before
-rotation. In a mixed append, only the points contribute to the time range.
-An append made up entirely of verified empty metric envelopes gets the logical
+rotation. When a single ingest contains both timed records and empty envelopes,
+it validates all the lines first, then stores consecutive records of each kind
+in separate versions, in their original byte order. Only timed runs get numeric
+bounds. A bounded `jsonlogs` read therefore retains the undated envelopes just
+as it would if they had arrived in a separate ingest.
+A run of verified empty metric envelopes gets the logical
 attribute `watertown.oteljson.metric_points: "0"` instead of made-up timestamps.
 `oteljson` rollups have no buckets to update for that version. Raw reads and
 checksums still include it, and other formats do not assume it has zero rows.

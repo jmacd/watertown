@@ -62,6 +62,96 @@ mod integration_tests {
     use tokio::fs;
 
     #[tokio::test]
+    async fn bounded_jsonlogs_retains_empty_envelopes_regardless_of_ingest_timing() {
+        use std::sync::Arc;
+        const EMPTY: &str = r#"{"resourceMetrics":[]}"#;
+        const TIMED: &str = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asInt":"7"}]}}]}]}]}"#;
+        let host = TempDir::new().unwrap();
+        let mut config = LogfileIngestConfig {
+            active_pattern: host.path().join("mixed.log").to_str().unwrap().into(),
+            archived_pattern: host.path().join("*.rotated").to_str().unwrap().into(),
+            pond_path: "/logs".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: provider::factory::logfile_ingest::TimestampUnit::Nanoseconds,
+        };
+        let pond = PondSimulator::new(&config).await.unwrap();
+        let seed = format!("{TIMED}\n");
+        let first = format!("{seed}{TIMED}\n");
+        let second = format!("{first}{EMPTY}\n");
+        let full = format!("{second}{TIMED}\n");
+        for (name, snapshots) in [
+            ("mixed", vec![&seed, &full]),
+            ("split", vec![&seed, &first, &second, &full]),
+        ] {
+            let path = host.path().join(format!("{name}.log"));
+            config.active_pattern = path.to_str().unwrap().into();
+            for bytes in snapshots {
+                fs::write(&path, bytes).await.unwrap();
+                pond.execute_factory(&config).await.unwrap();
+            }
+        }
+
+        let mut persistence = crate::persistence::OpLogPersistence::open(
+            pond.store_path(),
+            pond.pond_id().to_owned(),
+        )
+        .await
+        .unwrap();
+        let tx = persistence.begin_test().await.unwrap();
+        let root = tx.root().await.unwrap();
+        for name in ["mixed", "split"] {
+            let bytes = root
+                .read_file_path_to_vec(&format!("/logs/{name}.log"))
+                .await
+                .unwrap();
+            assert_eq!(
+                bytes,
+                full.as_bytes(),
+                "{name}: preserve original byte order"
+            );
+        }
+        let context = Arc::new(
+            tx.state()
+                .unwrap()
+                .as_provider_context()
+                .with_cache_dir(host.path().join("cache")),
+        );
+        let fs = Arc::new(context.filesystem());
+        let session = &context.datafusion_session;
+        for reader in [
+            provider::Provider::new(fs.clone()),
+            provider::Provider::with_context(fs.clone(), context.clone()),
+        ] {
+            for name in ["mixed", "split"] {
+                let table = reader
+                    .create_table_provider_bounded(
+                        &format!("jsonlogs:///logs/{name}.log"),
+                        session,
+                        tinyfs::SeriesReadBounds::from_event_time_lo(2),
+                    )
+                    .await
+                    .unwrap();
+                let batches = session.read_table(table).unwrap().collect().await.unwrap();
+                let mut rows = Vec::new();
+                for batch in batches {
+                    let column = batch.column_by_name("resourceMetrics").unwrap();
+                    for row in 0..batch.num_rows() {
+                        rows.push(
+                            arrow::util::display::array_value_to_string(column.as_ref(), row)
+                                .unwrap(),
+                        );
+                    }
+                }
+                assert_eq!(
+                    rows,
+                    ["[]"],
+                    "{name}: prune timed records at 1 us, retain the untimed envelope"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rfc3339_appends_preserve_legacy_versions_and_line_boundaries() {
         async fn inspect(pond: &PondSimulator) -> (Vec<tinyfs::FileVersionInfo>, Vec<u8>) {
             let mut persistence = crate::persistence::OpLogPersistence::open(
