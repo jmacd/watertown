@@ -169,13 +169,37 @@ otel_sidecars() {
 }
 otel_sidecars > /tmp/054-sidecars-before
 check "test -s /tmp/054-sidecars-before" "sample-bearing OTLP versions have cached Parquets"
+
+# Before rotation, well.json is the only file series in /ingest. Count its
+# stored versions, including zero-byte writes that would evade a byte comparison.
+well_versions() (
+    set -o pipefail
+    pond show --mode detailed | awk '
+        $1 == "Partition" { in_ingest = ($NF == "/ingest:") }
+        in_ingest && / file:physical:series v[0-9]+ / { versions++ }
+        END {
+            if (!versions) { print "No stored well.json versions found" > "/dev/stderr"; exit 1 }
+            print versions
+        }'
+)
+VERSIONS_BEFORE=$(well_versions)
 printf '%s\n' '{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}' \
     >> /var/log/well/well.json
 pond run /system/run/10-well >/dev/null
-pond run /system/run/10-well >/dev/null
 pond cat /ingest/well.json > /tmp/054-with-empty.json
 check "cmp /tmp/054-with-empty.json /var/log/well/well.json" \
-    "the empty-only append was stored byte-for-byte, exactly once, before any new reading"
+    "the first ingest stores the empty-only append byte-for-byte"
+VERSIONS_FIRST=$(well_versions)
+check '[ "$VERSIONS_FIRST" -eq "$((VERSIONS_BEFORE + 1))" ]' \
+    "the first ingest commits exactly one new well.json version"
+
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json > /tmp/054-after-idle.json
+check "cmp /tmp/054-with-empty.json /tmp/054-after-idle.json" \
+    "an idle retry leaves the archived bytes unchanged"
+VERSIONS_IDLE=$(well_versions)
+check '[ "$VERSIONS_IDLE" -eq "$VERSIONS_FIRST" ]' \
+    "an idle retry does not create another well.json version"
 pond cat jsonlogs:///ingest/well.json --format=table --sql 'SELECT COUNT(*) AS n FROM source' \
     > /tmp/054-raw-rows
 check "grep -qE '^\| *49 *\|' /tmp/054-raw-rows" "jsonlogs still sees the empty envelope as a row"
