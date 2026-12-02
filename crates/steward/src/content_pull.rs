@@ -4208,15 +4208,29 @@ pub(crate) async fn finalize_writer(
     if let Some(mtime) = meta.timestamp {
         writer.set_mtime(mtime);
     }
+    let series = matches!(
+        entry_type,
+        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries
+    );
+    if series && let Some(json) = &meta.extended_attributes {
+        let attrs = sync_store::content::encode_canonical_attributes(json).map_err(|error| {
+            StewardError::Content(format!("logical attributes for {name:?}: {error}"))
+        })?;
+        writer.set_exact_logical_attributes(attrs);
+    }
     if let Some((min, max)) = meta.bounds() {
-        writer.set_temporal_metadata(min, max, timestamp_column(meta));
+        writer.set_temporal_metadata(
+            min,
+            max,
+            logical_timestamp_column(meta.extended_attributes.as_deref().map(str::as_bytes))?,
+        );
         writer.shutdown().await?;
     } else if entry_type == EntryType::TablePhysicalSeries {
         let _ = writer.infer_temporal_bounds().await?;
     } else {
         writer.shutdown().await?;
     }
-    if let Some(json) = &meta.extended_attributes {
+    if !series && let Some(json) = &meta.extended_attributes {
         let attributes = tlogfs::schema::ExtendedAttributes::from_json(json).map_err(|error| {
             StewardError::Content(format!("decode extended attributes for {name:?}: {error}"))
         })?;
@@ -4225,18 +4239,6 @@ pub(crate) async fn finalize_writer(
             .await?;
     }
     Ok(())
-}
-
-/// The timestamp column named by a version's replicated extended attributes,
-/// falling back to the system default when they say nothing.
-fn timestamp_column(meta: &VersionMeta) -> String {
-    meta.extended_attributes
-        .as_deref()
-        .and_then(|json| tlogfs::schema::ExtendedAttributes::from_json(json).ok())
-        .map_or_else(
-            || "Timestamp".to_string(),
-            |attrs| attrs.timestamp_column().to_string(),
-        )
 }
 
 enum VerifiedPackObject {
@@ -4410,7 +4412,11 @@ fn apply_descriptor_bounds(
 ) -> Result<(), StewardError> {
     match (descriptor.min_event_time(), descriptor.max_event_time()) {
         (Some(min), Some(max)) => {
-            writer.set_temporal_metadata(min, max, descriptor_timestamp_column(descriptor)?);
+            writer.set_temporal_metadata(
+                min,
+                max,
+                logical_timestamp_column(descriptor.logical_attributes())?,
+            );
         }
         (None, None) => {}
         _ => {
@@ -4441,37 +4447,20 @@ fn apply_descriptor_exact_attributes(
     }
 }
 
-/// The timestamp column a v2 leaf descriptor's canonical logical attributes
-/// name, falling back to the system default when it names none. Reads the
-/// well-known key directly out of the raw JSON rather than through
-/// [`tlogfs::schema::ExtendedAttributes::from_json`], which requires every
-/// attribute value in the map to be a string -- canonical logical attributes
-/// may legitimately carry non-string sibling values (release blocker item 2,
-/// `docs/logical-series-identity-design.md`), and those must not prevent
-/// recovering this one column name.
-fn descriptor_timestamp_column(descriptor: &PackLeafDescriptor) -> Result<String, StewardError> {
-    match descriptor.logical_attributes() {
+/// Only the timestamp column must be a string; sibling logical attributes
+/// (for example the OTLP gauge column index) may have other JSON types.
+fn logical_timestamp_column(attributes: Option<&[u8]>) -> Result<String, StewardError> {
+    let value = attributes
+        .map(serde_json::from_slice::<serde_json::Value>)
+        .transpose()
+        .map_err(|error| StewardError::Content(format!("invalid logical attributes: {error}")))?;
+    let key = tlogfs::schema::watertown::TIMESTAMP_COLUMN;
+    match value.as_ref().and_then(|object| object.get(key)) {
         None => Ok("Timestamp".to_string()),
-        Some(bytes) => {
-            let json = std::str::from_utf8(bytes).map_err(|e| {
-                StewardError::Content(format!(
-                    "v2 leaf logical attributes are not valid utf-8: {e}"
-                ))
-            })?;
-            let value: serde_json::Value = serde_json::from_str(json).map_err(|e| {
-                StewardError::Content(format!(
-                    "v2 leaf logical attributes are not valid json: {e}"
-                ))
-            })?;
-            match value.get(tlogfs::schema::watertown::TIMESTAMP_COLUMN) {
-                None => Ok("Timestamp".to_string()),
-                Some(serde_json::Value::String(column)) => Ok(column.clone()),
-                Some(other) => Err(StewardError::Content(format!(
-                    "v2 leaf logical attributes' '{}' key is not a string: {other}",
-                    tlogfs::schema::watertown::TIMESTAMP_COLUMN
-                ))),
-            }
-        }
+        Some(serde_json::Value::String(column)) => Ok(column.clone()),
+        Some(other) => Err(StewardError::Content(format!(
+            "logical attribute '{key}' is not a string: {other}"
+        ))),
     }
 }
 
@@ -5142,7 +5131,7 @@ async fn feed_table_batch(
                 // `docs/logical-series-identity-design.md`).
                 match (d.min_event_time(), d.max_event_time()) {
                     (Some(min), Some(max)) => {
-                        let column = descriptor_timestamp_column(d);
+                        let column = logical_timestamp_column(d.logical_attributes());
                         match column {
                             Ok(column) => {
                                 writer.set_temporal_metadata(min, max, column);

@@ -127,13 +127,14 @@ async fn build_source_capsule(
                 let mut writer = root
                     .async_writer_path_with_type("/data/log.series", EntryType::FilePhysicalSeries)
                     .await?;
+                if index == 0 {
+                    writer.set_temporal_metadata(10, 20, "timeUnixNano".into());
+                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.gauge_columns":["flow"],"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#.to_vec());
+                } else {
+                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#.to_vec());
+                }
                 writer.write_all(bytes).await?;
                 writer.shutdown().await?;
-                root.set_extended_attributes(
-                    "/data/log.series",
-                    HashMap::from([("capsule.test".to_string(), format!("leaf-{index}"))]),
-                )
-                .await?;
             }
             for (timestamp, value) in [(100, "a"), (200, "b"), (300, "c")] {
                 let batch = table_batch(
