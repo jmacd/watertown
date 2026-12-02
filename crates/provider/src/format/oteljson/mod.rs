@@ -33,11 +33,15 @@ use tokio::io::AsyncRead;
 
 /// Canonical logical attributes on a nonempty byte-version proven to contain
 /// zero OTLP metric points. Other formats can still produce rows from it.
-pub(crate) const NO_POINTS_ATTRIBUTES: &str = r#"{"watertown.oteljson.metric_points":"0"}"#;
+pub(crate) const NO_POINTS_ATTRIBUTES: &str =
+    r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v1"}"#;
 
-/// Distinguish derived results from the former UNION of per-version pivots.
+/// Written only after ingest has validated the timestamps on individual points.
+pub(crate) const POINT_TIME_ATTRIBUTES: &str = r#"{"watertown.oteljson.point_time":"v1","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
+
+/// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
-pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v1";
+pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v2";
 
 fn point_time_axis(attrs: &Value) -> bool {
     attrs
@@ -48,6 +52,10 @@ fn point_time_axis(attrs: &Value) -> bool {
             .get("watertown.timestamp_unit")
             .and_then(Value::as_str)
             == Some("nanoseconds")
+        && attrs
+            .get("watertown.oteljson.point_time")
+            .and_then(Value::as_str)
+            == Some("v1")
 }
 
 pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
@@ -67,6 +75,15 @@ pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInf
                 && !md.contains_key("max_event_time")
                 && md.get("extended_attributes").map(String::as_str) == Some(NO_POINTS_ATTRIBUTES)
         })
+}
+
+pub(crate) fn known_empty_series(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
+    scheme == "oteljson"
+        && versions.iter().any(|v| v.size > 0)
+        && versions
+            .iter()
+            .filter(|v| v.size > 0)
+            .all(|v| known_empty_version(scheme, v))
 }
 
 /// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
@@ -221,16 +238,23 @@ fn parse_line(line: &str) -> Result<Vec<Observation>> {
 async fn read_all(
     reader: Pin<Box<dyn AsyncRead + Send>>,
 ) -> Result<(Vec<Observation>, Vec<String>)> {
-    let mut metric_names = BTreeSet::new();
     let mut observations: Vec<Observation> = Vec::new();
+    let metric_names = scan_metrics(reader, |obs| observations.extend(obs)).await?;
+    Ok((observations, metric_names))
+}
 
+async fn scan_metrics(
+    reader: Pin<Box<dyn AsyncRead + Send>>,
+    mut consume: impl FnMut(Vec<Observation>),
+) -> Result<Vec<String>> {
+    let mut metric_names = BTreeSet::new();
     let skipped =
         crate::format::batch::read_clean_lines(reader, |trimmed| match parse_line(trimmed) {
             Ok(obs) => {
                 for o in &obs {
                     let _ = metric_names.insert(o.metric_name.clone());
                 }
-                observations.extend(obs);
+                consume(obs);
                 Ok(true)
             }
             Err(_) => Ok(false),
@@ -241,7 +265,42 @@ async fn read_all(
         log::warn!("oteljson: skipped {skipped} corrupt line(s) during read");
     }
 
-    Ok((observations, metric_names.into_iter().collect()))
+    Ok(metric_names.into_iter().collect())
+}
+
+/// Without sidecar schemas, scan each live chunk once for columns. Only
+/// retained observations participate in the file-wide, ordered pivot.
+pub(crate) async fn bounded_series_batch(
+    root: &tinyfs::WD,
+    url: &Url,
+    bounds: &tinyfs::SeriesReadBounds,
+) -> Result<RecordBatch> {
+    let mut versions = root.list_file_versions(url.path()).await?;
+    versions.sort_by_key(crate::format_cache::otel_chunk_order);
+    let mut observations = Vec::new();
+    let mut names = BTreeSet::new();
+    for version in versions {
+        if known_empty_version("oteljson", &version) {
+            continue;
+        }
+        let range = crate::format_cache::version_event_time_range("oteljson", &version);
+        let keep = crate::format_cache::retains_otel_chunk(bounds, &version, range);
+        let bytes = root.read_file_version(url.path(), version.version).await?;
+        let reader = crate::format::compression::decompress(
+            Box::pin(std::io::Cursor::new(bytes)),
+            url.compression(),
+        )?;
+        names.extend(
+            scan_metrics(reader, |obs| {
+                if keep {
+                    observations.extend(obs);
+                }
+            })
+            .await?,
+        );
+    }
+    let names = names.into_iter().collect::<Vec<_>>();
+    build_record_batch(create_arrow_schema(&names), &observations, &names)
 }
 
 /// Create Arrow schema from discovered metric names
@@ -320,7 +379,7 @@ impl FormatProvider for OtelJsonProvider {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         _url: &Url,
     ) -> Result<SchemaRef> {
-        let (_observations, metric_names) = read_all(reader).await?;
+        let metric_names = scan_metrics(reader, |_| {}).await?;
         Ok(create_arrow_schema(&metric_names))
     }
 

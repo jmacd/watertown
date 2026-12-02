@@ -511,19 +511,39 @@ impl FileProvider for tinyfs::FS {
         url: &Url,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
-        // Get reader from TinyFS
-        let reader = self
-            .root()
-            .await?
-            .async_reader_path_bounded(url.path(), bounds)
-            .await?;
-
-        // Cast AsyncReadSeek to AsyncRead before decompression
-        let reader: Pin<Box<dyn AsyncRead + Send>> = reader as Pin<Box<dyn AsyncRead + Send>>;
-
-        // Wrap with decompression if needed (uses Layer 1 compression module)
-        format::compression::decompress(reader, url.compression())
+        open_pond_url_bounded(&self.root().await?, url, bounds).await
     }
+}
+
+async fn open_pond_url_bounded(
+    root: &tinyfs::WD,
+    url: &Url,
+    mut bounds: tinyfs::SeriesReadBounds,
+) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
+    let node = root.get_node_path(url.path()).await?;
+    if url.scheme() == "oteljson"
+        && node.id().entry_type() == tinyfs::EntryType::FilePhysicalSeries
+        && let Some(lo) = bounds.event_time_lo
+    {
+        // The byte reader compares raw maxima. Widen its cutoff just enough
+        // to retain every chunk whose maximum is not a proven OTLP point bound.
+        let versions = root.list_file_versions(url.path()).await?;
+        if let Some(oldest) = versions
+            .iter()
+            .filter_map(|v| {
+                let hi = format_cache::version_max_event_time(v)?;
+                (v.size > 0
+                    && hi < lo
+                    && format_cache::version_event_time_range("oteljson", v).is_none())
+                .then_some(hi)
+            })
+            .min()
+        {
+            bounds.event_time_lo = Some(oldest);
+        }
+    }
+    let reader = node.as_file().await?.async_reader_bounded(bounds).await?;
+    format::compression::decompress(reader, url.compression())
 }
 
 /// Open a host filesystem file as an AsyncRead with optional decompression.

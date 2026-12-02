@@ -1362,6 +1362,23 @@ impl OpLogPersistence {
 }
 
 impl State {
+    // Memoized factory values can own file handles pointing back to this State.
+    // Release them once the transaction no longer accepts new memo entries.
+    fn release_transaction_memo(&self) {
+        let entries = std::mem::take(
+            &mut *self
+                .transaction_memo
+                .lock()
+                .expect("transaction memo mutex poisoned"),
+        );
+        drop(entries);
+    }
+
+    pub(crate) fn close(&self) {
+        self.coherence.close();
+        self.release_transaction_memo();
+    }
+
     #[must_use]
     pub fn coherence_state(&self) -> Arc<tinyfs::CoherenceState> {
         self.coherence.clone()
@@ -1987,6 +2004,9 @@ impl State {
         table: DeltaTable,
         pond_id: String,
     ) -> Result<Option<deltalake::kernel::transaction::FinalizedCommit>, TLogFSError> {
+        // begin_commit has closed reads. Do this before awaiting storage I/O
+        // so cancellation also releases transaction-owned handles.
+        self.release_transaction_memo();
         self.inner
             .lock()
             .await

@@ -251,6 +251,105 @@ async fn query_direct_reduced(
 }
 
 #[tokio::test]
+async fn repeated_jsonlogs_chunks_update_a_warm_count() {
+    let path = test_dir();
+    let mut store = OpLogPersistence::create_test(&path).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    let projected = SqlDerivedConfig::new(
+        HashMap::from([(
+            "raw".into(),
+            provider::Url::parse("jsonlogs:///active.log").unwrap(),
+        )]),
+        Some(
+            "SELECT CAST(timestamp AS TIMESTAMP) AS timestamp, CAST(value AS DOUBLE) AS value \
+              FROM raw WHERE timestamp IS NOT NULL"
+                .into(),
+        ),
+    )
+    .with_timestamp_local("timestamp");
+    _ = root
+        .create_dynamic_path(
+            "/projected",
+            tinyfs::EntryType::TableDynamic,
+            "sql-derived-series",
+            yaml(&projected),
+        )
+        .await
+        .unwrap();
+    let reduction = b"in_pattern: series:///projected
+time_column: timestamp
+resolution: 1h
+aggregations:
+- type: count
+  columns: [value]";
+    _ = root
+        .create_dynamic_path(
+            "/counts",
+            tinyfs::EntryType::TableDynamic,
+            "temporal-reduce-series",
+            reduction.to_vec(),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+
+    for expected in [1, 2] {
+        let tx = store.begin_test().await.unwrap();
+        let root = tx.root().await.unwrap();
+        for timed in [true, false] {
+            let mut writer = root
+                .async_writer_path_with_type("/active.log", tinyfs::EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            let line = if timed {
+                writer.set_temporal_metadata(1_000_000, 1_000_000, "timestamp".into());
+                writer.set_exact_logical_attributes(br#"{"watertown.timestamp_column":"timestamp","watertown.timestamp_unit":"rfc3339"}"#.to_vec());
+                r#"{"timestamp":"1970-01-01T00:00:01Z","value":7}"#
+            } else {
+                r#"{"resourceMetrics":[]}"#
+            };
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        }
+        tx.commit_test().await.unwrap();
+
+        let tx = store.begin_test().await.unwrap();
+        let ctx = tx.state().unwrap().as_provider_context();
+        let reader =
+            provider::Provider::with_context(Arc::new(ctx.filesystem()), Arc::new(ctx.clone()));
+        let table = reader
+            .create_table_provider("series:///counts", &ctx.datafusion_session)
+            .await
+            .unwrap();
+        let batches = ctx
+            .datafusion_session
+            .read_table(table)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let counts: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("value.count")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(counts, [Some(expected)]);
+        tx.commit_test().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn sparse_dynamic_reduction_seals_by_active_span_and_bounds_the_next_append() {
     const DAY_US: i64 = 24 * 60 * 60 * 1_000_000;
     let store_path = test_dir();

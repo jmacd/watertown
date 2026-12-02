@@ -525,14 +525,10 @@ impl SqlDerivedFile {
         FileHandle::new(Arc::new(tokio::sync::Mutex::new(Box::new(self))))
     }
 
-    /// Resolve URL pattern to QueryableFile instances
-    ///
-    /// URL already validated during config deserialization.
-    pub async fn resolve_pattern_to_queryable_files(
-        &self,
+    pub(super) fn lookup_entry_types(
         url: &crate::Url,
         entry_type: EntryType,
-    ) -> TinyFSResult<Vec<tinyfs::NodePath>> {
+    ) -> TinyFSResult<Vec<EntryType>> {
         // Validate scheme matches entry_type
         let scheme = url.scheme();
         let expected_scheme = match entry_type {
@@ -559,7 +555,7 @@ impl SqlDerivedFile {
         // The format provider will convert them to the appropriate queryable type.
         // We may need to search multiple entry types: e.g., logfile-ingest creates
         // FilePhysicalSeries, while `pond copy --format=data` creates FilePhysicalVersion.
-        let lookup_entry_types: Vec<EntryType> = if is_format_provider {
+        Ok(if is_format_provider {
             match entry_type {
                 EntryType::TablePhysicalSeries => vec![
                     EntryType::FilePhysicalVersion,
@@ -589,8 +585,16 @@ impl SqlDerivedFile {
             ]
         } else {
             vec![entry_type]
-        };
+        })
+    }
 
+    /// Resolve URL pattern to QueryableFile instances.
+    pub async fn resolve_pattern_to_queryable_files(
+        &self,
+        url: &crate::Url,
+        entry_type: EntryType,
+    ) -> TinyFSResult<Vec<tinyfs::NodePath>> {
+        let lookup_entry_types = Self::lookup_entry_types(url, entry_type)?;
         let tinyfs_path = url.path();
 
         // STEP 1: Get root from FactoryContext (respects effective_root
@@ -2706,6 +2710,68 @@ query: ""
                 .is_some(),
             "timestamp-local SQL must expose recursive physical lineage"
         );
+    }
+
+    #[tokio::test]
+    async fn timestamp_local_otel_lineage_survives_an_empty_rotation() {
+        use crate::format::oteljson::{NO_POINTS_ATTRIBUTES, POINT_TIME_ATTRIBUTES};
+        use tokio::io::AsyncWriteExt;
+
+        let (fs, ctx) = create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let config =
+            SqlDerivedConfig::new(test_patterns(&[("source", "oteljson:///*.json")]), None)
+                .with_timestamp_local("timestamp");
+        let sql = SqlDerivedFile::new(
+            config,
+            test_context(&ctx, FileID::root()),
+            SqlDerivedMode::Series,
+        )
+        .unwrap();
+        let lineage = async || {
+            let fresh =
+                ProviderContext::new(ctx.datafusion_session.clone(), ctx.persistence.clone())
+                    .with_cache_dir(cache.path().into());
+            sql.query_lineage(FileID::root(), &fresh)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut writer = root
+            .async_writer_path_with_type("/active.json", EntryType::FilePhysicalSeries)
+            .await
+            .unwrap();
+        writer.write_all(br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#).await.unwrap();
+        writer.set_temporal_metadata(1, 1, "timeUnixNano".into());
+        writer.set_exact_logical_attributes(POINT_TIME_ATTRIBUTES.as_bytes().to_vec());
+        writer.shutdown().await.unwrap();
+        let before = lineage().await;
+        assert!(before.timestamp_local);
+
+        root.rename_entry("active.json", "archive.json")
+            .await
+            .unwrap();
+        let empty = br#"{"resourceMetrics":[]}"#;
+        let mut writer = root
+            .async_writer_path_with_type("/active.json", EntryType::FilePhysicalSeries)
+            .await
+            .unwrap();
+        writer.write_all(empty).await.unwrap();
+        writer.set_exact_logical_attributes(NO_POINTS_ATTRIBUTES.as_bytes().to_vec());
+        writer.shutdown().await.unwrap();
+        assert_eq!(before, lineage().await);
+
+        // The same bytes without an ingest proof must still prevent a common axis.
+        _ = crate::factory::test_support::create_file_with_type(
+            &fs,
+            "/unknown.json",
+            empty.to_vec(),
+            EntryType::FilePhysicalSeries,
+        )
+        .await
+        .unwrap();
+        assert!(!lineage().await.timestamp_local);
     }
 
     #[test]

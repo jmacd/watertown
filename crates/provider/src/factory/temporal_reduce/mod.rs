@@ -406,24 +406,42 @@ impl TemporalReduceConfig {
         &self,
         context: &crate::FactoryContext,
     ) -> TinyFSResult<Arc<CapturedSites>> {
-        let root = context.root().await?;
+        let root = context.root().await?.as_root();
         let pattern = self.in_pattern.path();
         let key = format!(
             "temporal-reduce:sites:{}:{:?}",
             root.node_path().id(),
-            (pattern, &self.out_pattern)
+            (self.in_pattern.full_scheme(), pattern, &self.out_pattern)
         );
         if let Some(sites) = context.context.get_transaction_memo::<CapturedSites>(&key) {
             return Ok(sites);
         }
         let mut sites = CapturedSites::new();
         let mut seen = std::collections::HashSet::new();
+        let mut types =
+            SqlDerivedFile::lookup_entry_types(&self.in_pattern, EntryType::TablePhysicalSeries)?;
+        types.extend(SqlDerivedFile::lookup_entry_types(
+            &self.in_pattern,
+            EntryType::TableDynamic,
+        )?);
         for (node, captures) in root
             .collect_matches(pattern)
             .await
             .map_other_context(format!("failed to resolve source pattern '{pattern}'"))?
         {
-            if !node.id().entry_type().is_file() {
+            // The partition name comes from the matched link; membership and
+            // deduplication use the file the link actually reads.
+            let node = if node.id().entry_type() == EntryType::Symlink {
+                root.get_node_path(&node.path)
+                    .await
+                    .map_other_context(format!(
+                        "failed to resolve captured source link '{}'",
+                        node.path.display()
+                    ))?
+            } else {
+                node
+            };
+            if !types.contains(&node.id().entry_type()) {
                 continue;
             }
             let mut site = self.out_pattern.clone();
@@ -605,6 +623,9 @@ impl TemporalReduceSqlFile {
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
+        if self.config.in_pattern.scheme() == "oteljson" {
+            update_schema_hash(&mut hasher, crate::format::oteljson::ROW_RECIPE.as_bytes());
+        }
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         cache_dir
@@ -1229,9 +1250,7 @@ impl TemporalReduceSqlFile {
         let merged_dir =
             crate::partial_aggregate_cache::merged_dir(&cache_dir, &cfg_hash, &site_node_id);
 
-        // Collect every source node's query-selected live versions, plus the content identity
-        // of the set: blake3 -> event-time range. That map is the freshness key
-        // (design §5.3); nothing here is keyed by a version number or filename.
+        // A series contributes once per append, even when two chunks are byte-identical.
         let mut source_nodes: Vec<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> =
             Vec::with_capacity(source_files.as_ref().map_or(0, Vec::len));
         let mut now: std::collections::BTreeMap<
@@ -1243,7 +1262,12 @@ impl TemporalReduceSqlFile {
         let finest_manifest =
             crate::partial_aggregate_cache::read_verified_segment_manifest(&finest_res_dir)
                 .map_other()?;
-        let source_snapshot = context.persistence.snapshot_identity().await?;
+        // A pre-upgrade snapshot hit could reuse an old map that lost repeated chunks.
+        let source_snapshot = context
+            .persistence
+            .snapshot_identity()
+            .await?
+            .map(|snapshot| format!("series-versions-v2:{snapshot}"));
 
         // A stable persistence-snapshot identity covers both source membership
         // and every retained version. If it still matches the finest compatible
@@ -2432,7 +2456,7 @@ impl TemporalReduceSqlFile {
             identities: std::collections::BTreeMap::new(),
         };
         for (node_path, (source_node_id, versions)) in source_files.iter().zip(listed) {
-            if proven_empty_otel_series(scheme, &versions) {
+            if crate::format::oteljson::known_empty_series(scheme, &versions) {
                 continue;
             }
             // Series versions are disjoint chunks. Non-series sources must
@@ -2462,7 +2486,7 @@ impl TemporalReduceSqlFile {
                     continue;
                 }
                 let _ = discovered.identities.insert(
-                    crate::provider_api::source_version_key(scheme, &source_node_id, v),
+                    crate::provider_api::source_version_key(&source_node_id, v),
                     source_range(scheme, v),
                 );
             }
@@ -3711,7 +3735,7 @@ impl TemporalReduceDirectory {
                 update_schema_hash(&mut hasher, value.as_bytes());
             }
             site_directory.partition = Some(Arc::new(CapturedPartition {
-                key: format!("partition:{}", hasher.finalize().to_hex()),
+                key: format!("partition:v2:{}", hasher.finalize().to_hex()),
                 name: site_name.clone(),
             }));
         }
@@ -4130,20 +4154,11 @@ async fn schema_representative(
             .persistence
             .list_file_versions(file.id())
             .await?;
-        if !proven_empty_otel_series(scheme, &versions) {
+        if !crate::format::oteljson::known_empty_series(scheme, &versions) {
             return Ok(Some(file));
         }
     }
     Ok(None)
-}
-
-fn proven_empty_otel_series(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
-    scheme == "oteljson"
-        && versions.iter().any(|v| v.size > 0)
-        && versions
-            .iter()
-            .filter(|v| v.size > 0)
-            .all(|v| crate::format::oteljson::known_empty_version(scheme, v))
 }
 
 /// Event-time range covered by one source version (epoch microseconds, `max`
@@ -4778,6 +4793,86 @@ mod tests {
                 .unwrap()
         );
         assert!(stale.discovered_columns.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn captured_reductions_apply_the_same_parquet_cast_as_sql_patterns() {
+        use crate::factory::test_support::create_parquet_from_batch;
+        let (fs, ctx) = create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        _ = root.create_dir_all("/logs/weather").await.unwrap();
+        for (name, kind, value) in [
+            ("a.raw", EntryType::FilePhysicalVersion, 7.0),
+            ("z.series", EntryType::TablePhysicalSeries, 2.0),
+        ] {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "timestamp",
+                    Arc::new(TimestampMillisecondArray::from(vec![1000])) as arrow::array::ArrayRef,
+                ),
+                ("flow", Arc::new(Float64Array::from(vec![value]))),
+            ])
+            .unwrap();
+            _ = create_parquet_from_batch(&fs, &format!("/logs/weather/{name}"), &batch, kind)
+                .await
+                .unwrap();
+        }
+        let mut config = cfg_with_aggs(vec![agg(AggregationType::Sum, &["flow"])]);
+        _ = root.create_dir_all("/logs/notes").await.unwrap();
+        _ = crate::factory::test_support::create_file_with_type(
+            &fs,
+            "/logs/notes/readme.txt",
+            b"raw text".to_vec(),
+            EntryType::FilePhysicalVersion,
+        )
+        .await
+        .unwrap();
+        // Same captures and transaction; only the second URL requests a cast.
+        for (scheme, sum) in [("file", 2.0), ("series", 9.0)] {
+            config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
+            let directory =
+                TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
+                    .unwrap();
+            assert_eq!(
+                directory.get("notes").await.unwrap().is_some(),
+                scheme == "series"
+            );
+            assert_eq!(
+                daily_max_col(&ctx, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [sum]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_file_links_preserve_captures_and_reduce_the_target_once() {
+        let (fs, ctx) = create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        append_day_series(&fs, "/station.data", 1).await;
+        for (dir, target) in [("a", "/station.data"), ("b", "../../station.data")] {
+            _ = root.create_dir_all(format!("/logs/{dir}")).await.unwrap();
+            _ = root
+                .create_symlink_path(format!("/logs/{dir}/weather.csv"), target)
+                .await
+                .unwrap();
+        }
+        let mut config = cfg_with_aggs(vec![agg(AggregationType::Sum, &["temperature"])]);
+        config.in_pattern = crate::Url::parse("csv:///logs/*/*.csv").unwrap();
+        config.out_pattern = "$1".into();
+        let directory =
+            TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
+                .unwrap();
+        let entries = directory.entries().await.unwrap().collect::<Vec<_>>().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].as_ref().unwrap().name, "weather");
+        assert_eq!(
+            daily_max_col(&ctx, config, "temperature.sum")
+                .await
+                .unwrap(),
+            [expected_day_sum(1)]
+        );
     }
 
     #[tokio::test]
@@ -7991,9 +8086,13 @@ output_aliases:
                     None => ("timeUnixNano", "nanoseconds", us),
                 };
                 writer.set_temporal_metadata(indexed_us, indexed_us, field.to_owned());
-                writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
-                    field, unit,
-                ));
+                writer.set_exact_logical_attributes(if received_day.is_none() {
+                    crate::format::oteljson::POINT_TIME_ATTRIBUTES
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    crate::format::temporal_log_attributes(field, unit)
+                });
                 let metrics: Vec<_> = observations
                     .iter()
                     .map(|(name, value)| {
@@ -8161,25 +8260,8 @@ output_aliases:
         assert_eq!(batch.column(1).null_count(), 2);
     }
 
-    /// Guards the invariant the freshness key rests on: a set of content
-    /// digests is only a sound identity for the live version set if two live
-    /// versions can never share a digest.
-    ///
-    /// `sources` is a `BTreeMap` keyed on blake3, so a genuine duplicate would
-    /// collapse into one member and the append would look like no change at all
-    /// -- `sources == now` → reuse → the cache keeps serving the single-copy
-    /// answer while a direct read of the series counts both. That cannot happen
-    /// today for the two reasons spelled out at `source_version_key`: a series
-    /// stores the CUMULATIVE hash, which strictly changes on every append, and
-    /// a non-series source with more than one live version is rejected outright.
-    ///
-    /// Both reasons live far from this cache -- one in tlogfs's outboard, one in
-    /// a guard several hundred lines up -- so this pins the consequence. Append
-    /// the same bytes twice: two live versions, identical payload, and the sum
-    /// must double. Max would hide it entirely (`max(x, x) == x`); only an
-    /// additive statistic can tell. If someone ever makes the stored hash
-    /// per-version content rather than cumulative, this fails instead of the
-    /// rollup silently freezing.
+    /// Two live appends must contribute twice, regardless of whether the
+    /// backend reports a per-chunk or cumulative hash.
     #[tokio::test]
     async fn test_identical_content_appended_twice_is_not_mistaken_for_no_change() {
         let _ = env_logger::try_init();

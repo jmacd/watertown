@@ -24,6 +24,8 @@ use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
 use utilities::bao_outboard::IncrementalHashState;
 
+mod unique_json;
+
 /// Logfile ingest factory subcommands
 #[derive(Debug, Parser)]
 struct LogfileCommand {
@@ -257,6 +259,11 @@ struct IngestRun {
 /// Why [`scan_temporal_runs`] could not safely partition a slice.
 #[derive(Debug, PartialEq, Eq)]
 enum TemporalScanFailure {
+    AmbiguousJson {
+        line: usize,
+        offset: usize,
+        reason: String,
+    },
     InvalidUtf8 {
         line: usize,
         offset: usize,
@@ -272,6 +279,10 @@ enum TemporalScanFailure {
     NoBounds,
 }
 
+fn scans_point_times(field: &str, unit: TimestampUnit) -> bool {
+    field == "timeUnixNano" && unit == TimestampUnit::Nanoseconds
+}
+
 fn scan_temporal_runs(
     content: &[u8],
     field: &str,
@@ -280,7 +291,7 @@ fn scan_temporal_runs(
     let mut runs: Vec<IngestRun> = Vec::new();
     let mut skipped: u64 = 0;
     let mut offset = 0usize;
-    let otlp_time = field == "timeUnixNano" && unit == TimestampUnit::Nanoseconds;
+    let otlp_time = scans_point_times(field, unit);
 
     // Split on bytes so error offsets refer to the original source.
     for (line_number, raw_line) in content.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -303,8 +314,24 @@ fn scan_temporal_runs(
             continue;
         }
 
-        let value = match serde_json::from_str::<Value>(trimmed) {
+        let parsed = if otlp_time {
+            serde_json::from_str::<unique_json::UniqueValue>(trimmed).map(|v| v.0)
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+        };
+        let value = match parsed {
             Ok(value) => value,
+            Err(error)
+                if otlp_time
+                    && error.is_data()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() =>
+            {
+                return Err(TemporalScanFailure::AmbiguousJson {
+                    line: line_number + 1,
+                    offset: line_offset,
+                    reason: error.to_string(),
+                });
+            }
             Err(_) => {
                 // The OTLP decoder can ignore extension values that `Value`
                 // cannot represent. Never classify such a line as discarded.
@@ -519,6 +546,16 @@ fn plan_ingest_runs(
     let end = source_offset + content.len() as u64;
     match scan_temporal_runs(content, field, config.timestamp_unit) {
         Ok(runs) => Ok(runs),
+        Err(TemporalScanFailure::AmbiguousJson {
+            line,
+            offset,
+            reason,
+        }) => Err(tinyfs::Error::Other(format!(
+            "logfile-ingest: ambiguous JSON in {} at byte offset {} (line {line}): {reason}; \
+                 nothing was written to {pond_dest} and the ingest offset did not advance",
+            source.display(),
+            source_offset + offset as u64,
+        ))),
         Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => {
             Err(tinyfs::Error::Other(format!(
                 "logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {line} of the new \
@@ -591,10 +628,18 @@ async fn write_ingest_runs(
                 writer.require_temporal_metadata(field.to_string());
                 debug!("Temporal bounds for {pond_dest}: [{min_us}, {max_us}] us from '{field}'");
                 writer.set_temporal_metadata(min_us, max_us, field.to_string());
-                writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
-                    field,
-                    config.timestamp_unit.as_str(),
-                ));
+                writer.set_exact_logical_attributes(
+                    if scans_point_times(field, config.timestamp_unit) {
+                        crate::format::oteljson::POINT_TIME_ATTRIBUTES
+                            .as_bytes()
+                            .to_vec()
+                    } else {
+                        crate::format::temporal_log_attributes(
+                            field,
+                            config.timestamp_unit.as_str(),
+                        )
+                    },
+                );
             }
         }
         writer.shutdown().await.map_other()?;
@@ -1627,6 +1672,115 @@ mod tests {
         assert_eq!(max_us, 1779907425563252);
     }
 
+    #[tokio::test]
+    async fn only_point_validated_ingests_supply_otel_lineage_bounds() {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let (fs, context) = crate::factory::test_support::create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        let field = "timeUnixNano";
+        let timed = otlp_line(&["2000"]);
+        let legacy = timed.replace("\"asDouble\":1.5}", "\"asDouble\":1.5},{\"asDouble\":7}");
+        let mut writer = root
+            .async_writer_path_with_type("/legacy", EntryType::FilePhysicalSeries)
+            .await
+            .unwrap();
+        writer
+            .write_all(format!("{legacy}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.set_temporal_metadata(2, 2, field.into());
+        writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
+            field,
+            "nanoseconds",
+        ));
+        writer.shutdown().await.unwrap();
+        let config = LogfileIngestConfig {
+            active_pattern: "active".into(),
+            archived_pattern: "*.log".into(),
+            pond_path: "/".into(),
+            timestamp_field: Some(field.into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        write_ingest_runs(
+            &root,
+            &config,
+            timed.as_bytes(),
+            "/verified",
+            std::path::Path::new("active"),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let cache = tempfile::tempdir().unwrap();
+        let context = Arc::new(context.with_cache_dir(cache.path().into()));
+        let provider = crate::Provider::with_context(Arc::new(fs), context.clone());
+        for (url, expected) in [
+            ("oteljson:///legacy", None),
+            ("oteljson:///verified", Some(2)),
+        ] {
+            let lineage = provider.query_lineage_for_url(url).await.unwrap().unwrap();
+            let [leaf] = lineage.leaves.as_slice() else {
+                panic!("expected one version")
+            };
+            assert_eq!(
+                (leaf.min_event_time, leaf.max_event_time),
+                (expected, expected)
+            );
+            assert_eq!(
+                provider
+                    .event_time_column_for_url(url)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                expected.map(|_| "timestamp")
+            );
+        }
+
+        // The legacy chunk also emits a row at zero, outside its declared [2, 2].
+        // A later point corrects that row instead of adding a second one.
+        write_ingest_runs(
+            &root,
+            &config,
+            otlp_line(&["0"]).as_bytes(),
+            "/legacy",
+            std::path::Path::new("active"),
+            legacy.len() as u64 + 1,
+        )
+        .await
+        .unwrap();
+        let session = &context.datafusion_session;
+        let table = provider
+            .create_table_provider("oteljson:///legacy", session)
+            .await
+            .unwrap();
+        let df = session
+            .read_table(table)
+            .unwrap()
+            .filter(
+                datafusion::prelude::col("timestamp").eq(datafusion::prelude::lit(
+                    datafusion::common::ScalarValue::TimestampNanosecond(Some(0), None),
+                )),
+            )
+            .unwrap();
+        let batches = df.collect().await.unwrap();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("m")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, [Some(1.5)]);
+    }
+
     #[test]
     fn rfc3339_bounds_normalize_offsets_and_round_outward() {
         let unit: TimestampUnit = serde_json::from_str("\"rfc3339\"").unwrap();
@@ -1970,6 +2124,55 @@ mod tests {
             scan_temporal_runs(&content, "timeUnixNano", TimestampUnit::Nanoseconds),
             Err(TemporalScanFailure::InvalidUtf8 { line: 2, offset })
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_payload_cannot_hide_a_point_or_supply_its_bounds() {
+        let (fs, _) = crate::factory::test_support::create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        let config = LogfileIngestConfig {
+            active_pattern: "active".into(),
+            archived_pattern: "*.log".into(),
+            pond_path: "/".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        let host = std::path::Path::new("active");
+        let stored = b"{\"resourceMetrics\":[]}\n";
+        write_ingest_runs(&root, &config, stored, "/active", host, 0)
+            .await
+            .unwrap();
+        let prefix = format!("{}\n", otlp_line(&["2000"]));
+        let point = r#"{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}"#;
+        for last in [
+            "{}",
+            r#"{"dataPoints":[{"timeUnixNano":"9000","asDouble":9}]}"#,
+        ] {
+            let record = format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"gauge":{point},"g\u0061uge":{last}}}]}}]}}]}}"#
+            );
+            let err = write_ingest_runs(
+                &root,
+                &config,
+                format!("{prefix}{record}\n").as_bytes(),
+                "/active",
+                host,
+                stored.len() as u64,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("duplicate JSON key 'gauge'"), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "byte offset {} (line 2)",
+                    stored.len() + prefix.len()
+                )),
+                "{err}"
+            );
+            assert_eq!(root.read_file_path_to_vec("/active").await.unwrap(), stored);
+            assert_eq!(root.list_file_versions("/active").await.unwrap().len(), 1);
+        }
     }
 
     #[test]

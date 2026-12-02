@@ -179,6 +179,25 @@ pub(crate) fn version_event_time_range(scheme: &str, v: &FileVersionInfo) -> Opt
     (lo <= hi).then_some((lo, hi))
 }
 
+pub(crate) fn otel_chunk_order(v: &FileVersionInfo) -> i64 {
+    if metadata_number(v, "collapsed_through").is_some() {
+        metadata_number(v, "collapsed_from").unwrap_or(0)
+    } else {
+        v.version as i64
+    }
+}
+
+pub(crate) fn retains_otel_chunk(
+    bounds: &tinyfs::SeriesReadBounds,
+    v: &FileVersionInfo,
+    range: Option<(i64, i64)>,
+) -> bool {
+    bounds.retains(
+        range.map(|(_, hi)| hi),
+        metadata_number(v, "collapsed_through").unwrap_or(v.version as i64),
+    )
+}
+
 /// Build a table over only the cached version Parquets retained by
 /// `bounds` (per-version event-time / watermark prune), so a bounded reader
 /// scans only the hot files instead of all cached history.
@@ -250,16 +269,11 @@ impl FormatCachedSet {
                 return bounds.retains(version_max_event_time(v), v.version as i64);
             }
             let range = version_event_time_range(scheme, v);
-            let through = metadata_number(v, "collapsed_through");
-            if !bounds.retains(range.map(|(_, hi)| hi), through.unwrap_or(v.version as i64)) {
+            if !retains_otel_chunk(bounds, v, range) {
                 return false;
             }
             if live.len() > 1 {
-                let seq = if through.is_some() {
-                    metadata_number(v, "collapsed_from").unwrap_or(0)
-                } else {
-                    v.version as i64
-                };
+                let seq = otel_chunk_order(v);
                 let (lo, hi) = range.unwrap_or((i64::MIN, i64::MAX));
                 intervals.push((lo, hi, seq, offset + intervals.len()));
             }

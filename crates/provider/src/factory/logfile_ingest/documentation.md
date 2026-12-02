@@ -53,15 +53,19 @@ contain zero data points. Actual OTLP points require their own nonnegative
 integer nanosecond timestamp representable by the `oteljson` reader, even
 when the request includes extra top-level fields. This check applies to
 `dataPoints` in OTLP metric payloads, not to unrelated JSON keys of that name.
-An invalid UTF-8 byte in this mode rejects the whole append at that byte's
-source offset, before any record can be marked empty.
+An invalid UTF-8 byte rejects the whole append at that byte's source offset.
+Duplicate JSON object keys also reject the append, with the offset of the
+ambiguous record. These checks happen before the first version is written.
 Ingest stores the empty envelope's original bytes and advances the
 offset immediately, even if it is the entire append or the last record before
 rotation. When a single ingest contains both timed records and empty envelopes,
 it validates all the lines first, then stores consecutive records of each kind
 in separate versions, in their original byte order. Only timed runs get numeric
 bounds. A bounded `jsonlogs` read therefore retains the undated envelopes just
-as it would if they had arrived in a separate ingest.
+as it would if they had arrived in a separate ingest. OTLP readers use numeric
+bounds for pruning only when the version records the point-time validation
+proof (`watertown.oteljson.point_time: "v1"`). Older versions stay readable
+even if their declared timestamp field missed a point.
 A run of verified empty metric envelopes gets the logical
 attribute `watertown.oteljson.metric_points: "0"` instead of made-up timestamps.
 `oteljson` rollups have no buckets to update for that version. Raw reads and

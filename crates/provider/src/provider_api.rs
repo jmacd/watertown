@@ -13,7 +13,7 @@
 //!
 //! This enables using `csv:///path/*.csv` in factory configs like timeseries_join.
 
-use crate::{Error, FileProvider, FormatProvider, FormatRegistry, Result, Url};
+use crate::{Error, FormatProvider, FormatRegistry, Result, Url};
 use datafusion::catalog::view::ViewTable;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
@@ -452,9 +452,19 @@ impl Provider {
         format_provider: &dyn FormatProvider,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        // Open file with decompression, pruning series versions per the
-        // supplied bounds (event-time lower bound and/or version watermark).
-        let reader = self.fs.open_url_bounded(url, bounds).await?;
+        let root = self.root().await?;
+        if bounds != tinyfs::SeriesReadBounds::NONE
+            && url.scheme() == "oteljson"
+            && root.get_node_path(url.path()).await?.entry_type()
+                == tinyfs::EntryType::FilePhysicalSeries
+        {
+            let batch = crate::format::oteljson::bounded_series_batch(&root, url, &bounds).await?;
+            return Ok(Arc::new(MemTable::try_new(
+                batch.schema(),
+                vec![vec![batch]],
+            )?));
+        }
+        let reader = crate::open_pond_url_bounded(&root, url, bounds).await?;
 
         // Stream data with format provider
         let (schema, mut stream) = format_provider.open_stream(reader, url).await?;
@@ -1009,6 +1019,9 @@ impl Provider {
                         .map_err(|error| {
                             Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
                         })?;
+                if crate::format::oteljson::known_empty_series(url.scheme(), &versions) {
+                    continue; // This file contributes no rows to the common axis.
+                }
                 let mut column = None;
                 for version in versions.into_iter().filter(|version| version.size > 0) {
                     if format.is_some()
@@ -1231,7 +1244,7 @@ impl Provider {
                     (parse("min_event_time"), parse("max_event_time"))
                 };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
-                    identity: source_version_key(url.scheme(), &node_id, &version),
+                    identity: source_version_key(&node_id, &version),
                     min_event_time,
                     max_event_time,
                 });
@@ -1241,16 +1254,14 @@ impl Provider {
     }
 }
 
-/// An OTLP series is ordered: A, B and A, B, A need distinct freshness
-/// keys even on storage that reports a per-chunk (not cumulative) hash.
-pub(crate) fn source_version_key(
-    scheme: &str,
-    node_id: &tinyfs::NodeID,
-    v: &tinyfs::FileVersionInfo,
-) -> String {
+/// A repeated append contributes again even when its chunk hash already exists.
+pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> String {
     match &v.blake3 {
         Some(hash)
-            if scheme == "oteljson" && v.entry_type == tinyfs::EntryType::FilePhysicalSeries =>
+            if matches!(
+                v.entry_type,
+                tinyfs::EntryType::FilePhysicalSeries | tinyfs::EntryType::TablePhysicalSeries
+            ) =>
         {
             format!("{node_id}:v{}:{hash}", v.version)
         }
