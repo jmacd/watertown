@@ -305,16 +305,17 @@ async fn bounded_otel_reads_each_record_of_a_repeated_version() {
         .await
         .unwrap();
     let reduction = b"in_pattern: oteljson:///*.log
+out_pattern: all
 time_column: timestamp
-resolution: 1h
+resolutions: [1h]
 aggregations:
 - type: count
   columns: [flow]";
     _ = root
         .create_dynamic_path(
             "/rollup",
-            tinyfs::EntryType::TableDynamic,
-            "temporal-reduce-series",
+            tinyfs::EntryType::DirectoryDynamic,
+            "temporal-reduce",
             reduction.to_vec(),
         )
         .await
@@ -361,7 +362,7 @@ aggregations:
         }
     }
     tx.commit_test().await.unwrap();
-    for url in ["series:///sql-count", "series:///rollup"] {
+    for url in ["series:///sql-count", "series:///rollup/all/res=1h.series"] {
         assert_eq!(read_counts(&mut store, url, "flow.count").await, [Some(2)]);
     }
 }
