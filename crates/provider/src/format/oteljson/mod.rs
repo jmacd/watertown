@@ -24,9 +24,10 @@ use async_trait::async_trait;
 use futures::stream::Stream;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+use opentelemetry_proto::tonic::metrics::v1::{Gauge, number_data_point};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
@@ -34,14 +35,24 @@ use tokio::io::AsyncRead;
 /// Canonical logical attributes on a nonempty byte-version proven to contain
 /// zero OTLP metric points. Other formats can still produce rows from it.
 pub(crate) const NO_POINTS_ATTRIBUTES: &str =
-    r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v1"}"#;
+    r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#;
 
-/// Written only after ingest has validated the timestamps on individual points.
-pub(crate) const POINT_TIME_ATTRIBUTES: &str = r#"{"watertown.oteljson.point_time":"v1","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
+/// A point-time proof without a column index (e.g. an unterminated archive).
+pub(crate) const POINT_TIME_ATTRIBUTES: &str = r#"{"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
+
+const GAUGE_COLUMNS: &str = "watertown.oteljson.gauge_columns";
+
+pub(crate) fn point_time_attributes(columns: &BTreeSet<String>) -> Vec<u8> {
+    let mut attrs: Value =
+        serde_json::from_str(POINT_TIME_ATTRIBUTES).expect("point-time attributes");
+    attrs[GAUGE_COLUMNS] = serde_json::json!(columns);
+    attrs.sort_all_objects();
+    serde_json::to_vec(&attrs).expect("string attributes serialize")
+}
 
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
-pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v2";
+pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v3";
 
 fn point_time_axis(attrs: &Value) -> bool {
     attrs
@@ -55,7 +66,7 @@ fn point_time_axis(attrs: &Value) -> bool {
         && attrs
             .get("watertown.oteljson.point_time")
             .and_then(Value::as_str)
-            == Some("v1")
+            == Some("v2")
 }
 
 pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
@@ -104,24 +115,31 @@ fn payload_metadata(kind: &str) -> Option<&'static [&'static str]> {
 /// Check the wire points before protobuf defaults a missing time to zero.
 /// Only collections on the OTLP metric path are point lists.
 pub(crate) fn valid_metric_point_times(record: &Value) -> bool {
-    fn members<'a>(parent: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-        parent
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+    fn check(node: &Value, path: &[&str]) -> bool {
+        // Serde also accepts positional arrays for structs. Only named
+        // objects prove that we inspected the fields used by the decoder.
+        let Some(object) = node.as_object() else {
+            return false;
+        };
+        if let Some((key, rest)) = path.split_first() {
+            return object
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_none_or(|members| members.iter().all(|member| check(member, rest)));
+        }
+        object
+            .iter()
+            .filter(|(kind, _)| payload_metadata(kind).is_some())
+            .all(|(_, payload)| {
+                payload.as_object().is_some_and(|p| {
+                    p.get("dataPoints").is_none_or(|list| {
+                        list.as_array()
+                            .is_some_and(|points| points.iter().all(valid_point_time))
+                    })
+                })
+            })
     }
-    members(record, "resourceMetrics")
-        .flat_map(|resource| members(resource, "scopeMetrics"))
-        .flat_map(|scope| members(scope, "metrics"))
-        .filter_map(Value::as_object)
-        .flatten()
-        .filter(|(kind, _)| payload_metadata(kind).is_some())
-        .filter_map(|(_, payload)| payload.get("dataPoints"))
-        .all(|list| {
-            list.as_array()
-                .is_some_and(|points| points.iter().all(valid_point_time))
-        })
+    check(record, &["resourceMetrics", "scopeMetrics", "metrics"])
 }
 
 /// OTLP's uint64 nanoseconds must fit the reader's signed Arrow timestamp.
@@ -202,31 +220,48 @@ fn parse_line(line: &str) -> Result<Vec<Observation>> {
 
     let mut observations = Vec::new();
 
-    for resource_metric in request.resource_metrics {
-        for scope_metric in resource_metric.scope_metrics {
-            for metric in scope_metric.metrics {
-                // Only process gauge metrics - check the data field
-                if let Some(Data::Gauge(gauge)) = metric.data {
-                    for data_point in gauge.data_points {
-                        // Extract the value - gauge data points have various value types
-                        let value = match data_point.value {
-                            Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(v)) => v,
-                            Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(v)) => v as f64,
-                            None => continue, // Skip data points without values
-                        };
-
-                        observations.push(Observation {
-                            timestamp_ns: data_point.time_unix_nano as i64,
-                            metric_name: metric.name.clone(),
-                            value,
-                        });
-                    }
-                }
-            }
+    for (name, gauge) in gauges(request) {
+        for point in gauge.data_points {
+            let value = match point.value {
+                Some(number_data_point::Value::AsDouble(v)) => v,
+                Some(number_data_point::Value::AsInt(v)) => v as f64,
+                None => continue,
+            };
+            observations.push(Observation {
+                timestamp_ns: point.time_unix_nano as i64,
+                metric_name: name.clone(),
+                value,
+            });
         }
     }
 
     Ok(observations)
+}
+
+fn gauges(request: ExportMetricsServiceRequest) -> impl Iterator<Item = (String, Gauge)> {
+    request
+        .resource_metrics
+        .into_iter()
+        .flat_map(|resource| resource.scope_metrics)
+        .flat_map(|scope| scope.metrics)
+        .filter_map(|metric| match metric.data {
+            Some(Data::Gauge(gauge)) => Some((metric.name, gauge)),
+            _ => None,
+        })
+}
+
+/// Match the wide reader exactly: a metric contributes a column only when
+/// the decoded gauge has a value-bearing point.
+pub(crate) fn collect_gauge_columns(line: &str, names: &mut BTreeSet<String>) {
+    if let Ok(request) = decode_request(line) {
+        names.extend(gauges(request).filter_map(|(name, gauge)| {
+            gauge
+                .data_points
+                .iter()
+                .any(|point| point.value.is_some())
+                .then_some(name)
+        }));
+    }
 }
 
 /// Read+parse the entire OTLP JSON Lines input.
@@ -239,16 +274,22 @@ async fn read_all(
     reader: Pin<Box<dyn AsyncRead + Send>>,
 ) -> Result<(Vec<Observation>, Vec<String>)> {
     let mut observations: Vec<Observation> = Vec::new();
-    let metric_names = scan_metrics(reader, |obs| observations.extend(obs)).await?;
-    Ok((observations, metric_names))
+    let metrics = scan_metrics(reader, |obs| observations.extend(obs)).await?;
+    Ok((observations, metrics.names.into_iter().collect()))
+}
+
+#[derive(Default)]
+struct MetricSchema {
+    names: BTreeSet<String>,
+    at_boundary: bool,
 }
 
 async fn scan_metrics(
     reader: Pin<Box<dyn AsyncRead + Send>>,
     mut consume: impl FnMut(Vec<Observation>),
-) -> Result<Vec<String>> {
+) -> Result<MetricSchema> {
     let mut metric_names = BTreeSet::new();
-    let skipped =
+    let (skipped, at_boundary) =
         crate::format::batch::read_clean_lines(reader, |trimmed| match parse_line(trimmed) {
             Ok(obs) => {
                 for o in &obs {
@@ -265,40 +306,151 @@ async fn scan_metrics(
         log::warn!("oteljson: skipped {skipped} corrupt line(s) during read");
     }
 
-    Ok(metric_names.into_iter().collect())
+    Ok(MetricSchema {
+        names: metric_names,
+        at_boundary,
+    })
 }
 
-/// Without sidecar schemas, scan each live chunk once for columns. Only
-/// retained observations participate in the file-wide, ordered pivot.
+/// A version boundary can fall inside a JSON line (or a compression frame).
+/// Decode the selected bytes in file order using one reader.
+fn version_reader(
+    root: &tinyfs::WD,
+    url: &Url,
+    versions: Vec<u64>,
+) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
+    let root = root.clone();
+    let path = url.path().to_owned();
+    let chunks = async_stream::stream! {
+        for version in versions {
+            yield root.read_file_version(&path, version).await
+                .map(bytes::Bytes::from).map_err(std::io::Error::other);
+        }
+    };
+    crate::format::compression::decompress(
+        Box::pin(tokio_util::io::StreamReader::new(chunks)),
+        url.compression(),
+    )
+}
+
+type VersionDigest = (u64, Option<String>);
+
+struct LegacySchema {
+    versions: Vec<VersionDigest>,
+    schema: MetricSchema,
+}
+
+/// One schema per unindexed file and URL, for this reader's lifetime. Only
+/// an unchanged prefix ending at a record boundary can be extended.
+#[derive(Default)]
+pub(crate) struct LegacySchemas(tokio::sync::Mutex<HashMap<String, Arc<LegacySchema>>>);
+
+impl LegacySchemas {
+    async fn discover(
+        &self,
+        root: &tinyfs::WD,
+        url: &Url,
+        versions: Vec<VersionDigest>,
+        retained: &[u64],
+        retained_schema: &MetricSchema,
+    ) -> Result<Arc<LegacySchema>> {
+        let key = url.to_string();
+        let cacheable = versions.iter().all(|(_, hash)| hash.is_some());
+        let previous = self.0.lock().await.get(&key).cloned().filter(|old| {
+            versions.starts_with(&old.versions)
+                && (versions.len() == old.versions.len()
+                    || (old.schema.at_boundary && url.compression().is_none()))
+        });
+        if let Some(old) = &previous
+            && versions.len() == old.versions.len()
+        {
+            return Ok(old.clone());
+        }
+        let start = previous.as_ref().map_or(0, |old| old.versions.len());
+        let suffix: Vec<_> = versions[start..].iter().map(|(v, _)| *v).collect();
+        let mut schema = if suffix == retained {
+            MetricSchema {
+                names: retained_schema.names.clone(),
+                at_boundary: retained_schema.at_boundary,
+            }
+        } else {
+            scan_metrics(version_reader(root, url, suffix)?, |_| {}).await?
+        };
+        if let Some(old) = previous {
+            schema.names.extend(old.schema.names.iter().cloned());
+        }
+        let entry = Arc::new(LegacySchema { versions, schema });
+        if cacheable {
+            _ = self.0.lock().await.insert(key, entry.clone());
+        }
+        Ok(entry)
+    }
+}
+
 pub(crate) async fn bounded_series_batch(
     root: &tinyfs::WD,
     url: &Url,
     bounds: &tinyfs::SeriesReadBounds,
+    legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
     versions.sort_by_key(crate::format_cache::otel_chunk_order);
-    let mut observations = Vec::new();
+    let mut retained = Vec::new();
+    let mut unindexed = Vec::new();
+    let mut need_legacy_schema = false;
     let mut names = BTreeSet::new();
     for version in versions {
-        if known_empty_version("oteljson", &version) {
+        if version.size == 0 || known_empty_version("oteljson", &version) {
             continue;
         }
         let range = crate::format_cache::version_event_time_range("oteljson", &version);
         let keep = crate::format_cache::retains_otel_chunk(bounds, &version, range);
-        let bytes = root.read_file_version(url.path(), version.version).await?;
-        let reader = crate::format::compression::decompress(
-            Box::pin(std::io::Cursor::new(bytes)),
-            url.compression(),
-        )?;
-        names.extend(
-            scan_metrics(reader, |obs| {
-                if keep {
-                    observations.extend(obs);
-                }
-            })
-            .await?,
-        );
+        if keep {
+            retained.push(version.version);
+        }
+        let attrs = version
+            .extended_metadata
+            .as_ref()
+            .and_then(|md| md.get("extended_attributes"))
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        if let Some(columns) = attrs
+            .as_ref()
+            .filter(|attrs| point_time_axis(attrs))
+            .and_then(|attrs| attrs.get(GAUGE_COLUMNS))
+        {
+            let columns: Vec<String> = serde_json::from_value(columns.clone()).map_err(|e| {
+                Error::Arrow(format!(
+                    "invalid OTLP column index for {} v{}: {e}",
+                    url.path(),
+                    version.version
+                ))
+            })?;
+            names.extend(columns);
+        } else {
+            unindexed.push((version.version, version.blake3));
+            need_legacy_schema |= !keep;
+        }
     }
+    let mut observations = Vec::new();
+    let retained_schema = if retained.is_empty() {
+        MetricSchema::default()
+    } else {
+        scan_metrics(version_reader(root, url, retained.clone())?, |obs| {
+            observations.extend(obs)
+        })
+        .await?
+    };
+    if need_legacy_schema
+        || (!unindexed.is_empty() && unindexed.iter().map(|(v, _)| v).eq(&retained))
+    {
+        // Indexed runs start and end at newlines. The remaining bytes may
+        // span version boundaries and must still be decoded as a stream.
+        let legacy = legacy_schemas
+            .discover(root, url, unindexed, &retained, &retained_schema)
+            .await?;
+        names.extend(legacy.schema.names.iter().cloned());
+    }
+    names.extend(retained_schema.names);
     let names = names.into_iter().collect::<Vec<_>>();
     build_record_batch(create_arrow_schema(&names), &observations, &names)
 }
@@ -379,8 +531,10 @@ impl FormatProvider for OtelJsonProvider {
         reader: Pin<Box<dyn AsyncRead + Send>>,
         _url: &Url,
     ) -> Result<SchemaRef> {
-        let metric_names = scan_metrics(reader, |_| {}).await?;
-        Ok(create_arrow_schema(&metric_names))
+        let schema = scan_metrics(reader, |_| {}).await?;
+        Ok(create_arrow_schema(
+            &schema.names.into_iter().collect::<Vec<_>>(),
+        ))
     }
 
     async fn open_stream(

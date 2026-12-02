@@ -31,17 +31,18 @@ pub(crate) fn candidate_column(attributes: Option<&Value>) -> Option<Option<&str
 
 async fn rows_within(bytes: Vec<u8>, column: &str, lo: i64, hi: i64) -> Result<bool> {
     let mut saw_row = false;
-    let skipped = crate::format::batch::read_clean_lines(Box::pin(Cursor::new(bytes)), |line| {
-        let value = serde_json::from_str::<Value>(line).ok();
-        let ts = match value.as_ref().and_then(|row| row.get(column)) {
-            Some(Value::String(s)) => s.parse::<i64>().ok(),
-            Some(Value::Number(n)) => n.as_i64(),
-            _ => None,
-        };
-        saw_row = true;
-        Ok(ts.is_some_and(|ts| (lo..=hi).contains(&ts)))
-    })
-    .await?;
+    let (skipped, _) =
+        crate::format::batch::read_clean_lines(Box::pin(Cursor::new(bytes)), |line| {
+            let value = serde_json::from_str::<Value>(line).ok();
+            let ts = match value.as_ref().and_then(|row| row.get(column)) {
+                Some(Value::String(s)) => s.parse::<i64>().ok(),
+                Some(Value::Number(n)) => n.as_i64(),
+                _ => None,
+            };
+            saw_row = true;
+            Ok(ts.is_some_and(|ts| (lo..=hi).contains(&ts)))
+        })
+        .await?;
     Ok(saw_row && skipped == 0)
 }
 

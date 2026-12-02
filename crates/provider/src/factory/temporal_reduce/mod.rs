@@ -424,6 +424,12 @@ impl TemporalReduceConfig {
             &self.in_pattern,
             EntryType::TableDynamic,
         )?);
+        if self.in_pattern.entry_type() == Some("table") {
+            types.extend(SqlDerivedFile::lookup_entry_types(
+                &self.in_pattern,
+                EntryType::TablePhysicalVersion,
+            )?);
+        }
         for (node, captures) in root
             .collect_matches(pattern)
             .await
@@ -4804,6 +4810,7 @@ mod tests {
         for (name, kind, value) in [
             ("a.raw", EntryType::FilePhysicalVersion, 7.0),
             ("z.series", EntryType::TablePhysicalSeries, 2.0),
+            ("snapshot.parquet", EntryType::TablePhysicalVersion, 11.0),
         ] {
             let batch = RecordBatch::try_from_iter([
                 (
@@ -4842,6 +4849,16 @@ mod tests {
                     .await
                     .unwrap(),
                 [sum]
+            );
+        }
+        config.in_pattern = crate::Url::parse("table:///logs/*/*.parquet").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        for context in [&ctx, &ctx.clone().with_cache_dir(cache.path().into())] {
+            assert_eq!(
+                daily_max_col(context, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [11.0]
             );
         }
     }

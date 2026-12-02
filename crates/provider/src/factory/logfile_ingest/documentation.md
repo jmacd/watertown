@@ -46,7 +46,9 @@ this mode, and numeric modes do not automatically interpret date strings.
 
 Active input is ingested only through its last complete newline-delimited
 record; an incomplete tail waits for a later append. Existing corrupt-line
-warnings still apply.
+warnings still apply. When enabling timestamp indexing on an existing series,
+the saved offset must follow a newline. If an earlier ingest stopped mid-record,
+finish that line without indexing before enabling it, including for a rotated tail.
 
 With `timeUnixNano` in nanoseconds, a `resourceMetrics` envelope can legitimately
 contain zero data points. Actual OTLP points require their own nonnegative
@@ -64,8 +66,14 @@ in separate versions, in their original byte order. Only timed runs get numeric
 bounds. A bounded `jsonlogs` read therefore retains the undated envelopes just
 as it would if they had arrived in a separate ingest. OTLP readers use numeric
 bounds for pruning only when the version records the point-time validation
-proof (`watertown.oteljson.point_time: "v1"`). Older versions stay readable
-even if their declared timestamp field missed a point.
+proof (`watertown.oteljson.point_time: "v2"`). The proof requires named OTLP
+objects; positional arrays cannot establish point bounds. A newline-terminated
+verified run also stores its value-bearing gauge column names. A bounded OTLP
+read can then include historical columns without opening excluded payloads.
+Older versions stay readable even if their declared timestamp field missed a
+point. An uncached reader discovers missing legacy columns from the bytes and
+reuses that schema across watermark queries. On append it can extend the
+schema from the new bytes if the prior uncompressed data ended at a newline.
 A run of verified empty metric envelopes gets the logical
 attribute `watertown.oteljson.metric_points: "0"` instead of made-up timestamps.
 `oteljson` rollups have no buckets to update for that version. Raw reads and

@@ -39,6 +39,7 @@ pub struct Provider {
     /// Optional root WD that respects effective_root (cross-pond imports).
     /// When set, path resolution uses this instead of fs.root().
     root_wd: Option<tinyfs::WD>,
+    legacy_otel_schemas: crate::format::oteljson::LegacySchemas,
 }
 
 impl Provider {
@@ -50,6 +51,7 @@ impl Provider {
             fs,
             provider_context: None,
             root_wd: None,
+            legacy_otel_schemas: Default::default(),
         }
     }
 
@@ -64,6 +66,7 @@ impl Provider {
             fs,
             provider_context: Some(provider_context),
             root_wd: None,
+            legacy_otel_schemas: Default::default(),
         }
     }
 
@@ -458,7 +461,13 @@ impl Provider {
             && root.get_node_path(url.path()).await?.entry_type()
                 == tinyfs::EntryType::FilePhysicalSeries
         {
-            let batch = crate::format::oteljson::bounded_series_batch(&root, url, &bounds).await?;
+            let batch = crate::format::oteljson::bounded_series_batch(
+                &root,
+                url,
+                &bounds,
+                &self.legacy_otel_schemas,
+            )
+            .await?;
             return Ok(Arc::new(MemTable::try_new(
                 batch.schema(),
                 vec![vec![batch]],
@@ -1403,6 +1412,107 @@ mod tests {
         }
         values.sort();
         values
+    }
+
+    #[tokio::test]
+    async fn bounded_otel_reads_reassemble_split_records() {
+        let (fs, context) = create_test_environment().await;
+        let line = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        let split = line.windows(4).position(|w| w == b"flow").unwrap() + 2;
+        for bytes in [&line[..split], &line[split..]] {
+            _ = create_file_with_type(
+                &fs,
+                "/split",
+                bytes.to_vec(),
+                tinyfs::EntryType::FilePhysicalSeries,
+            )
+            .await
+            .unwrap();
+        }
+        let reader = Provider::new(Arc::new(fs));
+        let ctx = &context.datafusion_session;
+        for bounds in [
+            tinyfs::SeriesReadBounds::NONE,
+            tinyfs::SeriesReadBounds::from_version_gt(0),
+        ] {
+            let table = reader
+                .create_table_provider_bounded("oteljson:///split", ctx, bounds)
+                .await
+                .unwrap();
+            let batches = ctx.read_table(table).unwrap().collect().await.unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 1);
+            let flow = batches[0]
+                .column_by_name("flow")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap();
+            assert_eq!(flow.value(0), 7.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_legacy_watermarks_extend_only_newline_terminated_schema_prefixes() {
+        let persistence = MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let reader = Provider::new(fs.clone());
+        let session = SessionContext::new();
+        let line = |name| {
+            format!(
+                "{}\n",
+                serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+                    "name":name, "gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":1}]}
+                }]}]}]})
+            )
+        };
+        let spanning = line("spanning");
+        let split = spanning.find("spanning").unwrap() + 2;
+        for partial in [false, true] {
+            let path = format!("/legacy-{partial}");
+            let url = format!("oteljson://{path}");
+            let mut first = line("old");
+            let mut second = String::new();
+            if partial {
+                first.push_str(&spanning[..split]);
+                second.push_str(&spanning[split..]);
+            }
+            second.push_str(&line("new"));
+            let kind = tinyfs::EntryType::FilePhysicalSeries;
+            _ = create_file_with_type(&fs, &path, first.into_bytes(), kind)
+                .await
+                .unwrap();
+            let first_table = reader
+                .create_table_provider_bounded(
+                    &url,
+                    &session,
+                    tinyfs::SeriesReadBounds::from_version_gt(0),
+                )
+                .await
+                .unwrap();
+            assert!(first_table.schema().field_with_name("old").is_ok());
+            _ = create_file_with_type(&fs, &path, second.into_bytes(), kind)
+                .await
+                .unwrap();
+            for retry in [false, true] {
+                persistence.reset_metrics();
+                let table = reader
+                    .create_table_provider_bounded(
+                        &url,
+                        &session,
+                        tinyfs::SeriesReadBounds::from_version_gt(1),
+                    )
+                    .await
+                    .unwrap();
+                assert!(table.schema().field_with_name("old").is_ok());
+                assert!(table.schema().field_with_name("new").is_ok());
+                assert_eq!(table.schema().field_with_name("spanning").is_ok(), partial);
+                assert_eq!(session.read_table(table).unwrap().count().await.unwrap(), 1);
+                if !partial || retry {
+                    assert_eq!(persistence.metrics().version_reads, 1);
+                }
+            }
+        }
     }
 
     #[tokio::test]

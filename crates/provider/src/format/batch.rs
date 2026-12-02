@@ -65,17 +65,18 @@ pub(crate) fn finish_batch(schema: SchemaRef, columns: Vec<ArrayRef>) -> Result<
 /// corruption robustness) and surrounding whitespace trimmed, and blank lines
 /// are skipped. `handle` returns `Ok(true)` when it consumed the line or
 /// `Ok(false)` to count it as skipped; returning `Err` aborts the read. The
-/// total number of skipped lines is returned so callers can emit a warning.
+/// Returns the skipped line count and whether EOF was at a line boundary.
 pub(crate) async fn read_clean_lines<F>(
     reader: Pin<Box<dyn AsyncRead + Send>>,
     mut handle: F,
-) -> Result<u64>
+) -> Result<(u64, bool)>
 where
     F: FnMut(&str) -> Result<bool>,
 {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
     let mut skipped = 0u64;
+    let mut at_boundary = true;
 
     loop {
         line.clear();
@@ -83,6 +84,7 @@ where
         if bytes_read == 0 {
             break;
         }
+        at_boundary = line.ends_with('\n');
 
         // Strip NUL bytes (flash-storage corruption) and trim whitespace.
         let cleaned: String = line.chars().filter(|c| *c != '\0').collect();
@@ -96,5 +98,5 @@ where
         }
     }
 
-    Ok(skipped)
+    Ok((skipped, at_boundary))
 }

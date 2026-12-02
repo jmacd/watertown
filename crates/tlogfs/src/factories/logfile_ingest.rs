@@ -235,6 +235,58 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn turning_on_indexing_mid_record_preserves_offset_on_append_and_rotation() {
+        let host = TempDir::new().unwrap();
+        let active = host.path().join("active.json");
+        let archive = host.path().join("old.rotated");
+        let mut config = LogfileIngestConfig {
+            active_pattern: active.to_str().unwrap().into(),
+            archived_pattern: host.path().join("*.rotated").to_str().unwrap().into(),
+            pond_path: "/logs".into(),
+            timestamp_field: None,
+            timestamp_unit: provider::factory::logfile_ingest::TimestampUnit::Nanoseconds,
+        };
+        let pond = PondSimulator::new(&config).await.unwrap();
+        let prefix = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"fl"#;
+        fs::write(&active, prefix).await.unwrap();
+        pond.execute_factory(&config).await.unwrap();
+        config.timestamp_field = Some("timeUnixNano".into());
+        let suffix = r#"ow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        fs::write(
+            &active,
+            format!("{prefix}{suffix}\n{{\"resourceMetrics\":[]}}\n"),
+        )
+        .await
+        .unwrap();
+        for path in [&active, &archive] {
+            if path == &archive {
+                fs::rename(&active, &archive).await.unwrap();
+                fs::write(&active, b"{\"resourceMetrics\":[]}\n")
+                    .await
+                    .unwrap();
+            }
+            let err = pond.execute_factory(&config).await.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "offset {} in {} is not a record boundary",
+                    prefix.len(),
+                    path.display()
+                )),
+                "{err}"
+            );
+            pond.verify_file(
+                "/logs",
+                "active.json",
+                prefix.len() as u64,
+                &blake3::hash(prefix.as_bytes()).to_hex(),
+                prefix.as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn rfc3339_appends_preserve_legacy_versions_and_line_boundaries() {
         async fn inspect(pond: &PondSimulator) -> (Vec<tinyfs::FileVersionInfo>, Vec<u8>) {
             let mut persistence = crate::persistence::OpLogPersistence::open(
