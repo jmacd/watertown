@@ -47,8 +47,8 @@
 //!
 //! When `in_pattern` contains a glob (e.g., `oteljson:///ingest/casparwater*.json`)
 //! that matches multiple files all mapping to the same `out_pattern`, the factory
-//! reuses `SqlDerivedFile` source registration to expand and combine all matching
-//! files, then applies the typed reduction recipe. This allows temporal-reduce
+//! combines the files belonging to each output, then applies the typed
+//! reduction recipe. This allows temporal-reduce
 //! to aggregate across many rotated log files or ingested data fragments in a
 //! single pass.
 //!
@@ -399,7 +399,7 @@ struct CapturedPartition {
     name: String,
 }
 
-type CapturedSites = std::collections::BTreeMap<String, Vec<tinyfs::NodePath>>;
+type CapturedSites = std::collections::BTreeMap<String, Result<Vec<tinyfs::NodePath>, String>>;
 
 impl TemporalReduceConfig {
     async fn captured_sites(
@@ -424,7 +424,8 @@ impl TemporalReduceConfig {
             &self.in_pattern,
             EntryType::TableDynamic,
         )?);
-        if self.in_pattern.entry_type() == Some("table") {
+        if self.in_pattern.entry_type() == Some("table") || self.in_pattern.full_scheme() == "file"
+        {
             types.extend(SqlDerivedFile::lookup_entry_types(
                 &self.in_pattern,
                 EntryType::TablePhysicalVersion,
@@ -435,27 +436,36 @@ impl TemporalReduceConfig {
             .await
             .map_other_context(format!("failed to resolve source pattern '{pattern}'"))?
         {
+            let mut site = self.out_pattern.clone();
+            for (i, capture) in captures.iter().enumerate() {
+                site = site.replace(&format!("${i}"), capture);
+            }
             // The partition name comes from the matched link; membership and
             // deduplication use the file the link actually reads.
             let node = if node.id().entry_type() == EntryType::Symlink {
-                root.get_node_path(&node.path)
-                    .await
-                    .map_other_context(format!(
-                        "failed to resolve captured source link '{}'",
-                        node.path.display()
-                    ))?
+                match root.get_node_path(&node.path).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        _ = sites.insert(
+                            site,
+                            Err(format!(
+                                "failed to resolve captured source link '{}': {error}",
+                                node.path.display()
+                            )),
+                        );
+                        continue;
+                    }
+                }
             } else {
                 node
             };
             if !types.contains(&node.id().entry_type()) {
                 continue;
             }
-            let mut site = self.out_pattern.clone();
-            for (i, capture) in captures.iter().enumerate() {
-                site = site.replace(&format!("${i}"), capture);
-            }
-            if seen.insert((site.clone(), node.id())) {
-                sites.entry(site).or_default().push(node);
+            if seen.insert((site.clone(), node.id()))
+                && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
+            {
+                files.push(node);
             }
         }
         let sites = Arc::new(sites);
@@ -589,12 +599,44 @@ impl TemporalReduceSqlFile {
                     .query_lineage_for_nodes(
                         &self.config.in_pattern,
                         self.resolve_source_files().await?,
+                        true,
                     )
                     .await
             }
             None => provider.query_lineage_for_url(&self.pattern_url).await,
         }
         .map_other_context("temporal-reduce lineage source")
+    }
+
+    async fn read_source(
+        &self,
+        context: &tinyfs::ProviderContext,
+        session: &datafusion::prelude::SessionContext,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> TinyFSResult<Arc<dyn datafusion::catalog::TableProvider>> {
+        let provider = crate::Provider::with_context(
+            Arc::new(context.filesystem()),
+            Arc::new(context.clone()),
+        )
+        .with_root(self.context.root().await?);
+        match &self.partition {
+            Some(_) => {
+                provider
+                    .create_provider_for_nodes_bounded(
+                        &self.config.in_pattern,
+                        &self.resolve_source_files().await?,
+                        session,
+                        bounds,
+                    )
+                    .await
+            }
+            None => {
+                provider
+                    .create_provider_for_url_bounded(&self.pattern_url, session, bounds)
+                    .await
+            }
+        }
+        .map_other()
     }
 
     fn source_url_for_path(&self, source_path: &str) -> String {
@@ -1376,7 +1418,13 @@ impl TemporalReduceSqlFile {
                     discovered
                 }
             };
-            if discovered.source_nodes.is_empty() {
+            // Version-keyed sidecars and freshness maps cannot distinguish
+            // all live records in imported histories with repeated versions.
+            if discovered.source_nodes.is_empty()
+                || discovered.source_nodes.iter().any(|(_, versions)| {
+                    crate::format::oteljson::ambiguous_versions(scheme, versions)
+                })
+            {
                 return Ok(None);
             }
             source_nodes.clone_from(&discovered.source_nodes);
@@ -1457,7 +1505,7 @@ impl TemporalReduceSqlFile {
                     scheme,
                     &source_nodes,
                     builtin_source_ids.as_deref(),
-                    derived_lineage.as_ref().map(|_| self.pattern_url.as_str()),
+                    derived_lineage.is_some(),
                     context,
                     &now,
                     source_snapshot.as_deref(),
@@ -1840,7 +1888,7 @@ impl TemporalReduceSqlFile {
         scheme: &str,
         source_nodes: &[(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)],
         builtin_sources: Option<&[tinyfs::FileID]>,
-        derived_pattern: Option<&str>,
+        derived_source: bool,
         provider_context: &tinyfs::ProviderContext,
         now: &std::collections::BTreeMap<String, crate::partial_aggregate_cache::SourceRange>,
         source_snapshot: Option<&str>,
@@ -1990,35 +2038,12 @@ impl TemporalReduceSqlFile {
         // Aggregate the sources into partial columns on the fly. This view is
         // what `seal_and_recompute` folds, so it plays exactly the role the
         // partials directory used to -- as a query, not as a file population.
-        let provider = if let Some(pattern) = derived_pattern {
+        let provider = if derived_source {
             provider_context.record_dynamic_source_execution(read_lo_us);
             let bounds = read_lo_us.map_or(tinyfs::SeriesReadBounds::NONE, |lo| {
                 tinyfs::SeriesReadBounds::from_event_time_lo(lo)
             });
-            let fs = self.context.context.filesystem();
-            let mut provider_api =
-                crate::Provider::with_context(Arc::new(fs), Arc::new(provider_context.clone()));
-            if let Ok(root) = self.context.root().await {
-                provider_api = provider_api.with_root(root);
-            }
-            match &self.partition {
-                Some(_) => {
-                    provider_api
-                        .create_provider_for_nodes_bounded(
-                            &self.config.in_pattern,
-                            &self.resolve_source_files().await?,
-                            ctx,
-                            bounds,
-                        )
-                        .await
-                }
-                None => {
-                    provider_api
-                        .create_provider_for_url_bounded(pattern, ctx, bounds)
-                        .await
-                }
-            }
-            .map_other()?
+            self.read_source(provider_context, ctx, bounds).await?
         } else {
             match builtin_sources {
                 None => {
@@ -2519,13 +2544,15 @@ impl TemporalReduceSqlFile {
     /// and source discovery all ask for the same set.
     async fn resolve_source_files(&self) -> TinyFSResult<Vec<tinyfs::NodePath>> {
         if let Some(partition) = &self.partition {
-            return Ok(self
+            return self
                 .config
                 .captured_sites(&self.context)
                 .await?
                 .get(&partition.name)
                 .cloned()
-                .unwrap_or_default());
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(tinyfs::Error::Other);
         }
         let memo_key = format!(
             "temporal-reduce:resolve:{}:{}",
@@ -2681,16 +2708,16 @@ impl TemporalReduceSqlFile {
             let inner = self.inner.lock().await;
             let inner = inner.as_ref().expect("inner initialized by ensure_inner");
             if self.partition.is_some() {
-                let table = inner
-                    .table_for_files(
-                        &pattern_name,
-                        &self.config.in_pattern,
-                        &self.resolve_source_files().await?,
+                let table = self
+                    .read_source(
                         context,
+                        &context.datafusion_session,
                         tinyfs::SeriesReadBounds::NONE,
                     )
                     .await?;
-                context.datafusion_session.read_table(table)
+                context
+                    .datafusion_session
+                    .read_table(inner.apply_transforms(table, &pattern_name).await?)
             } else {
                 let (tables, _) = inner.register_source_tables(id, context).await?;
                 let table = tables.get(&pattern_name).ok_or_else(|| {
@@ -3741,28 +3768,31 @@ impl TemporalReduceDirectory {
                 update_schema_hash(&mut hasher, value.as_bytes());
             }
             site_directory.partition = Some(Arc::new(CapturedPartition {
-                key: format!("partition:v2:{}", hasher.finalize().to_hex()),
+                key: format!("partition:v3:{}", hasher.finalize().to_hex()),
                 name: site_name.clone(),
             }));
         }
 
-        // Create deterministic FileID for this site directory
-        // Use site_name + in_pattern (not source_path) so the ID is stable
-        // regardless of which representative file was picked.
+        Node::new(
+            self.site_directory_id(&site_name),
+            NodeType::Directory(site_directory.create_handle()),
+        )
+    }
+
+    // Directory identity depends only on the capture, even if a member is a broken link.
+    fn site_directory_id(&self, site_name: &str) -> tinyfs::FileID {
         let mut id_bytes = Vec::new();
         id_bytes.extend_from_slice(site_name.as_bytes());
         id_bytes.extend_from_slice(self.config.in_pattern.to_string().as_bytes());
         id_bytes.extend_from_slice(b"temporal-reduce-site-directory");
         // Use this temporal reduce directory's NodeID as the PartID for children
         let parent_part_id = tinyfs::PartID::from_node_id(self.context.file_id.node_id());
-        let file_id = tinyfs::FileID::from_content(
+        tinyfs::FileID::from_content(
             parent_part_id,
             EntryType::DirectoryDynamic,
             &id_bytes,
             self.context.file_id.pond_id(),
-        );
-
-        Node::new(file_id, NodeType::Directory(site_directory.create_handle()))
+        )
     }
 
     /// Create a DirHandle from this temporal reduce directory
@@ -3791,9 +3821,14 @@ impl Directory for TemporalReduceDirectory {
         }
 
         let sites = self.captured_sites().await?;
-        Ok(sites
-            .get(name)
-            .and_then(|files| files.first())
+        let Some(files) = sites.get(name) else {
+            return Ok(None);
+        };
+        let files = files
+            .as_ref()
+            .map_err(|message| tinyfs::Error::Other(message.clone()))?;
+        Ok(files
+            .first()
             .map(|file| self.create_site_directory_node(name.to_owned(), file.node.clone())))
     }
 
@@ -3814,13 +3849,9 @@ impl Directory for TemporalReduceDirectory {
     ) -> TinyFSResult<Pin<Box<dyn Stream<Item = TinyFSResult<tinyfs::DirectoryEntry>> + Send>>>
     {
         if !self.config.out_pattern.contains('$') {
-            let node = self
-                .get(&self.config.out_pattern)
-                .await?
-                .expect("literal temporal-reduce output must resolve");
             let entry = tinyfs::DirectoryEntry::new(
                 self.config.out_pattern.clone(),
-                node.id.node_id(),
+                self.site_directory_id(&self.config.out_pattern).node_id(),
                 EntryType::DirectoryDynamic,
                 0,
             );
@@ -3829,11 +3860,10 @@ impl Directory for TemporalReduceDirectory {
 
         let sites = self.captured_sites().await?;
         let mut entries = Vec::new();
-        for (site_name, files) in sites.iter() {
-            let node = self.create_site_directory_node(site_name.clone(), files[0].node.clone());
+        for site_name in sites.keys() {
             let dir_entry = tinyfs::DirectoryEntry::new(
                 site_name.clone(),
-                node.id.node_id(),
+                self.site_directory_id(site_name).node_id(),
                 EntryType::DirectoryDynamic,
                 0,
             );
@@ -4835,7 +4865,7 @@ mod tests {
         .await
         .unwrap();
         // Same captures and transaction; only the second URL requests a cast.
-        for (scheme, sum) in [("file", 2.0), ("series", 9.0)] {
+        for (scheme, sum) in [("file", 13.0), ("series", 9.0)] {
             config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
             let directory =
                 TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
@@ -4851,15 +4881,18 @@ mod tests {
                 [sum]
             );
         }
-        config.in_pattern = crate::Url::parse("table:///logs/*/*.parquet").unwrap();
         let cache = tempfile::tempdir().unwrap();
-        for context in [&ctx, &ctx.clone().with_cache_dir(cache.path().into())] {
-            assert_eq!(
-                daily_max_col(context, config.clone(), "flow.sum")
-                    .await
-                    .unwrap(),
-                [11.0]
-            );
+        for scheme in ["file", "table"] {
+            config.in_pattern =
+                crate::Url::parse(&format!("{scheme}:///logs/*/*.parquet")).unwrap();
+            for context in [&ctx, &ctx.clone().with_cache_dir(cache.path().into())] {
+                assert_eq!(
+                    daily_max_col(context, config.clone(), "flow.sum")
+                        .await
+                        .unwrap(),
+                    [11.0]
+                );
+            }
         }
     }
 
@@ -4875,6 +4908,10 @@ mod tests {
                 .await
                 .unwrap();
         }
+        _ = root
+            .create_symlink_path("/logs/b/broken.csv", "/missing.data")
+            .await
+            .unwrap();
         let mut config = cfg_with_aggs(vec![agg(AggregationType::Sum, &["temperature"])]);
         config.in_pattern = crate::Url::parse("csv:///logs/*/*.csv").unwrap();
         config.out_pattern = "$1".into();
@@ -4882,8 +4919,16 @@ mod tests {
             TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
                 .unwrap();
         let entries = directory.entries().await.unwrap().collect::<Vec<_>>().await;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].as_ref().unwrap().name, "weather");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.as_ref().unwrap().name.as_str())
+                .collect::<Vec<_>>(),
+            ["broken", "weather"]
+        );
+        assert!(
+            matches!(directory.get("broken").await, Err(error) if error.to_string().contains("/logs/b/broken.csv"))
+        );
         assert_eq!(
             daily_max_col(&ctx, config, "temperature.sum")
                 .await

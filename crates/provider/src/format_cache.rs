@@ -233,6 +233,7 @@ pub async fn listing_table_from_cache_bounded(
 pub struct FormatCachedSet {
     sidecars: CachedSet,
     otel: bool,
+    ambiguous_node: Option<tinyfs::NodeID>,
     /// Each group indexes sidecars from ONE file, in byte-stream order.
     overlaps: Vec<Vec<usize>>,
 }
@@ -242,6 +243,7 @@ impl FormatCachedSet {
         Self {
             sidecars: CachedSet::empty(),
             otel: scheme == "oteljson",
+            ambiguous_node: None,
             overlaps: Vec::new(),
         }
     }
@@ -254,6 +256,10 @@ impl FormatCachedSet {
         versions: &[FileVersionInfo],
         bounds: &tinyfs::SeriesReadBounds,
     ) {
+        if crate::format::oteljson::ambiguous_versions(scheme, versions) {
+            self.ambiguous_node = Some(*node_id);
+            return;
+        }
         let live = sidecar_versions(scheme, node_id, versions);
         if !versions.is_empty() && live.is_empty() {
             // Every input was proven empty by OTLP, not merely pruned by bounds.
@@ -319,12 +325,23 @@ impl FormatCachedSet {
         self.sidecars.missing()
     }
 
+    /// At least one file must be opened through the backend's series reader,
+    /// even if older builds have left sidecars at every expected path.
+    pub(crate) fn requires_series_reader(&self) -> bool {
+        self.ambiguous_node.is_some()
+    }
+
     pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
         use datafusion::common::Column;
         use datafusion::functions_aggregate::first_last::last_value_udaf;
         use datafusion::logical_expr::{ExprFunctionExt, expr::NullTreatment};
         use datafusion::prelude::{col, lit};
 
+        if let Some(node) = self.ambiguous_node {
+            return Err(crate::Error::Arrow(format!(
+                "OTLP series {node} has repeated live version numbers and must be read as a byte stream"
+            )));
+        }
         if !self.otel {
             return self.sidecars.table_provider().await;
         }

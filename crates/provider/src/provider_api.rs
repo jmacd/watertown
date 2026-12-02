@@ -114,9 +114,8 @@ impl Provider {
 
     /// As [`Provider::create_table_provider`], but for append-only series read
     /// the supplied [`tinyfs::SeriesReadBounds`] prune versions (event-time
-    /// lower bound and/or version watermark) so a bounded reader never
-    /// materializes old history. The bounds apply to the no-cache MemTable
-    /// path (`async_reader_bounded`), the cached-`ListingTable` path and the
+    /// lower bound and/or version watermark). The bounds apply to the no-cache
+    /// MemTable path (`async_reader_bounded`), the cached-`ListingTable` path and the
     /// builtin pond path (in both, only the retained version Parquets are
     /// listed).
     pub async fn create_table_provider_bounded(
@@ -508,6 +507,11 @@ impl Provider {
         let (node_id, versions) = self
             .cache_url_contents(url, format_provider, cache_dir)
             .await?;
+        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
+            return self
+                .create_memtable_from_url(url, format_provider, bounds)
+                .await;
+        }
 
         // Bounds prune the query's selected versions, not the file's history.
         crate::format_cache::listing_table_from_cache_bounded(
@@ -750,6 +754,11 @@ impl Provider {
         let path = url.path();
         let node_id = file_id.node_id();
 
+        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
+            // Neither write nor trust sidecars populated by a version-only
+            // lookup: the bytes might not belong to the named record.
+            return Ok(versions);
+        }
         // Reconcile, not merely check: `versions` is this node's complete live
         // set, so this is the one place that can also retire the sidecars of
         // versions a collapse superseded. Without it the cache only ever grew.
@@ -904,18 +913,16 @@ impl Provider {
                 );
             }
 
-            let provider =
-                crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds)
-                    .table_provider()
-                    .await?;
-
-            log::debug!(
-                "[OK] Glob cache ListingTable for {} files (pattern '{}')",
-                files.len(),
-                url,
-            );
-
-            return Ok(provider);
+            let set =
+                crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds);
+            if !set.requires_series_reader() {
+                log::debug!(
+                    "[OK] Glob cache ListingTable for {} files (pattern '{}')",
+                    files.len(),
+                    url,
+                );
+                return set.table_provider().await;
+            }
         }
 
         // Fallback: individual providers + typed same-scope combine.
@@ -1175,14 +1182,19 @@ impl Provider {
         } else {
             vec![(self.resolve_url_node(&url).await?, Vec::new())]
         };
-        self.query_lineage_for_nodes(&url, matches.into_iter().map(|(node, _)| node).collect())
-            .await
+        self.query_lineage_for_nodes(
+            &url,
+            matches.into_iter().map(|(node, _)| node).collect(),
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn query_lineage_for_nodes(
         &self,
         url: &Url,
         mut files: Vec<tinyfs::NodePath>,
+        captured_partition: bool,
     ) -> Result<Option<tinyfs::QueryLineage>> {
         files.sort_by_key(tinyfs::NodePath::path);
         files.dedup_by_key(|node| node.id());
@@ -1209,13 +1221,22 @@ impl Provider {
                         .provider_context
                         .as_ref()
                         .expect("dynamic lineage requires ProviderContext");
-                    let Some(nested) = queryable.query_lineage(file_id, context).await? else {
+                    let Some(mut nested) = queryable.query_lineage(file_id, context).await? else {
                         log::debug!(
                             "query lineage unavailable for dynamic source '{}'",
                             node_path.path().display()
                         );
                         return Ok(None);
                     };
+                    // PreserveAll reads each matched file, even if two use the
+                    // same recipe and physical inputs. Keep their contributions distinct.
+                    if captured_partition {
+                        let source = format!("@{file_id}");
+                        nested.recipe_identity.push_str(&source);
+                        for leaf in &mut nested.leaves {
+                            leaf.identity.push_str(&source);
+                        }
+                    }
                     lineage.extend(nested);
                     continue;
                 }
@@ -1237,6 +1258,9 @@ impl Provider {
                     self.list_url_versions(&matched_url).await?
                 };
             retain_file_query_versions(file_id, &mut versions);
+            if crate::format::oteljson::ambiguous_versions(url.scheme(), &versions) {
+                return Ok(None);
+            }
             for version in versions {
                 if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
                     continue;

@@ -27,7 +27,7 @@ use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::{Gauge, number_data_point};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
@@ -52,7 +52,7 @@ pub(crate) fn point_time_attributes(columns: &BTreeSet<String>) -> Vec<u8> {
 
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
-pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v3";
+pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
 
 fn point_time_axis(attrs: &Value) -> bool {
     attrs
@@ -79,13 +79,41 @@ pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
 }
 
 pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoPoints {
+        #[serde(rename = "watertown.oteljson.metric_points")]
+        points: String,
+        #[serde(rename = "watertown.oteljson.point_time")]
+        proof: String,
+    }
+
     scheme == "oteljson"
         && version.entry_type == tinyfs::EntryType::FilePhysicalSeries
         && version.extended_metadata.as_ref().is_some_and(|md| {
             !md.contains_key("min_event_time")
                 && !md.contains_key("max_event_time")
-                && md.get("extended_attributes").map(String::as_str) == Some(NO_POINTS_ATTRIBUTES)
+                && md.get("extended_attributes").is_some_and(|raw| {
+                    // Struct deserialization also accepts positional arrays.
+                    raw == NO_POINTS_ATTRIBUTES
+                        || (raw.trim_start().starts_with('{')
+                            && serde_json::from_str::<NoPoints>(raw)
+                                .is_ok_and(|a| a.points == "0" && a.proof == "v2"))
+                })
         })
+}
+
+/// A point-read takes only a version number, not an individual record ID.
+/// Check before filtering: even a skipped leaf may be the one it returns.
+pub(crate) fn ambiguous_versions(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
+    if scheme != "oteljson" || versions.iter().is_sorted_by(|a, b| a.version < b.version) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    versions
+        .iter()
+        .filter(|v| v.entry_type == tinyfs::EntryType::FilePhysicalSeries)
+        .any(|v| !seen.insert(v.version))
 }
 
 pub(crate) fn known_empty_series(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
@@ -394,6 +422,30 @@ pub(crate) async fn bounded_series_batch(
     legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
+    if ambiguous_versions("oteljson", &versions) {
+        // The backend's series reader concatenates the actual live records in
+        // byte order. A version-number lookup can instead return a sibling.
+        let reader = crate::open_pond_url_bounded(root, url, *bounds).await?;
+        let mut observations = Vec::new();
+        let mut names = scan_metrics(reader, |obs| observations.extend(obs))
+            .await?
+            .names;
+        if versions.iter().any(|v| {
+            v.size > 0
+                && !known_empty_version("oteljson", v)
+                && !crate::format_cache::retains_otel_chunk(
+                    bounds,
+                    v,
+                    crate::format_cache::version_event_time_range("oteljson", v),
+                )
+        }) {
+            let full =
+                crate::open_pond_url_bounded(root, url, tinyfs::SeriesReadBounds::NONE).await?;
+            names.extend(scan_metrics(full, |_| {}).await?.names);
+        }
+        let names = names.into_iter().collect::<Vec<_>>();
+        return build_record_batch(create_arrow_schema(&names), &observations, &names);
+    }
     versions.sort_by_key(crate::format_cache::otel_chunk_order);
     let mut retained = Vec::new();
     let mut unindexed = Vec::new();
@@ -557,6 +609,43 @@ impl FormatProvider for OtelJsonProvider {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn zero_point_proof_requires_the_exact_object_regardless_of_key_order() {
+        let reversed =
+            r#"{ "watertown.oteljson.point_time": "v2", "watertown.oteljson.metric_points": "0" }"#;
+        let mut version = tinyfs::FileVersionInfo {
+            entry_type: tinyfs::EntryType::FilePhysicalSeries,
+            version: 1,
+            timestamp: 0,
+            size: 23,
+            blake3: None,
+            extended_metadata: None,
+        };
+        for raw in [
+            reversed.to_owned(),
+            r#"{"watertown.oteljson.metric_points":"0"}"#.into(),
+            reversed.replace("\"0\"", "0"),
+            reversed.replace("v2", "v1"),
+            reversed.replace('{', r#"{"extra":true,"#),
+            reversed.replace('{', r#"{"watertown.oteljson.metric_points":"1","#),
+            r#"["0","v2"]"#.into(),
+            "{".into(),
+        ] {
+            version.extended_metadata =
+                Some(HashMap::from([("extended_attributes".into(), raw.clone())]));
+            assert_eq!(
+                known_empty_version("oteljson", &version),
+                raw == reversed,
+                "{raw}"
+            );
+        }
+        version.extended_metadata = Some(HashMap::from([
+            ("extended_attributes".into(), reversed.into()),
+            ("min_event_time".into(), "0".into()),
+        ]));
+        assert!(!known_empty_version("oteljson", &version));
+    }
 
     #[tokio::test]
     async fn test_parse_gauge_data() {

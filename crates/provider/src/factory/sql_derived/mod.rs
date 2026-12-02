@@ -386,7 +386,7 @@ impl SqlDerivedFile {
     ///
     /// Applies transforms in order from config.transforms or config.pattern_transforms,
     /// each transform wrapping the previous result.
-    async fn apply_transforms(
+    pub(super) async fn apply_transforms(
         &self,
         mut table_provider: Arc<dyn TableProvider>,
         pattern_name: &str,
@@ -1061,47 +1061,24 @@ impl SqlDerivedFile {
                     );
                 }
 
-                let provider = crate::format_cache::glob_cached_set_bounded(
+                let set = crate::format_cache::glob_cached_set_bounded(
                     cache_dir, scheme, &nodes, &bounds,
-                )
-                .table_provider()
-                .await
-                .map_other()?;
-
-                debug!(
-                    "[OK] SQL-DERIVED: Glob cache ListingTable for {} files (pattern '{}')",
-                    queryable_files.len(),
-                    pattern_name
                 );
-
-                self.apply_provider_wrapper(provider)
-            } else {
-                // --- Fallback: no cache, UNION BY NAME ---
-                let mut table_providers = Vec::new();
-                for node_path in queryable_files {
-                    let file_url = Self::node_file_url(scheme, node_path);
-                    match provider_api
-                        .create_table_provider_bounded(&file_url, &datafusion_ctx, bounds)
-                        .await
-                    {
-                        Ok(tp) => table_providers.push(tp),
-                        Err(e) => {
-                            log::error!(
-                                "[ERR] SQL-DERIVED: Format provider failed for '{}': {}",
-                                file_url,
-                                e
-                            );
-                            return Err(tinyfs::Error::Other(format!(
-                                "Format provider failed: {}",
-                                e
-                            )));
-                        }
-                    }
+                if !set.requires_series_reader() {
+                    return self.apply_provider_wrapper(set.table_provider().await.map_other()?);
                 }
-
-                let provider = Self::union_providers_to_memtable(&table_providers).await?;
-                self.apply_provider_wrapper(provider)
             }
+
+            let mut table_providers = Vec::with_capacity(queryable_files.len());
+            for node_path in queryable_files {
+                let file_url = Self::node_file_url(scheme, node_path);
+                let provider = provider_api
+                    .create_table_provider_bounded(&file_url, &datafusion_ctx, bounds)
+                    .await
+                    .map_other_context(format!("Format provider failed for '{file_url}'"))?;
+                table_providers.push(provider);
+            }
+            self.apply_provider_wrapper(Self::union_providers_to_memtable(&table_providers).await?)
         }
     }
 
@@ -1759,7 +1736,7 @@ impl SqlDerivedFile {
             .await
     }
 
-    pub(crate) async fn table_for_files(
+    async fn table_for_files(
         &self,
         pattern_name: &str,
         pattern: &crate::Url,
