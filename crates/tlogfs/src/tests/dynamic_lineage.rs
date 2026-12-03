@@ -251,6 +251,291 @@ async fn query_direct_reduced(
 }
 
 #[tokio::test]
+async fn bounded_otel_reads_each_record_of_a_repeated_version() {
+    let path = test_dir();
+    let mut store = OpLogPersistence::create_test(&path).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    let point = |name, time: i64, value: f64| {
+        format!(
+            "{}\n",
+            serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+                "name":name, "gauge":{"dataPoints":[{"timeUnixNano":time.to_string(),"asDouble":value}]}
+            }]}]}]})
+        )
+        .into_bytes()
+    };
+    for path in ["/sensor.log", "/other.log"] {
+        let mut writer = root
+            .async_writer_path_with_type(path, tinyfs::EntryType::FilePhysicalSeries)
+            .await
+            .unwrap();
+        writer
+            .write_all(&point("historical", 1000, 1.))
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+    }
+
+    let id = root.get_node_path("/sensor.log").await.unwrap().id();
+    let state = tx.state().unwrap();
+    let first = state.query_records(id).await.unwrap().remove(0);
+    for (time, value) in [(2000, 2.), (3000, 3.)] {
+        let row = crate::schema::OplogEntry::new_small_file(
+            id,
+            time,
+            first.version + 1,
+            point("flow", time, value),
+            first.txn_seq,
+        );
+        state.add_oplog_entry(row).await.unwrap();
+    }
+    let input = provider::Url::parse("oteljson:///*.log").unwrap();
+    let sql = SqlDerivedConfig::new(
+        HashMap::from([("raw".into(), input)]),
+        Some("SELECT COUNT(flow) AS \"flow.count\" FROM raw".into()),
+    );
+    _ = root
+        .create_dynamic_path(
+            "/sql-count",
+            tinyfs::EntryType::TableDynamic,
+            "sql-derived-series",
+            yaml(&sql),
+        )
+        .await
+        .unwrap();
+    let reduction = b"in_pattern: oteljson:///*.log
+out_pattern: all
+time_column: timestamp
+resolutions: [1h]
+aggregations:
+- type: count
+  columns: [flow]";
+    _ = root
+        .create_dynamic_path(
+            "/rollup",
+            tinyfs::EntryType::DirectoryDynamic,
+            "temporal-reduce",
+            reduction.to_vec(),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+
+    let tx = store.begin_test().await.unwrap();
+    let ctx = tx.state().unwrap().as_provider_context();
+    assert!(ctx.cache_dir().is_some());
+    let fs = Arc::new(ctx.filesystem());
+    for reader in [
+        provider::Provider::new(fs.clone()),
+        provider::Provider::with_context(fs, Arc::new(ctx.clone())),
+    ] {
+        for url in ["oteljson:///sensor.log", "oteljson:///*.log"] {
+            let table = reader
+                .create_provider_for_url_bounded(
+                    url,
+                    &ctx.datafusion_session,
+                    tinyfs::SeriesReadBounds::from_version_gt(first.version),
+                )
+                .await
+                .unwrap();
+            let df = ctx.datafusion_session.read_table(table).unwrap();
+            let batches = df
+                .select_columns(&["historical", "flow"])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let mut values = Vec::new();
+            for b in batches {
+                assert_eq!(b.column(0).null_count(), b.num_rows());
+                values.extend(
+                    b.column(1)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .iter(),
+                );
+            }
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(values, [Some(2.), Some(3.)], "{url}");
+        }
+    }
+    tx.commit_test().await.unwrap();
+    for url in ["series:///sql-count", "series:///rollup/all/res=1h.series"] {
+        assert_eq!(read_counts(&mut store, url, "flow.count").await, [Some(2)]);
+    }
+}
+
+#[tokio::test]
+async fn repeated_jsonlogs_chunks_update_a_warm_count() {
+    let path = test_dir();
+    let mut store = OpLogPersistence::create_test(&path).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    let projected = SqlDerivedConfig::new(
+        HashMap::from([(
+            "raw".into(),
+            provider::Url::parse("jsonlogs:///active.log").unwrap(),
+        )]),
+        Some(
+            "SELECT CAST(timestamp AS TIMESTAMP) AS timestamp, CAST(value AS DOUBLE) AS value \
+              FROM raw WHERE timestamp IS NOT NULL"
+                .into(),
+        ),
+    )
+    .with_timestamp_local("timestamp");
+    _ = root
+        .create_dynamic_path(
+            "/projected",
+            tinyfs::EntryType::TableDynamic,
+            "sql-derived-series",
+            yaml(&projected),
+        )
+        .await
+        .unwrap();
+    let reduction = b"in_pattern: series:///projected
+time_column: timestamp
+resolution: 1h
+aggregations:
+- type: count
+  columns: [value]";
+    _ = root
+        .create_dynamic_path(
+            "/counts",
+            tinyfs::EntryType::TableDynamic,
+            "temporal-reduce-series",
+            reduction.to_vec(),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+
+    for expected in [1, 2] {
+        let tx = store.begin_test().await.unwrap();
+        let root = tx.root().await.unwrap();
+        for timed in [true, false] {
+            let mut writer = root
+                .async_writer_path_with_type("/active.log", tinyfs::EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            let line = if timed {
+                writer.set_temporal_metadata(1_000_000, 1_000_000, "timestamp".into());
+                writer.set_exact_logical_attributes(br#"{"watertown.timestamp_column":"timestamp","watertown.timestamp_unit":"rfc3339"}"#.to_vec());
+                r#"{"timestamp":"1970-01-01T00:00:01Z","value":7}"#
+            } else {
+                r#"{"resourceMetrics":[]}"#
+            };
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        }
+        tx.commit_test().await.unwrap();
+
+        assert_eq!(
+            read_counts(&mut store, "series:///counts", "value.count").await,
+            [Some(expected)]
+        );
+    }
+}
+
+async fn read_counts(store: &mut OpLogPersistence, url: &str, column: &str) -> Vec<Option<i64>> {
+    let tx = store.begin_test().await.unwrap();
+    let ctx = tx.state().unwrap().as_provider_context();
+    let reader =
+        provider::Provider::with_context(Arc::new(ctx.filesystem()), Arc::new(ctx.clone()));
+    let table = reader
+        .create_table_provider(url, &ctx.datafusion_session)
+        .await
+        .unwrap();
+    let batches = ctx
+        .datafusion_session
+        .read_table(table)
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let counts = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name(column)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    tx.commit_test().await.unwrap();
+    counts
+}
+
+#[tokio::test]
+async fn warm_captured_count_includes_each_derived_file_with_shared_inputs() {
+    let mut store = OpLogPersistence::create_test(&test_dir()).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    _ = root.create_dir_all("/views/weather").await.unwrap();
+    _ = root
+        .create_series_from_batch("/samples", &source_batch(1_000_000, 7.0), Some("timestamp"))
+        .await
+        .unwrap();
+    let reduction = b"in_pattern: series:///views/*/*
+out_pattern: '$0'
+time_column: timestamp
+resolutions: [1h]
+aggregations:
+- type: count
+  columns: [value]";
+    _ = root
+        .create_dynamic_path(
+            "/counts",
+            tinyfs::EntryType::DirectoryDynamic,
+            "temporal-reduce",
+            reduction.to_vec(),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+    let projected = SqlDerivedConfig::new(
+        HashMap::from([(
+            "raw".into(),
+            provider::Url::parse("series:///samples").unwrap(),
+        )]),
+        Some("SELECT timestamp, value FROM raw".into()),
+    )
+    .with_timestamp_local("timestamp");
+    for (name, expected) in [("first", 1), ("second", 2)] {
+        let tx = store.begin_test().await.unwrap();
+        _ = tx
+            .root()
+            .await
+            .unwrap()
+            .create_dynamic_path(
+                format!("/views/weather/{name}"),
+                tinyfs::EntryType::TableDynamic,
+                "sql-derived-series",
+                yaml(&projected),
+            )
+            .await
+            .unwrap();
+        tx.commit_test().await.unwrap();
+        assert_eq!(
+            read_counts(
+                &mut store,
+                "series:///counts/weather/res=1h.series",
+                "value.count"
+            )
+            .await,
+            [Some(expected)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn sparse_dynamic_reduction_seals_by_active_span_and_bounds_the_next_append() {
     const DAY_US: i64 = 24 * 60 * 60 * 1_000_000;
     let store_path = test_dir();

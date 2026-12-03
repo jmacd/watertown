@@ -206,12 +206,14 @@ impl ProviderContext {
         key: String,
         value: Arc<T>,
     ) -> Result<()> {
-        let generation = self.current_generation()?;
-        _ = self
+        let mut memo = self
             .transaction_memo
             .lock()
-            .map_other_context("transaction memo mutex poisoned")?
-            .insert(key, (generation, value));
+            .map_other_context("transaction memo mutex poisoned")?;
+        // A transaction closing concurrently must either drain this entry or
+        // reject it; it must never be inserted after the memo is drained.
+        let generation = self.current_generation()?;
+        _ = memo.insert(key, (generation, value));
         Ok(())
     }
 

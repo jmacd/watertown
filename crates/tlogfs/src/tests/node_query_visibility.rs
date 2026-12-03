@@ -14,6 +14,65 @@ use tinyfs::arrow::ParquetExt;
 
 use super::test_dir;
 
+#[tokio::test]
+async fn closing_a_transaction_releases_memoized_files() {
+    use crate::txn_metadata::{PondTxnMetadata, PondUserMetadata};
+    use std::sync::Arc;
+
+    let mut store = OpLogPersistence::create_test(&test_dir()).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let batch = record_batch!(("timestamp", Int64, [7_i64])).unwrap();
+    _ = tx
+        .root()
+        .await
+        .unwrap()
+        .create_series_from_batch("source.series", &batch, None)
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+
+    for action in ["read", "write", "drop", "reject"] {
+        let tx = if action == "read" {
+            let meta = PondTxnMetadata::new(store.last_txn_seq(), PondUserMetadata::new(vec![]));
+            store.begin_read(&meta).await.unwrap()
+        } else {
+            store.begin_test().await.unwrap()
+        };
+        let state = tx.state().unwrap();
+        let ctx = state.as_provider_context();
+        let file = Arc::new(
+            tx.root()
+                .await
+                .unwrap()
+                .get_node_path("source.series")
+                .await
+                .unwrap(),
+        );
+        let weak = Arc::downgrade(&file);
+        ctx.set_transaction_memo("matched file".into(), file)
+            .unwrap();
+        match action {
+            "drop" => drop(tx),
+            "reject" => {
+                let coherence = state.coherence_state();
+                let _query = coherence.begin_query(coherence.generation()).unwrap();
+                assert!(tx.commit().await.is_err());
+            }
+            _ => {
+                _ = tx.commit().await.unwrap();
+            }
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "{action} retained the source handle"
+        );
+        assert!(
+            ctx.set_transaction_memo("late".into(), Arc::new(1))
+                .is_err()
+        );
+    }
+}
+
 /// After reading a committed file, a new file in the same directory remains
 /// visible and readable in the same transaction.
 #[tokio::test]

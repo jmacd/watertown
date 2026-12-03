@@ -54,7 +54,7 @@ async fn read_all_lines(
     let mut keys = BTreeSet::new();
     let mut rows: Vec<Value> = Vec::new();
 
-    let skipped = crate::format::batch::read_clean_lines(reader, |trimmed| {
+    let (skipped, _) = crate::format::batch::read_clean_lines(reader, |trimmed| {
         match serde_json::from_str::<Value>(trimmed) {
             Ok(Value::Object(map)) => {
                 for key in map.keys() {

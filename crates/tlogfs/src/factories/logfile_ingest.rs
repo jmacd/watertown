@@ -62,6 +62,231 @@ mod integration_tests {
     use tokio::fs;
 
     #[tokio::test]
+    async fn bounded_jsonlogs_retains_empty_envelopes_regardless_of_ingest_timing() {
+        use std::sync::Arc;
+        const EMPTY: &str = r#"{"resourceMetrics":[]}"#;
+        const TIMED: &str = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asInt":"7"}]}}]}]}]}"#;
+        let host = TempDir::new().unwrap();
+        let mut config = LogfileIngestConfig {
+            active_pattern: host.path().join("mixed.log").to_str().unwrap().into(),
+            archived_pattern: host.path().join("*.rotated").to_str().unwrap().into(),
+            pond_path: "/logs".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: provider::factory::logfile_ingest::TimestampUnit::Nanoseconds,
+        };
+        let pond = PondSimulator::new(&config).await.unwrap();
+        let seed = format!("{TIMED}\n");
+        let first = format!("{seed}{TIMED}\n");
+        let second = format!("{first}{EMPTY}\n");
+        let full = format!("{second}{TIMED}\n");
+        for (name, snapshots) in [
+            ("mixed", vec![&seed, &full]),
+            ("split", vec![&seed, &first, &second, &full]),
+        ] {
+            let path = host.path().join(format!("{name}.log"));
+            config.active_pattern = path.to_str().unwrap().into();
+            for bytes in snapshots {
+                fs::write(&path, bytes).await.unwrap();
+                pond.execute_factory(&config).await.unwrap();
+            }
+        }
+
+        let mut persistence = crate::persistence::OpLogPersistence::open(
+            pond.store_path(),
+            pond.pond_id().to_owned(),
+        )
+        .await
+        .unwrap();
+        let tx = persistence.begin_test().await.unwrap();
+        let root = tx.root().await.unwrap();
+        for name in ["mixed", "split"] {
+            let bytes = root
+                .read_file_path_to_vec(&format!("/logs/{name}.log"))
+                .await
+                .unwrap();
+            assert_eq!(
+                bytes,
+                full.as_bytes(),
+                "{name}: preserve original byte order"
+            );
+        }
+        let context = Arc::new(
+            tx.state()
+                .unwrap()
+                .as_provider_context()
+                .with_cache_dir(host.path().join("cache")),
+        );
+        let fs = Arc::new(context.filesystem());
+        let session = &context.datafusion_session;
+        for reader in [
+            provider::Provider::new(fs.clone()),
+            provider::Provider::with_context(fs.clone(), context.clone()),
+        ] {
+            for name in ["mixed", "split"] {
+                let table = reader
+                    .create_table_provider_bounded(
+                        &format!("jsonlogs:///logs/{name}.log"),
+                        session,
+                        tinyfs::SeriesReadBounds::from_event_time_lo(2),
+                    )
+                    .await
+                    .unwrap();
+                let batches = session.read_table(table).unwrap().collect().await.unwrap();
+                let mut rows = Vec::new();
+                for batch in batches {
+                    let column = batch.column_by_name("resourceMetrics").unwrap();
+                    for row in 0..batch.num_rows() {
+                        rows.push(
+                            arrow::util::display::array_value_to_string(column.as_ref(), row)
+                                .unwrap(),
+                        );
+                    }
+                }
+                assert_eq!(
+                    rows,
+                    ["[]"],
+                    "{name}: prune timed records at 1 us, retain the untimed envelope"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_otel_reads_keep_wrong_axis_chunks_and_prune_proven_history() {
+        use provider::factory::logfile_ingest::TimestampUnit;
+        use std::sync::Arc;
+        let host = TempDir::new().unwrap();
+        let active = host.path().join("active.json");
+        let mut config = LogfileIngestConfig {
+            active_pattern: active.to_str().unwrap().into(),
+            archived_pattern: host.path().join("*.rotated").to_str().unwrap().into(),
+            pond_path: "/logs".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        let pond = PondSimulator::new(&config).await.unwrap();
+        let point = |name, ns| {
+            serde_json::json!({"received_us":2,"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+                "name":name,"gauge":{"dataPoints":[{"timeUnixNano":format!("{ns}"),"asDouble":7}]}
+            }]}]}]})
+            .to_string()
+        };
+        let first = format!("{}\n", point("old_metric", 1_000));
+        fs::write(&active, &first).await.unwrap();
+        pond.execute_factory(&config).await.unwrap();
+        config.timestamp_field = Some("received_us".into());
+        config.timestamp_unit = TimestampUnit::Microseconds;
+        fs::write(&active, format!("{first}{}\n", point("flow", 3_000)))
+            .await
+            .unwrap();
+        pond.execute_factory(&config).await.unwrap();
+
+        let mut store =
+            crate::persistence::OpLogPersistence::open(pond.store_path(), pond.pond_id().into())
+                .await
+                .unwrap();
+        let tx = store.begin_test().await.unwrap();
+        let ctx = Arc::new(
+            tx.state()
+                .unwrap()
+                .as_provider_context()
+                .with_cache_dir(host.path().join("cache")),
+        );
+        let fs = Arc::new(ctx.filesystem());
+        for reader in [
+            provider::Provider::new(fs.clone()),
+            provider::Provider::with_context(fs.clone(), ctx.clone()),
+        ] {
+            let table = reader
+                .create_table_provider_bounded(
+                    "oteljson:///logs/active.json",
+                    &ctx.datafusion_session,
+                    tinyfs::SeriesReadBounds::from_event_time_lo(3),
+                )
+                .await
+                .unwrap();
+            let batches = ctx
+                .datafusion_session
+                .read_table(table)
+                .unwrap()
+                .select_columns(&["timestamp", "old_metric", "flow"])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            for batch in &batches {
+                assert_eq!(batch.column(1).null_count(), batch.num_rows());
+            }
+            let times: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("timestamp")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow::array::TimestampNanosecondArray>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(times, [3_000]);
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_on_indexing_mid_record_preserves_offset_on_append_and_rotation() {
+        let host = TempDir::new().unwrap();
+        let active = host.path().join("active.json");
+        let archive = host.path().join("old.rotated");
+        let mut config = LogfileIngestConfig {
+            active_pattern: active.to_str().unwrap().into(),
+            archived_pattern: host.path().join("*.rotated").to_str().unwrap().into(),
+            pond_path: "/logs".into(),
+            timestamp_field: None,
+            timestamp_unit: provider::factory::logfile_ingest::TimestampUnit::Nanoseconds,
+        };
+        let pond = PondSimulator::new(&config).await.unwrap();
+        let prefix = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"fl"#;
+        fs::write(&active, prefix).await.unwrap();
+        pond.execute_factory(&config).await.unwrap();
+        config.timestamp_field = Some("timeUnixNano".into());
+        let suffix = r#"ow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        fs::write(
+            &active,
+            format!("{prefix}{suffix}\n{{\"resourceMetrics\":[]}}\n"),
+        )
+        .await
+        .unwrap();
+        for path in [&active, &archive] {
+            if path == &archive {
+                fs::rename(&active, &archive).await.unwrap();
+                fs::write(&active, b"{\"resourceMetrics\":[]}\n")
+                    .await
+                    .unwrap();
+            }
+            let err = pond.execute_factory(&config).await.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "offset {} in {} is not a record boundary",
+                    prefix.len(),
+                    path.display()
+                )),
+                "{err}"
+            );
+            pond.verify_file(
+                "/logs",
+                "active.json",
+                prefix.len() as u64,
+                &blake3::hash(prefix.as_bytes()).to_hex(),
+                prefix.as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn rfc3339_appends_preserve_legacy_versions_and_line_boundaries() {
         async fn inspect(pond: &PondSimulator) -> (Vec<tinyfs::FileVersionInfo>, Vec<u8>) {
             let mut persistence = crate::persistence::OpLogPersistence::open(

@@ -13,7 +13,7 @@
 //!
 //! This enables using `csv:///path/*.csv` in factory configs like timeseries_join.
 
-use crate::{Error, FileProvider, FormatProvider, FormatRegistry, Result, Url};
+use crate::{Error, FormatProvider, FormatRegistry, Result, Url};
 use datafusion::catalog::view::ViewTable;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
@@ -39,6 +39,7 @@ pub struct Provider {
     /// Optional root WD that respects effective_root (cross-pond imports).
     /// When set, path resolution uses this instead of fs.root().
     root_wd: Option<tinyfs::WD>,
+    legacy_otel_schemas: crate::format::oteljson::LegacySchemas,
 }
 
 impl Provider {
@@ -50,6 +51,7 @@ impl Provider {
             fs,
             provider_context: None,
             root_wd: None,
+            legacy_otel_schemas: Default::default(),
         }
     }
 
@@ -64,6 +66,7 @@ impl Provider {
             fs,
             provider_context: Some(provider_context),
             root_wd: None,
+            legacy_otel_schemas: Default::default(),
         }
     }
 
@@ -111,9 +114,8 @@ impl Provider {
 
     /// As [`Provider::create_table_provider`], but for append-only series read
     /// the supplied [`tinyfs::SeriesReadBounds`] prune versions (event-time
-    /// lower bound and/or version watermark) so a bounded reader never
-    /// materializes old history. The bounds apply to the no-cache MemTable
-    /// path (`async_reader_bounded`), the cached-`ListingTable` path and the
+    /// lower bound and/or version watermark). The bounds apply to the no-cache
+    /// MemTable path (`async_reader_bounded`), the cached-`ListingTable` path and the
     /// builtin pond path (in both, only the retained version Parquets are
     /// listed).
     pub async fn create_table_provider_bounded(
@@ -452,9 +454,25 @@ impl Provider {
         format_provider: &dyn FormatProvider,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        // Open file with decompression, pruning series versions per the
-        // supplied bounds (event-time lower bound and/or version watermark).
-        let reader = self.fs.open_url_bounded(url, bounds).await?;
+        let root = self.root().await?;
+        if bounds != tinyfs::SeriesReadBounds::NONE
+            && url.scheme() == "oteljson"
+            && root.get_node_path(url.path()).await?.entry_type()
+                == tinyfs::EntryType::FilePhysicalSeries
+        {
+            let batch = crate::format::oteljson::bounded_series_batch(
+                &root,
+                url,
+                &bounds,
+                &self.legacy_otel_schemas,
+            )
+            .await?;
+            return Ok(Arc::new(MemTable::try_new(
+                batch.schema(),
+                vec![vec![batch]],
+            )?));
+        }
+        let reader = crate::open_pond_url_bounded(&root, url, bounds).await?;
 
         // Stream data with format provider
         let (schema, mut stream) = format_provider.open_stream(reader, url).await?;
@@ -489,6 +507,11 @@ impl Provider {
         let (node_id, versions) = self
             .cache_url_contents(url, format_provider, cache_dir)
             .await?;
+        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
+            return self
+                .create_memtable_from_url(url, format_provider, bounds)
+                .await;
+        }
 
         // Bounds prune the query's selected versions, not the file's history.
         crate::format_cache::listing_table_from_cache_bounded(
@@ -731,6 +754,11 @@ impl Provider {
         let path = url.path();
         let node_id = file_id.node_id();
 
+        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
+            // Neither write nor trust sidecars populated by a version-only
+            // lookup: the bytes might not belong to the named record.
+            return Ok(versions);
+        }
         // Reconcile, not merely check: `versions` is this node's complete live
         // set, so this is the one place that can also retire the sidecars of
         // versions a collapse superseded. Without it the cache only ever grew.
@@ -832,6 +860,38 @@ impl Provider {
                 .await;
         }
 
+        let matches = self
+            .root()
+            .await?
+            .collect_matches(path)
+            .await
+            .map_err(|e| {
+                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
+            })?;
+        let files = matches
+            .into_iter()
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        self.create_provider_for_nodes_bounded(&url, &files, ctx, bounds)
+            .await
+    }
+
+    pub(crate) async fn create_provider_for_nodes_bounded(
+        &self,
+        url: &Url,
+        files: &[tinyfs::NodePath],
+        ctx: &SessionContext,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        if files.is_empty() {
+            return Err(Error::NoFilesMatched(url.to_string()));
+        }
+        if let [file] = files {
+            let file_url = url.with_path(&file.path().to_string_lossy());
+            return self
+                .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
+                .await;
+        }
         let scheme = url.scheme();
 
         // For external formats with cache: glob-cache path
@@ -842,28 +902,9 @@ impl Provider {
             let format_provider = FormatRegistry::get_provider(scheme)
                 .ok_or_else(|| Error::InvalidUrl(format!("Unknown format: {}", scheme)))?;
 
-            // Expand pattern via TinyFS
-            let root = self.root().await?;
-            let matches = root.collect_matches(path).await.map_err(|e| {
-                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
-            })?;
-
-            if matches.is_empty() {
-                return Err(Error::NoFilesMatched(url_str.to_string()));
-            }
-
-            if matches.len() == 1 {
-                // Single match -- per-node ListingTable
-                let (node_path, _) = &matches[0];
-                let file_url = url.with_path(&node_path.path().to_string_lossy());
-                return self
-                    .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
-                    .await;
-            }
-
             // Multi-file: cache and scan each file's query-selected versions.
-            let mut nodes = Vec::with_capacity(matches.len());
-            for (node_path, _) in &matches {
+            let mut nodes = Vec::with_capacity(files.len());
+            for node_path in files {
                 let file_url = url.with_path(&node_path.path().to_string_lossy());
 
                 nodes.push(
@@ -872,32 +913,27 @@ impl Provider {
                 );
             }
 
-            let provider =
-                crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds)
-                    .table_provider()
-                    .await?;
-
-            log::debug!(
-                "[OK] Glob cache ListingTable for {} files (pattern '{}')",
-                matches.len(),
-                url_str,
-            );
-
-            return Ok(provider);
+            let set =
+                crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds);
+            if !set.requires_series_reader() {
+                log::debug!(
+                    "[OK] Glob cache ListingTable for {} files (pattern '{}')",
+                    files.len(),
+                    url,
+                );
+                return set.table_provider().await;
+            }
         }
 
         // Fallback: individual providers + typed same-scope combine.
-        let mut table_providers = Vec::new();
-        let _ = self
-            .for_each_match_bounded(url_str, bounds, |tp, file_path| {
-                log::debug!("Matched file: {}", file_path);
-                table_providers.push((file_path, tp));
-                async { Ok(()) }
-            })
-            .await?;
-
-        if table_providers.len() == 1 {
-            return Ok(table_providers.into_iter().next().expect("len == 1").1);
+        let mut table_providers = Vec::with_capacity(files.len());
+        for file in files {
+            let path = file.path();
+            let file_url = url.with_path(&path.to_string_lossy());
+            let provider = self
+                .create_table_provider_bounded(&file_url.to_string(), ctx, bounds)
+                .await?;
+            table_providers.push((path.display().to_string(), provider));
         }
 
         if scheme == "hledger" {
@@ -905,9 +941,7 @@ impl Provider {
                 .iter()
                 .map(|(_, table)| table.schema().as_ref().clone());
             _ = arrow::datatypes::Schema::try_merge(schemas).map_err(|e| {
-                Error::Hledger(format!(
-                    "Incompatible annotation schemas for '{url_str}': {e}"
-                ))
+                Error::Hledger(format!("Incompatible annotation schemas for '{url}': {e}"))
             })?;
         }
 
@@ -930,7 +964,7 @@ impl Provider {
         Ok(Arc::new(ViewTable::new(
             combined.logical_plan().clone(),
             Some(format!(
-                "typed PreserveAll combine for wildcard source {url_str}"
+                "typed PreserveAll combine for wildcard source {url}"
             )),
         )))
     }
@@ -1001,6 +1035,9 @@ impl Provider {
                         .map_err(|error| {
                             Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
                         })?;
+                if crate::format::oteljson::known_empty_series(url.scheme(), &versions) {
+                    continue; // This file contributes no rows to the common axis.
+                }
                 let mut column = None;
                 for version in versions.into_iter().filter(|version| version.size > 0) {
                     if format.is_some()
@@ -1135,7 +1172,7 @@ impl Provider {
     ) -> Result<Option<tinyfs::QueryLineage>> {
         let url = Url::parse(url_str)?;
         let root = self.root().await?;
-        let mut matches = if url.path().contains('*') || url.path().contains('?') {
+        let matches = if url.path().contains('*') || url.path().contains('?') {
             root.collect_matches(url.path()).await.map_err(|error| {
                 Error::InvalidUrl(format!(
                     "Lineage pattern expansion failed for '{}': {error}",
@@ -1145,12 +1182,30 @@ impl Provider {
         } else {
             vec![(self.resolve_url_node(&url).await?, Vec::new())]
         };
-        matches.sort_by_key(|(node, _)| node.path());
-        matches.dedup_by_key(|(node, _)| node.id());
+        self.query_lineage_for_nodes(
+            &url,
+            matches.into_iter().map(|(node, _)| node).collect(),
+            false,
+        )
+        .await
+    }
 
-        let mut lineage = tinyfs::QueryLineage::new(format!("pattern:{url}"));
+    pub(crate) async fn query_lineage_for_nodes(
+        &self,
+        url: &Url,
+        mut files: Vec<tinyfs::NodePath>,
+        captured_partition: bool,
+    ) -> Result<Option<tinyfs::QueryLineage>> {
+        files.sort_by_key(tinyfs::NodePath::path);
+        files.dedup_by_key(|node| node.id());
+        let recipe = if url.scheme() == "oteljson" {
+            format!("{}:pattern:{url}", crate::format::oteljson::ROW_RECIPE)
+        } else {
+            format!("pattern:{url}")
+        };
+        let mut lineage = tinyfs::QueryLineage::new(recipe);
         lineage.timestamp_local = true;
-        for (node_path, _) in matches {
+        for node_path in files {
             let file_id = node_path.id();
             if file_id.entry_type().is_dynamic() {
                 let file_node = node_path.as_file().await.map_err(|error| {
@@ -1166,13 +1221,22 @@ impl Provider {
                         .provider_context
                         .as_ref()
                         .expect("dynamic lineage requires ProviderContext");
-                    let Some(nested) = queryable.query_lineage(file_id, context).await? else {
+                    let Some(mut nested) = queryable.query_lineage(file_id, context).await? else {
                         log::debug!(
                             "query lineage unavailable for dynamic source '{}'",
                             node_path.path().display()
                         );
                         return Ok(None);
                     };
+                    // PreserveAll reads each matched file, even if two use the
+                    // same recipe and physical inputs. Keep their contributions distinct.
+                    if captured_partition {
+                        let source = format!("@{file_id}");
+                        nested.recipe_identity.push_str(&source);
+                        for leaf in &mut nested.leaves {
+                            leaf.identity.push_str(&source);
+                        }
+                    }
                     lineage.extend(nested);
                     continue;
                 }
@@ -1194,24 +1258,48 @@ impl Provider {
                     self.list_url_versions(&matched_url).await?
                 };
             retain_file_query_versions(file_id, &mut versions);
+            if crate::format::oteljson::ambiguous_versions(url.scheme(), &versions) {
+                return Ok(None);
+            }
             for version in versions {
+                if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
+                    continue;
+                }
                 let metadata = version.extended_metadata.as_ref();
                 let parse = |name: &str| {
                     metadata
                         .and_then(|values| values.get(name))
                         .and_then(|value| value.parse::<i64>().ok())
                 };
+                let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
+                    crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
+                } else {
+                    (parse("min_event_time"), parse("max_event_time"))
+                };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
-                    identity: match version.blake3 {
-                        Some(hash) => format!("{node_id}:{hash}"),
-                        None => format!("{node_id}:v{}", version.version),
-                    },
-                    min_event_time: parse("min_event_time"),
-                    max_event_time: parse("max_event_time"),
+                    identity: source_version_key(&node_id, &version),
+                    min_event_time,
+                    max_event_time,
                 });
             }
         }
         Ok(Some(lineage))
+    }
+}
+
+/// A repeated append contributes again even when its chunk hash already exists.
+pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> String {
+    match &v.blake3 {
+        Some(hash)
+            if matches!(
+                v.entry_type,
+                tinyfs::EntryType::FilePhysicalSeries | tinyfs::EntryType::TablePhysicalSeries
+            ) =>
+        {
+            format!("{node_id}:v{}:{hash}", v.version)
+        }
+        Some(hash) => format!("{node_id}:{hash}"),
+        None => format!("{node_id}:v{}", v.version),
     }
 }
 
@@ -1348,6 +1436,211 @@ mod tests {
         }
         values.sort();
         values
+    }
+
+    #[tokio::test]
+    async fn bounded_otel_reads_reassemble_split_records() {
+        let (fs, context) = create_test_environment().await;
+        let line = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        let split = line.windows(4).position(|w| w == b"flow").unwrap() + 2;
+        for bytes in [&line[..split], &line[split..]] {
+            _ = create_file_with_type(
+                &fs,
+                "/split",
+                bytes.to_vec(),
+                tinyfs::EntryType::FilePhysicalSeries,
+            )
+            .await
+            .unwrap();
+        }
+        let reader = Provider::new(Arc::new(fs));
+        let ctx = &context.datafusion_session;
+        for bounds in [
+            tinyfs::SeriesReadBounds::NONE,
+            tinyfs::SeriesReadBounds::from_version_gt(0),
+        ] {
+            let table = reader
+                .create_table_provider_bounded("oteljson:///split", ctx, bounds)
+                .await
+                .unwrap();
+            let batches = ctx.read_table(table).unwrap().collect().await.unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 1);
+            let flow = batches[0]
+                .column_by_name("flow")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .unwrap();
+            assert_eq!(flow.value(0), 7.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_legacy_watermarks_extend_only_newline_terminated_schema_prefixes() {
+        let persistence = MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let reader = Provider::new(fs.clone());
+        let session = SessionContext::new();
+        let line = |name| {
+            format!(
+                "{}\n",
+                serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+                    "name":name, "gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":1}]}
+                }]}]}]})
+            )
+        };
+        let spanning = line("spanning");
+        let split = spanning.find("spanning").unwrap() + 2;
+        for partial in [false, true] {
+            let path = format!("/legacy-{partial}");
+            let url = format!("oteljson://{path}");
+            let mut first = line("old");
+            let mut second = String::new();
+            if partial {
+                first.push_str(&spanning[..split]);
+                second.push_str(&spanning[split..]);
+            }
+            second.push_str(&line("new"));
+            let kind = tinyfs::EntryType::FilePhysicalSeries;
+            _ = create_file_with_type(&fs, &path, first.into_bytes(), kind)
+                .await
+                .unwrap();
+            let first_table = reader
+                .create_table_provider_bounded(
+                    &url,
+                    &session,
+                    tinyfs::SeriesReadBounds::from_version_gt(0),
+                )
+                .await
+                .unwrap();
+            assert!(first_table.schema().field_with_name("old").is_ok());
+            _ = create_file_with_type(&fs, &path, second.into_bytes(), kind)
+                .await
+                .unwrap();
+            for retry in [false, true] {
+                persistence.reset_metrics();
+                let table = reader
+                    .create_table_provider_bounded(
+                        &url,
+                        &session,
+                        tinyfs::SeriesReadBounds::from_version_gt(1),
+                    )
+                    .await
+                    .unwrap();
+                assert!(table.schema().field_with_name("old").is_ok());
+                assert!(table.schema().field_with_name("new").is_ok());
+                assert_eq!(table.schema().field_with_name("spanning").is_ok(), partial);
+                assert_eq!(session.read_table(table).unwrap().count().await.unwrap(), 1);
+                if !partial || retry {
+                    assert_eq!(persistence.metrics().version_reads, 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_otel_reads_skip_zero_point_versions_before_io() {
+        use tinyfs::PersistenceLayer;
+        use tokio::io::AsyncWriteExt;
+
+        let persistence = MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let root = fs.root().await.unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let session = Arc::new(SessionContext::new());
+        let context = crate::ProviderContext::new(session.clone(), Arc::new(persistence.clone()))
+            .with_cache_dir(cache.path().to_owned());
+        let provider = Provider::with_context(fs.clone(), Arc::new(context));
+
+        for path in ["/one.json", "/two.json"] {
+            let mut writer = root
+                .async_writer_path_with_type(path, tinyfs::EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            writer
+                .write_all(b"{\"resourceMetrics\":[]}\n")
+                .await
+                .unwrap();
+            writer.set_exact_logical_attributes(
+                crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                    .as_bytes()
+                    .to_vec(),
+            );
+            writer.shutdown().await.unwrap();
+        }
+        // A previous build may already have written a sidecar for this version.
+        let id = root.get_node_path("/one.json").await.unwrap().id();
+        let version = persistence
+            .list_file_versions(id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let obsolete = crate::format_cache::cache_version_path(
+            cache.path(),
+            "oteljson",
+            &id.node_id(),
+            &version,
+        );
+        std::fs::create_dir_all(obsolete.parent().unwrap()).unwrap();
+        std::fs::write(&obsolete, b"obsolete sidecar").unwrap();
+
+        persistence.reset_metrics();
+        for url in ["oteljson:///one.json", "oteljson:///*.json"] {
+            let table = provider
+                .create_provider_for_url(url, &session)
+                .await
+                .unwrap();
+            let schema = table.schema();
+            assert_eq!(schema.fields().len(), 1);
+            assert_eq!(schema.field(0).name(), "timestamp");
+            assert_eq!(
+                schema.field(0).data_type(),
+                &arrow::datatypes::DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Nanosecond,
+                    None
+                )
+            );
+            assert_eq!(session.read_table(table).unwrap().count().await.unwrap(), 0);
+        }
+        assert_eq!(
+            persistence.metrics().version_reads,
+            0,
+            "no OTLP input needed parsing"
+        );
+        assert!(
+            !obsolete.exists(),
+            "reconciliation retires the obsolete OTLP sidecar"
+        );
+
+        let raw = provider
+            .create_provider_for_url("jsonlogs:///*.json", &session)
+            .await
+            .unwrap();
+        assert_eq!(session.read_table(raw).unwrap().count().await.unwrap(), 2);
+
+        let point = br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#;
+        _ = create_file_with_type(
+            &fs,
+            "/two.json",
+            point.to_vec(),
+            tinyfs::EntryType::FilePhysicalSeries,
+        )
+        .await
+        .unwrap();
+        persistence.reset_metrics();
+        let mixed = provider
+            .create_provider_for_url("oteljson:///*.json", &session)
+            .await
+            .unwrap();
+        assert!(mixed.schema().field_with_name("flow").is_ok());
+        assert_eq!(session.read_table(mixed).unwrap().count().await.unwrap(), 1);
+        assert_eq!(
+            persistence.metrics().version_reads,
+            1,
+            "only the new data version needs a sidecar"
+        );
     }
 
     #[tokio::test]

@@ -146,7 +146,7 @@ impl<'a> TransactionGuard<'a> {
         if !is_write {
             // Read transactions don't commit data - just clean up state
             if let Some(state) = persistence.state.as_ref() {
-                state.coherence_state().close();
+                state.close();
             }
             persistence.state = None;
             persistence.fs = None;
@@ -154,12 +154,13 @@ impl<'a> TransactionGuard<'a> {
             return Ok((None, persistence));
         }
 
-        let coherence = persistence
+        let state = persistence
             .state
             .as_ref()
-            .map(State::coherence_state)
             .ok_or_else(|| tinyfs::Error::Other("Transaction state is missing".to_string()))?;
+        let coherence = state.coherence_state();
         if let Err(error) = coherence.begin_commit() {
+            state.close();
             persistence.state = None;
             persistence.fs = None;
             drop(inner);
@@ -241,7 +242,7 @@ impl<'a> Drop for TransactionGuard<'a> {
     /// The embedded tinyfs::TransactionGuard will handle clearing the TransactionState.
     fn drop(&mut self) {
         if let Some(ref state) = self.persistence.state {
-            state.coherence_state().close();
+            state.close();
             let (pending_records, modified_dirs) = state.pending_operation_counts();
             let total_pending = pending_records + modified_dirs;
 

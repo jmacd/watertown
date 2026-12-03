@@ -18,11 +18,13 @@ use clap::{Parser, Subcommand};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
 use utilities::bao_outboard::IncrementalHashState;
+
+mod unique_json;
 
 /// Logfile ingest factory subcommands
 #[derive(Debug, Parser)]
@@ -86,8 +88,8 @@ pub struct LogfileIngestConfig {
 
     /// JSON key holding the event time of a record, looked up at any depth in
     /// each line. Example: "timeUnixNano" for OTLP metrics JSON.
-    /// When configured, every parsed JSON record must contain usable values
-    /// for this key; missing or malformed timestamps reject the write.
+    /// When configured, records must carry usable timestamps, except for
+    /// OTLP metric envelopes verified to contain no data points.
     ///
     /// Absent by default, which leaves versions without event-time bounds.
     /// That is not free: `temporal-reduce` reads these bounds to decide which
@@ -211,8 +213,8 @@ impl LogfileIngestConfig {
 /// Event-time bounds of one version's content, in microseconds, `max`
 /// inclusive -- the shape `set_temporal_metadata` wants.
 ///
-/// Returns `None` when no timestamp is found or any parsed JSON record cannot
-/// be fully bounded. A configured temporal writer then rejects the version.
+/// Returns only numeric bounds for the scanner tests below. The writer also
+/// distinguishes a proven zero-point metrics append from an unbounded one.
 ///
 /// The correctness condition is that the bounds cover every record the reader
 /// will actually produce from this content -- not every byte. Bounds that are
@@ -229,56 +231,138 @@ impl LogfileIngestConfig {
 /// append path passes only the new tail.
 #[cfg(test)]
 fn scan_temporal_bounds(content: &[u8], field: &str, unit: TimestampUnit) -> Option<(i64, i64)> {
-    scan_temporal_bounds_detailed(content, field, unit).ok()
+    match scan_temporal_runs(content, field, unit).ok()?.as_slice() {
+        [
+            IngestRun {
+                coverage: TemporalCoverage::Bounded(lo, hi),
+                ..
+            },
+        ] => Some((*lo, *hi)),
+        _ => None,
+    }
 }
 
-/// Why [`scan_temporal_bounds`] could not bound a slice.
+#[derive(Debug, PartialEq, Eq)]
+enum TemporalCoverage {
+    Opaque,
+    Bounded(i64, i64),
+    EmptyOtelMetrics,
+}
+
+/// One version of the original bytes, from `start` up to the next run or EOF.
+#[derive(Debug, PartialEq, Eq)]
+struct IngestRun {
+    start: usize,
+    coverage: TemporalCoverage,
+    gauge_columns: BTreeSet<String>,
+}
+
+/// Why [`scan_temporal_runs`] could not safely partition a slice.
 #[derive(Debug, PartialEq, Eq)]
 enum TemporalScanFailure {
+    AmbiguousJson {
+        line: usize,
+        offset: usize,
+        reason: String,
+    },
+    InvalidUtf8 {
+        line: usize,
+        offset: usize,
+    },
     /// A retained JSON record whose timestamp is missing or unusable.
     /// `line` is 1-based and `offset` is the record's byte offset, both
     /// relative to the scanned slice.
-    UnusableRecord { line: usize, offset: usize },
+    UnusableRecord {
+        line: usize,
+        offset: usize,
+    },
     /// No record carries a timestamp, or a bound is out of range.
     NoBounds,
 }
 
-fn scan_temporal_bounds_detailed(
+fn scans_point_times(field: &str, unit: TimestampUnit) -> bool {
+    field == "timeUnixNano" && unit == TimestampUnit::Nanoseconds
+}
+
+fn scan_temporal_runs(
     content: &[u8],
     field: &str,
     unit: TimestampUnit,
-) -> Result<(i64, i64), TemporalScanFailure> {
-    let mut acc: Option<(i64, i64)> = None;
+) -> Result<Vec<IngestRun>, TemporalScanFailure> {
+    let mut runs: Vec<IngestRun> = Vec::new();
     let mut skipped: u64 = 0;
     let mut offset = 0usize;
+    let otlp_time = scans_point_times(field, unit);
 
-    // Split on bytes rather than a lossy string so offsets stay exact even
-    // when invalid UTF-8 is replaced.
-    for (line_number, raw_line) in content.split(|b| *b == b'\n').enumerate() {
+    // Split on bytes so error offsets refer to the original source.
+    for (line_number, raw_line) in content.split_inclusive(|b| *b == b'\n').enumerate() {
         let line_offset = offset;
-        offset += raw_line.len() + 1;
-        // Lossy rather than strict: invalid UTF-8 is corruption of the same
-        // kind as a torn line. Strip NUL bytes (flash-storage corruption), as
-        // the reader does.
-        let cleaned: String = String::from_utf8_lossy(raw_line)
-            .chars()
-            .filter(|c| *c != '\0')
-            .collect();
+        offset += raw_line.len();
+        // A verified OTLP run must be readable by the format's UTF-8 reader.
+        let line = if otlp_time {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(raw_line).map_err(|error| {
+                TemporalScanFailure::InvalidUtf8 {
+                    line: line_number + 1,
+                    offset: line_offset + error.valid_up_to(),
+                }
+            })?)
+        } else {
+            String::from_utf8_lossy(raw_line)
+        };
+        let cleaned: String = line.chars().filter(|c| *c != '\0').collect();
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        let value = match serde_json::from_str::<Value>(trimmed) {
+        let parsed = if otlp_time {
+            serde_json::from_str::<unique_json::UniqueValue>(trimmed).map(|v| v.0)
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+        };
+        let value = match parsed {
             Ok(value) => value,
+            Err(error)
+                if otlp_time
+                    && error.is_data()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok() =>
+            {
+                return Err(TemporalScanFailure::AmbiguousJson {
+                    line: line_number + 1,
+                    offset: line_offset,
+                    reason: error.to_string(),
+                });
+            }
             Err(_) => {
+                // The OTLP decoder can ignore extension values that `Value`
+                // cannot represent. Never classify such a line as discarded.
+                if otlp_time && crate::format::oteljson::decode_request(trimmed).is_ok() {
+                    return Err(TemporalScanFailure::UnusableRecord {
+                        line: line_number + 1,
+                        offset: line_offset,
+                    });
+                }
                 skipped += 1;
                 continue;
             }
         };
         let mut line_acc: Option<(i64, i64)> = None;
-        let complete = fold_timestamps(&value, field, unit, &mut line_acc);
-        let Some((lo, hi)) = line_acc.filter(|_| complete) else {
+        let complete = (!otlp_time || crate::format::oteljson::valid_metric_point_times(&value))
+            && fold_timestamps(&value, field, unit, &mut line_acc);
+        let coverage = if otlp_time
+            && complete
+            && line_acc.is_none()
+            && crate::format::oteljson::is_empty_metrics_request(&value)
+        {
+            TemporalCoverage::EmptyOtelMetrics
+        } else if let Some((lo, hi)) = line_acc.filter(|_| complete) {
+            TemporalCoverage::Bounded(
+                unit.to_micros_floor(lo)
+                    .ok_or(TemporalScanFailure::NoBounds)?,
+                unit.to_micros_ceil(hi)
+                    .ok_or(TemporalScanFailure::NoBounds)?,
+            )
+        } else {
             log::warn!(
                 "logfile-ingest: JSON record on line {} has missing or unusable '{}' timestamps; refusing partial event-time bounds",
                 line_number + 1,
@@ -289,10 +373,26 @@ fn scan_temporal_bounds_detailed(
                 offset: line_offset,
             });
         };
-        acc = Some(match acc {
-            Some((alo, ahi)) => (alo.min(lo), ahi.max(hi)),
-            None => (lo, hi),
-        });
+        // A zero-point envelope is still a jsonlogs row. Only coalesce
+        // adjacent records whose coverage can describe the same byte version.
+        match (runs.last_mut().map(|run| &mut run.coverage), coverage) {
+            (Some(TemporalCoverage::Bounded(lo, hi)), TemporalCoverage::Bounded(l, h)) => {
+                *lo = (*lo).min(l);
+                *hi = (*hi).max(h);
+            }
+            (Some(TemporalCoverage::EmptyOtelMetrics), TemporalCoverage::EmptyOtelMetrics) => {}
+            (_, coverage) => runs.push(IngestRun {
+                start: if runs.is_empty() { 0 } else { line_offset },
+                coverage,
+                gauge_columns: BTreeSet::new(),
+            }),
+        }
+        if otlp_time && line_acc.is_some() {
+            let run = runs
+                .last_mut()
+                .expect("classified record starts or extends a run");
+            crate::format::oteljson::collect_gauge_columns(trimmed, &mut run.gauge_columns);
+        }
     }
 
     if skipped > 0 {
@@ -301,13 +401,10 @@ fn scan_temporal_bounds_detailed(
         );
     }
 
-    let (min_raw, max_raw) = acc.ok_or(TemporalScanFailure::NoBounds)?;
-    Ok((
-        unit.to_micros_floor(min_raw)
-            .ok_or(TemporalScanFailure::NoBounds)?,
-        unit.to_micros_ceil(max_raw)
-            .ok_or(TemporalScanFailure::NoBounds)?,
-    ))
+    if runs.is_empty() {
+        return Err(TemporalScanFailure::NoBounds);
+    }
+    Ok(runs)
 }
 
 /// Fold every value stored under `field`, at any depth of `value`, into `acc`
@@ -427,20 +524,19 @@ fn complete_lines(slice: &[u8]) -> &[u8] {
 /// Naming a `timestamp_field` is the operator saying "this node carries logs or
 /// metrics". A slice whose bounds cannot then be determined fails the ingest
 /// rather than storing an unbounded version: with line-aligned slices the
-/// benign cause (a torn trailing line) can no longer occur, so what remains is
-/// a real problem -- the wrong field name, the wrong unit, or corrupt input --
-/// and silently degrading it only reappears later as a slow, memory-hungry
-/// rollup. The error names the host file and absolute byte offset of the first
-/// unusable record so an operator can find it; the offset does not advance.
+/// torn trailing line has already been withheld. A proven zero-point metrics
+/// append instead declares exactly that, with no numerical range. The error
+/// for an unusable record names its host file and absolute byte offset; the
+/// offset does not advance.
 ///
 /// `source_offset` is the host-file byte offset at which `content` begins.
-fn temporal_bounds(
+fn plan_ingest_runs(
     config: &LogfileIngestConfig,
     content: &[u8],
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<Option<(i64, i64)>> {
+) -> TinyFSResult<Vec<IngestRun>> {
     let Some(field) = config.timestamp_field.as_deref() else {
         debug!(
             "No timestamp_field configured for {}; storing {} bytes with null event-time bounds. \
@@ -449,12 +545,35 @@ fn temporal_bounds(
             pond_dest,
             content.len()
         );
-        return Ok(None);
+        return Ok(vec![IngestRun {
+            start: 0,
+            coverage: TemporalCoverage::Opaque,
+            gauge_columns: BTreeSet::new(),
+        }]);
     };
     let unit = config.timestamp_unit.as_str();
     let end = source_offset + content.len() as u64;
-    match scan_temporal_bounds_detailed(content, field, config.timestamp_unit) {
-        Ok(bounds) => Ok(Some(bounds)),
+    match scan_temporal_runs(content, field, config.timestamp_unit) {
+        Ok(runs) => Ok(runs),
+        Err(TemporalScanFailure::AmbiguousJson {
+            line,
+            offset,
+            reason,
+        }) => Err(tinyfs::Error::Other(format!(
+            "logfile-ingest: ambiguous JSON in {} at byte offset {} (line {line}): {reason}; \
+                 nothing was written to {pond_dest} and the ingest offset did not advance",
+            source.display(),
+            source_offset + offset as u64,
+        ))),
+        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => {
+            Err(tinyfs::Error::Other(format!(
+                "logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {line} of the new \
+                 bytes [{source_offset}, {end})); nothing was written to {pond_dest} and the \
+                 ingest offset did not advance",
+                source.display(),
+                source_offset + offset as u64,
+            )))
+        }
         Err(TemporalScanFailure::UnusableRecord { line, offset }) => {
             Err(tinyfs::Error::Other(format!(
                 "logfile-ingest: refusing to ingest {} into {pond_dest}: the JSON record at byte \
@@ -476,31 +595,69 @@ fn temporal_bounds(
     }
 }
 
-/// Declare and attach bounds computed by [`temporal_bounds`]. Must be called
-/// after the content is written and before `shutdown`, which is when the
-/// metadata is folded into the oplog entry. The requirement stays declared on
-/// the writer so tlogfs still refuses an unbounded version.
-fn attach_temporal_bounds(
-    writer: &mut std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
+/// Validate the whole append before writing any version. Keep line delimiters
+/// and skipped bytes intact so byte offsets and prefix checksums remain exact.
+async fn write_ingest_runs(
+    root: &tinyfs::WD,
     config: &LogfileIngestConfig,
-    bounds: Option<(i64, i64)>,
+    content: &[u8],
     pond_dest: &str,
-) {
-    let Some(field) = config.timestamp_field.as_deref() else {
-        return;
-    };
-    writer.require_temporal_metadata(field.to_string());
-    if let Some((min_us, max_us)) = bounds {
-        debug!(
-            "Temporal bounds for {}: [{}, {}] us from '{}'",
-            pond_dest, min_us, max_us, field
-        );
-        writer.set_temporal_metadata(min_us, max_us, field.to_string());
-        writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
-            field,
-            config.timestamp_unit.as_str(),
-        ));
+    source: &std::path::Path,
+    source_offset: u64,
+) -> TinyFSResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut runs = plan_ingest_runs(config, content, pond_dest, source, source_offset)?
+        .into_iter()
+        .peekable();
+    if runs.peek().is_none() {
+        return Ok(());
     }
+    let file = root
+        .open_file_for_write_with_type(pond_dest, EntryType::FilePhysicalSeries)
+        .await?;
+    while let Some(run) = runs.next() {
+        let end = runs.peek().map_or(content.len(), |next| next.start);
+        let mut writer = file.async_writer().await?;
+        writer
+            .write_all(&content[run.start..end])
+            .await
+            .map_other()?;
+        match run.coverage {
+            TemporalCoverage::Opaque => {}
+            TemporalCoverage::EmptyOtelMetrics => writer.set_exact_logical_attributes(
+                crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            TemporalCoverage::Bounded(min_us, max_us) => {
+                let field = config
+                    .timestamp_field
+                    .as_deref()
+                    .expect("bounded run requires a timestamp field");
+                writer.require_temporal_metadata(field.to_string());
+                debug!("Temporal bounds for {pond_dest}: [{min_us}, {max_us}] us from '{field}'");
+                writer.set_temporal_metadata(min_us, max_us, field.to_string());
+                writer.set_exact_logical_attributes(
+                    if scans_point_times(field, config.timestamp_unit) {
+                        if content[run.start..end].ends_with(b"\n") {
+                            crate::format::oteljson::point_time_attributes(&run.gauge_columns)
+                        } else {
+                            crate::format::oteljson::POINT_TIME_ATTRIBUTES
+                                .as_bytes()
+                                .to_vec()
+                        }
+                    } else {
+                        crate::format::temporal_log_attributes(
+                            field,
+                            config.timestamp_unit.as_str(),
+                        )
+                    },
+                );
+            }
+        }
+        writer.shutdown().await.map_other()?;
+    }
+    Ok(())
 }
 
 /// State of a host file for tracking changes
@@ -759,16 +916,18 @@ pub async fn execute(
                                 matched_archived.size
                             );
 
-                            // Read the full archived file content, append only the new portion
-                            let content = std::fs::read(&matched_archived.path).map_other()?;
-                            let new_data = &content[pond_active.cumulative_size as usize..];
+                            let new_data = read_append_bytes(
+                                &config,
+                                matched_archived,
+                                pond_active.cumulative_size,
+                            )?;
 
                             // Append to the ACTIVE pond file (TinyFS handles checksums)
                             append_to_active_pond_file(
                                 &context,
                                 &config,
                                 active_filename,
-                                new_data,
+                                &new_data,
                                 &matched_archived.path,
                                 pond_active.cumulative_size,
                             )
@@ -1162,21 +1321,42 @@ async fn ingest_new_file(
     // Ensure the pond directory exists (create all parent directories as needed)
     let _ = root.create_dir_all(&config.pond_path).await?;
 
-    // Write file as FilePhysicalSeries - enables cumulative bao_outboard for append detection
-    use tokio::io::AsyncWriteExt;
-    let bounds = temporal_bounds(config, content, &pond_dest, &host_file.path, 0)?;
-    let mut writer = root
-        .async_writer_path_with_type(&pond_dest, EntryType::FilePhysicalSeries)
-        .await?;
-
-    // Write content and finalize
-    writer.write_all(content).await.map_other()?;
-    attach_temporal_bounds(&mut writer, config, bounds, &pond_dest);
-    writer.shutdown().await.map_other()?;
+    write_ingest_runs(&root, config, content, &pond_dest, &host_file.path, 0).await?;
 
     info!("Wrote file to pond: {}", pond_dest);
 
     Ok(content.len() as u64)
+}
+
+/// Read through the observed snapshot size. A pre-indexing ingest may have
+/// committed part of a line; its suffix cannot establish temporal coverage.
+fn read_append_bytes(
+    config: &LogfileIngestConfig,
+    host: &HostFileState,
+    offset: u64,
+) -> TinyFSResult<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(&host.path).map_other()?;
+    let check_boundary = config.timestamp_field.is_some() && offset > 0;
+    _ = file
+        .seek(SeekFrom::Start(offset - u64::from(check_boundary)))
+        .map_other()?;
+    if check_boundary {
+        let mut previous = [0];
+        file.read_exact(&mut previous).map_other()?;
+        if previous[0] != b'\n' {
+            return Err(tinyfs::Error::Other(format!(
+                "logfile-ingest: saved byte offset {offset} in {} is not a record boundary; \
+                 ingest through the next newline without timestamp indexing before enabling it. \
+                 The ingest offset did not advance",
+                host.path.display()
+            )));
+        }
+    }
+    let mut bytes = vec![0; usize::try_from(host.size - offset).map_other()?];
+    file.read_exact(&mut bytes).map_other()?;
+    Ok(bytes)
 }
 
 /// Ingest an append to an existing active file
@@ -1202,18 +1382,8 @@ async fn ingest_append(
     // Do NOT re-read file size - the file may have grown since we started.
     // We'll catch any new bytes on the next run.
     let snapshot_size = host_file.size;
-    let bytes_to_read = (snapshot_size - pond_state.cumulative_size) as usize;
-
-    // Read only the new bytes from host file (up to snapshot, not current size)
-    let mut file = std::fs::File::open(&host_file.path).map_other()?;
-    use std::io::{Read, Seek, SeekFrom};
-    let _ = file
-        .seek(SeekFrom::Start(pond_state.cumulative_size))
-        .map_other()?;
-
-    // Read exactly the bytes we expect (not read_to_end which could get more)
-    let mut new_content = vec![0u8; bytes_to_read];
-    file.read_exact(&mut new_content).map_other()?;
+    let new_content = read_append_bytes(config, host_file, pond_state.cumulative_size)?;
+    let bytes_to_read = new_content.len();
 
     info!(
         "Ingesting append to {}: {} new bytes (total will be {})",
@@ -1239,10 +1409,6 @@ async fn ingest_append(
         info!("Prefix verification passed for {}", filename);
     }
 
-    // Write new version as FilePhysicalSeries
-    // TinyFS automatically maintains cumulative blake3 and bao_outboard
-    use tokio::io::AsyncWriteExt;
-
     // The active file is still being written, so the slice may end mid-record.
     // Withhold that fragment: the next tick sees it as growth and picks it up
     // once the line is complete.
@@ -1255,25 +1421,18 @@ async fn ingest_append(
         return Ok(0);
     }
 
-    let bounds = temporal_bounds(
+    write_ingest_runs(
+        &root,
         config,
         new_content,
         &pond_dest,
         &host_file.path,
         pond_state.cumulative_size,
-    )?;
-    let mut writer = root
-        .async_writer_path_with_type(&pond_dest, EntryType::FilePhysicalSeries)
-        .await?;
-
-    // Write only the new content (as a new version in the FilePhysicalSeries)
-    // The ChainedReader will concatenate all versions when reading
-    writer.write_all(new_content).await.map_other()?;
-    attach_temporal_bounds(&mut writer, config, bounds, &pond_dest);
-    writer.shutdown().await.map_other()?;
+    )
+    .await?;
 
     info!(
-        "Wrote append to pond: {} version {} ({} of {} new bytes)",
+        "Wrote append to pond: {} starting at version {} ({} of {} new bytes)",
         pond_dest,
         pond_state.version + 1,
         new_content.len(),
@@ -1364,17 +1523,7 @@ async fn append_to_active_pond_file(
         filename
     );
 
-    // Write new version as FilePhysicalSeries
-    // TinyFS automatically computes cumulative blake3 and bao_outboard
-    use tokio::io::AsyncWriteExt;
-    let bounds = temporal_bounds(config, new_data, &pond_dest, source, source_offset)?;
-    let mut writer = root
-        .async_writer_path_with_type(&pond_dest, EntryType::FilePhysicalSeries)
-        .await?;
-
-    writer.write_all(new_data).await.map_other()?;
-    attach_temporal_bounds(&mut writer, config, bounds, &pond_dest);
-    writer.shutdown().await.map_other()?;
+    write_ingest_runs(&root, config, new_data, &pond_dest, source, source_offset).await?;
 
     info!("Appended missed bytes to pond file: {}", pond_dest);
 
@@ -1557,6 +1706,171 @@ mod tests {
                 .expect("bounds");
         assert_eq!(min_us, 1779907425563251);
         assert_eq!(max_us, 1779907425563252);
+    }
+
+    #[tokio::test]
+    async fn uncached_watermarks_keep_historical_columns_without_opening_indexed_payloads() {
+        use std::sync::Arc;
+        let persistence = tinyfs::MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let root = fs.root().await.unwrap();
+        let config = LogfileIngestConfig {
+            active_pattern: "active".into(),
+            archived_pattern: "*.log".into(),
+            pond_path: "/".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        let mut offset = 0;
+        for name in ["historical", "current"] {
+            let line = otlp_line(&["2000"]).replace("\"m\"", &format!("\"{name}\"")) + "\n";
+            write_ingest_runs(
+                &root,
+                &config,
+                line.as_bytes(),
+                "/metrics",
+                std::path::Path::new("active"),
+                offset,
+            )
+            .await
+            .unwrap();
+            offset += line.len() as u64;
+        }
+        let versions = root.list_file_versions("/metrics").await.unwrap();
+        let reader = crate::Provider::new(fs);
+        let session = datafusion::prelude::SessionContext::new();
+        for (version, rows) in [(versions[0].version, 1), (versions[1].version, 0)] {
+            persistence.reset_metrics();
+            let table = reader
+                .create_table_provider_bounded(
+                    "oteljson:///metrics",
+                    &session,
+                    tinyfs::SeriesReadBounds::from_version_gt(version as i64),
+                )
+                .await
+                .unwrap();
+            let df = session
+                .read_table(table)
+                .unwrap()
+                .select_columns(&["historical", "current"])
+                .unwrap();
+            let batches = df.collect().await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), rows);
+            for b in batches {
+                assert_eq!(b.column(0).null_count(), b.num_rows());
+                assert_eq!(b.column(1).null_count(), 0);
+            }
+            assert_eq!(persistence.metrics().version_reads, rows as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_point_validated_ingests_supply_otel_lineage_bounds() {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let (fs, context) = crate::factory::test_support::create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        let field = "timeUnixNano";
+        let timed = otlp_line(&["2000"]);
+        let legacy = timed.replace("\"asDouble\":1.5}", "\"asDouble\":1.5},{\"asDouble\":7}");
+        let mut writer = root
+            .async_writer_path_with_type("/legacy", EntryType::FilePhysicalSeries)
+            .await
+            .unwrap();
+        writer
+            .write_all(format!("{legacy}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.set_temporal_metadata(2, 2, field.into());
+        writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
+            field,
+            "nanoseconds",
+        ));
+        writer.shutdown().await.unwrap();
+        let config = LogfileIngestConfig {
+            active_pattern: "active".into(),
+            archived_pattern: "*.log".into(),
+            pond_path: "/".into(),
+            timestamp_field: Some(field.into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        write_ingest_runs(
+            &root,
+            &config,
+            timed.as_bytes(),
+            "/verified",
+            std::path::Path::new("active"),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let cache = tempfile::tempdir().unwrap();
+        let context = Arc::new(context.with_cache_dir(cache.path().into()));
+        let provider = crate::Provider::with_context(Arc::new(fs), context.clone());
+        for (url, expected) in [
+            ("oteljson:///legacy", None),
+            ("oteljson:///verified", Some(2)),
+        ] {
+            let lineage = provider.query_lineage_for_url(url).await.unwrap().unwrap();
+            let [leaf] = lineage.leaves.as_slice() else {
+                panic!("expected one version")
+            };
+            assert_eq!(
+                (leaf.min_event_time, leaf.max_event_time),
+                (expected, expected)
+            );
+            assert_eq!(
+                provider
+                    .event_time_column_for_url(url)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                expected.map(|_| "timestamp")
+            );
+        }
+
+        // The legacy chunk also emits a row at zero, outside its declared [2, 2].
+        // A later point corrects that row instead of adding a second one.
+        write_ingest_runs(
+            &root,
+            &config,
+            otlp_line(&["0"]).as_bytes(),
+            "/legacy",
+            std::path::Path::new("active"),
+            legacy.len() as u64 + 1,
+        )
+        .await
+        .unwrap();
+        let session = &context.datafusion_session;
+        let table = provider
+            .create_table_provider("oteljson:///legacy", session)
+            .await
+            .unwrap();
+        let df = session
+            .read_table(table)
+            .unwrap()
+            .filter(
+                datafusion::prelude::col("timestamp").eq(datafusion::prelude::lit(
+                    datafusion::common::ScalarValue::TimestampNanosecond(Some(0), None),
+                )),
+            )
+            .unwrap();
+        let batches = df.collect().await.unwrap();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("m")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, [Some(1.5)]);
     }
 
     #[test]
@@ -1804,18 +2118,18 @@ mod tests {
             .position(|w| w == b"{\"ts\":\"x\"}")
             .unwrap();
         assert_eq!(
-            scan_temporal_bounds_detailed(content, "ts", TimestampUnit::Seconds),
+            scan_temporal_runs(content, "ts", TimestampUnit::Seconds),
             Err(TemporalScanFailure::UnusableRecord {
                 line: 4,
                 offset: bad
             })
         );
         assert_eq!(
-            scan_temporal_bounds_detailed(b"{\"value\":1}\n", "other", TimestampUnit::Seconds),
+            scan_temporal_runs(b"{\"value\":1}\n", "other", TimestampUnit::Seconds),
             Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
         );
         assert_eq!(
-            scan_temporal_bounds_detailed(b"not json\n", "ts", TimestampUnit::Seconds),
+            scan_temporal_runs(b"not json\n", "ts", TimestampUnit::Seconds),
             Err(TemporalScanFailure::NoBounds)
         );
     }
@@ -1845,16 +2159,217 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_the_field_yields_no_bounds() {
-        let content = r#"{"resourceMetrics":[{"scopeMetrics":[]}]}"#;
+    fn empty_otlp_envelopes_are_a_positive_result_not_missing_bounds() {
+        let empty_scope =
+            r#"{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}"#;
+        let empty = format!("{empty_scope}\n{}\n", otlp_line(&[]));
+        let scan =
+            |s: &str| scan_temporal_runs(s.as_bytes(), "timeUnixNano", TimestampUnit::Nanoseconds);
         assert_eq!(
-            scan_temporal_bounds(
-                content.as_bytes(),
-                "timeUnixNano",
-                TimestampUnit::Nanoseconds
-            ),
-            None
+            scan(&empty),
+            Ok(vec![IngestRun {
+                start: 0,
+                coverage: TemporalCoverage::EmptyOtelMetrics,
+                gauge_columns: BTreeSet::new(),
+            }])
         );
+        let before = format!("{}\n{}\n", otlp_line(&["2001"]), otlp_line(&["999"]));
+        let mixed = format!("{before}{empty}{}\n", otlp_line(&["4000"]));
+        assert_eq!(
+            scan(&mixed),
+            Ok(vec![
+                IngestRun {
+                    start: 0,
+                    coverage: TemporalCoverage::Bounded(0, 3),
+                    gauge_columns: BTreeSet::from(["m".to_owned()]),
+                },
+                IngestRun {
+                    start: before.len(),
+                    coverage: TemporalCoverage::EmptyOtelMetrics,
+                    gauge_columns: BTreeSet::new(),
+                },
+                IngestRun {
+                    start: before.len() + empty.len(),
+                    coverage: TemporalCoverage::Bounded(4, 4),
+                    gauge_columns: BTreeSet::from(["m".to_owned()]),
+                },
+            ])
+        );
+        for content in [format!("{empty}not-json\n"), format!("not-json\n{empty}")] {
+            assert_eq!(scan(&content), scan(&empty));
+        }
+        assert_eq!(scan("not-json\n"), Err(TemporalScanFailure::NoBounds));
+        assert_eq!(
+            scan_temporal_runs(empty.as_bytes(), "ts", TimestampUnit::Seconds),
+            Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_in_an_empty_otlp_scope_rejects_the_whole_append() {
+        let mut content = format!(
+            "{}\n{}",
+            otlp_line(&["1234"]),
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":""#
+        )
+        .into_bytes();
+        let offset = content.len();
+        content.push(0xff);
+        content.extend_from_slice(b"\"}}]}]}\n");
+        assert_eq!(
+            scan_temporal_runs(&content, "timeUnixNano", TimestampUnit::Nanoseconds),
+            Err(TemporalScanFailure::InvalidUtf8 { line: 2, offset })
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_payload_cannot_hide_a_point_or_supply_its_bounds() {
+        let (fs, _) = crate::factory::test_support::create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        let config = LogfileIngestConfig {
+            active_pattern: "active".into(),
+            archived_pattern: "*.log".into(),
+            pond_path: "/".into(),
+            timestamp_field: Some("timeUnixNano".into()),
+            timestamp_unit: TimestampUnit::Nanoseconds,
+        };
+        let host = std::path::Path::new("active");
+        let stored = b"{\"resourceMetrics\":[]}\n";
+        write_ingest_runs(&root, &config, stored, "/active", host, 0)
+            .await
+            .unwrap();
+        let prefix = format!("{}\n", otlp_line(&["2000"]));
+        let point = r#"{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}"#;
+        for last in [
+            "{}",
+            r#"{"dataPoints":[{"timeUnixNano":"9000","asDouble":9}]}"#,
+        ] {
+            let record = format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"gauge":{point},"g\u0061uge":{last}}}]}}]}}]}}"#
+            );
+            let err = write_ingest_runs(
+                &root,
+                &config,
+                format!("{prefix}{record}\n").as_bytes(),
+                "/active",
+                host,
+                stored.len() as u64,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("duplicate JSON key 'gauge'"), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "byte offset {} (line 2)",
+                    stored.len() + prefix.len()
+                )),
+                "{err}"
+            );
+            assert_eq!(root.read_file_path_to_vec("/active").await.unwrap(), stored);
+            assert_eq!(root.list_file_versions("/active").await.unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_envelopes_and_untimed_points_still_block_the_append() {
+        let prefix = format!("{}\n", otlp_line(&["1234"]));
+        for bad in [
+            r#"{"resourceMetrics":[{"scopeMetrics":"broken"}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrcs":[]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1234"},{}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"sum":{"dataPoints":[{"asInt":"1"}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"timeUnixNano":"1.5","asInt":"1"}]}}]}]}]}"#,
+            r#"{"extension":1e9999,"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"gauge":{"dataPoints":[{"asDouble":7}]}}]}]}]}"#,
+            r#"{"value":7}"#,
+        ] {
+            assert_eq!(
+                scan_temporal_runs(
+                    format!("{prefix}{bad}\n").as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds,
+                ),
+                Err(TemporalScanFailure::UnusableRecord {
+                    line: 2,
+                    offset: prefix.len()
+                }),
+                "{bad}",
+            );
+        }
+    }
+
+    #[test]
+    fn positional_otlp_structs_cannot_hide_defaulted_point_times() {
+        let points = serde_json::json!([{"timeUnixNano":"1000","asDouble":1}, {"asDouble":2}]);
+        let metrics = serde_json::json!([{"name":"m","gauge":{"dataPoints":points}}]);
+        let resources = serde_json::json!([{"scopeMetrics":[{"metrics":metrics}]}]);
+        let positional = serde_json::json!([resources]);
+        assert!(crate::format::oteljson::decode_request(&positional.to_string()).is_ok());
+        for record in [
+            positional,
+            serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{
+                "name":"m","gauge":[points]
+            }]}]}]}),
+        ] {
+            assert_eq!(
+                scan_temporal_runs(
+                    record.to_string().as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds
+                ),
+                Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 })
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_extensions_do_not_hide_an_untimed_point() {
+        for kind in [
+            "gauge",
+            "sum",
+            "histogram",
+            "exponentialHistogram",
+            "summary",
+        ] {
+            let record = serde_json::json!({
+                "producer": "station",
+                "resourceMetrics": [{"scopeMetrics": [{"metrics": [{
+                    (kind): {"dataPoints": [
+                        {"timeUnixNano": "1000"},
+                        {"exemplars": [{"timeUnixNano": "2000"}]}
+                    ]}
+                }]}]}]
+            });
+            assert_eq!(
+                scan_temporal_runs(
+                    record.to_string().as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds
+                ),
+                Err(TemporalScanFailure::UnusableRecord { line: 1, offset: 0 }),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_data_points_keys_do_not_require_point_timestamps() {
+        for record in [
+            serde_json::json!({"resourceMetrics": {"timeUnixNano": "1001", "dataPoints": [7]}}),
+            serde_json::json!({"resourceMetrics": [{"scopeMetrics": [{
+                "scope": {"name": "modbus", "extra": {"dataPoints": [7]}},
+                "metrics": [{"gauge": {"dataPoints": [{"timeUnixNano": "1001", "asDouble": 7}]}}]
+            }]}]}),
+        ] {
+            assert_eq!(
+                scan_temporal_bounds(
+                    record.to_string().as_bytes(),
+                    "timeUnixNano",
+                    TimestampUnit::Nanoseconds
+                ),
+                Some((1, 2))
+            );
+        }
     }
 
     #[test]

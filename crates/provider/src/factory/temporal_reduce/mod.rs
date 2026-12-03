@@ -47,13 +47,15 @@
 //!
 //! When `in_pattern` contains a glob (e.g., `oteljson:///ingest/casparwater*.json`)
 //! that matches multiple files all mapping to the same `out_pattern`, the factory
-//! reuses `SqlDerivedFile` source registration to expand and combine all matching
-//! files, then applies the typed reduction recipe. This allows temporal-reduce
+//! combines the files belonging to each output, then applies the typed
+//! reduction recipe. This allows temporal-reduce
 //! to aggregate across many rotated log files or ingested data fragments in a
 //! single pass.
 //!
 //! **Caveat -- schema inference shortcut:** The column schema is discovered from
-//! the lexicographically last matching file (the newest for timestamped names).
+//! the lexicographically last matching file (the newest for timestamped names),
+//! skipping proven zero-point OTLP files. When all matches are proven empty,
+//! explicit aggregation columns supply the empty output schema.
 //! This works well when columns are only added over time (the newest file has
 //! the most complete schema).  If files have **incompatible schemas** (e.g.,
 //! columns renamed or removed), schema discovery may be incorrect.
@@ -392,15 +394,94 @@ impl LevelChange {
     }
 }
 
+struct CapturedPartition {
+    key: String,
+    name: String,
+}
+
+type CapturedSites = std::collections::BTreeMap<String, Result<Vec<tinyfs::NodePath>, String>>;
+
+impl TemporalReduceConfig {
+    async fn captured_sites(
+        &self,
+        context: &crate::FactoryContext,
+    ) -> TinyFSResult<Arc<CapturedSites>> {
+        let root = context.root().await?.as_root();
+        let pattern = self.in_pattern.path();
+        let key = format!(
+            "temporal-reduce:sites:{}:{:?}",
+            root.node_path().id(),
+            (self.in_pattern.full_scheme(), pattern, &self.out_pattern)
+        );
+        if let Some(sites) = context.context.get_transaction_memo::<CapturedSites>(&key) {
+            return Ok(sites);
+        }
+        let mut sites = CapturedSites::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut types =
+            SqlDerivedFile::lookup_entry_types(&self.in_pattern, EntryType::TablePhysicalSeries)?;
+        types.extend(SqlDerivedFile::lookup_entry_types(
+            &self.in_pattern,
+            EntryType::TableDynamic,
+        )?);
+        if self.in_pattern.entry_type() == Some("table") || self.in_pattern.full_scheme() == "file"
+        {
+            types.extend(SqlDerivedFile::lookup_entry_types(
+                &self.in_pattern,
+                EntryType::TablePhysicalVersion,
+            )?);
+        }
+        for (node, captures) in root
+            .collect_matches(pattern)
+            .await
+            .map_other_context(format!("failed to resolve source pattern '{pattern}'"))?
+        {
+            let mut site = self.out_pattern.clone();
+            for (i, capture) in captures.iter().enumerate() {
+                site = site.replace(&format!("${i}"), capture);
+            }
+            // The partition name comes from the matched link; membership and
+            // deduplication use the file the link actually reads.
+            let node = if node.id().entry_type() == EntryType::Symlink {
+                match root.get_node_path(&node.path).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        _ = sites.insert(
+                            site,
+                            Err(format!(
+                                "failed to resolve captured source link '{}': {error}",
+                                node.path.display()
+                            )),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                node
+            };
+            if !types.contains(&node.id().entry_type()) {
+                continue;
+            }
+            if seen.insert((site.clone(), node.id()))
+                && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
+            {
+                files.push(node);
+            }
+        }
+        let sites = Arc::new(sites);
+        context
+            .context
+            .set_transaction_memo(key, Arc::clone(&sites))?;
+        Ok(sites)
+    }
+}
+
 pub struct TemporalReduceSqlFile {
     config: TemporalReduceConfig,
     duration: Duration,
-    source_path: String, // Representative source file for schema discovery (no wildcards)
-    /// URL to use as the SqlDerived pattern source.  When the in_pattern glob
-    /// matched multiple files that map to the same output, this is the original
-    /// glob URL so that SqlDerivedFile can expand/UNION all matching files.
-    /// For single-match cases this equals source_url().
+    source_path: String,
     pattern_url: String,
+    partition: Option<Arc<CapturedPartition>>,
     context: crate::FactoryContext,
     // Lazy-initialized actual SQL file
     inner: Arc<tokio::sync::Mutex<Option<SqlDerivedFile>>>,
@@ -485,6 +566,7 @@ impl TemporalReduceSqlFile {
             duration,
             source_path,
             pattern_url,
+            partition: None,
             context,
             inner: Arc::new(tokio::sync::Mutex::new(None)),
             discovered_columns: Arc::new(tokio::sync::Mutex::new(None)),
@@ -499,6 +581,62 @@ impl TemporalReduceSqlFile {
     /// the correct format provider for the source data.
     fn source_url(&self) -> String {
         self.source_url_for_path(&self.source_path)
+    }
+
+    fn source_key(&self) -> &str {
+        self.partition
+            .as_ref()
+            .map_or(&self.pattern_url, |p| &p.key)
+    }
+
+    async fn source_lineage(
+        &self,
+        provider: &crate::Provider,
+    ) -> TinyFSResult<Option<tinyfs::QueryLineage>> {
+        match &self.partition {
+            Some(_) => {
+                provider
+                    .query_lineage_for_nodes(
+                        &self.config.in_pattern,
+                        self.resolve_source_files().await?,
+                        true,
+                    )
+                    .await
+            }
+            None => provider.query_lineage_for_url(&self.pattern_url).await,
+        }
+        .map_other_context("temporal-reduce lineage source")
+    }
+
+    async fn read_source(
+        &self,
+        context: &tinyfs::ProviderContext,
+        session: &datafusion::prelude::SessionContext,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> TinyFSResult<Arc<dyn datafusion::catalog::TableProvider>> {
+        let provider = crate::Provider::with_context(
+            Arc::new(context.filesystem()),
+            Arc::new(context.clone()),
+        )
+        .with_root(self.context.root().await?);
+        match &self.partition {
+            Some(_) => {
+                provider
+                    .create_provider_for_nodes_bounded(
+                        &self.config.in_pattern,
+                        &self.resolve_source_files().await?,
+                        session,
+                        bounds,
+                    )
+                    .await
+            }
+            None => {
+                provider
+                    .create_provider_for_url_bounded(&self.pattern_url, session, bounds)
+                    .await
+            }
+        }
+        .map_other()
     }
 
     fn source_url_for_path(&self, source_path: &str) -> String {
@@ -520,6 +658,9 @@ impl TemporalReduceSqlFile {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-schema:v1");
         update_schema_hash(&mut hasher, self.source_url().as_bytes());
+        if let Some(partition) = &self.partition {
+            update_schema_hash(&mut hasher, partition.key.as_bytes());
+        }
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         update_schema_hash(&mut hasher, lineage.recipe_identity.as_bytes());
         cache_dir
@@ -530,7 +671,10 @@ impl TemporalReduceSqlFile {
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
-        update_schema_hash(&mut hasher, self.pattern_url.as_bytes());
+        if self.config.in_pattern.scheme() == "oteljson" {
+            update_schema_hash(&mut hasher, crate::format::oteljson::ROW_RECIPE.as_bytes());
+        }
+        update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         cache_dir
             .join("temporal-reduce-schema")
@@ -540,7 +684,7 @@ impl TemporalReduceSqlFile {
     fn source_identity_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-source-identity:v1");
-        update_schema_hash(&mut hasher, self.pattern_url.as_bytes());
+        update_schema_hash(&mut hasher, self.source_key().as_bytes());
         cache_dir
             .join("temporal-reduce-sources")
             .join(format!("{}.json", hasher.finalize().to_hex()))
@@ -789,15 +933,6 @@ impl TemporalReduceSqlFile {
         // Check cache first - avoid repeated schema discovery cascade
         let mut columns_guard = self.discovered_columns.lock().await;
 
-        if let Some(cached_columns) = &*columns_guard {
-            log::debug!(
-                "[GO] CACHE HIT (race): Using cached {} columns for temporal reduce source '{}'",
-                cached_columns.len(),
-                self.source_path
-            );
-            return Ok(cached_columns.clone());
-        }
-
         if let Some(columns) = self.cached_source_columns().await? {
             log::debug!(
                 "temporal-reduce source schema cache hit for '{}'",
@@ -805,6 +940,14 @@ impl TemporalReduceSqlFile {
             );
             *columns_guard = Some(columns.clone());
             return Ok(columns);
+        }
+        let Some(representative) = self.schema_source().await? else {
+            // These columns belong to the aggregation config, not the shared
+            // source schema cache for this input.
+            return self.configured_empty_source_columns();
+        };
+        if let Some(cached_columns) = &*columns_guard {
+            return Ok(cached_columns.clone());
         }
         let snapshot = self.context.context.persistence.snapshot_identity().await?;
         let source_schema_cache = self
@@ -824,21 +967,7 @@ impl TemporalReduceSqlFile {
         // raw file bytes need format-specific parsing to produce a queryable table.
         // Previously this went directly through as_queryable() on the raw file node, which
         // assumes Parquet format and fails for non-Parquet data files.
-        let source_url = if self.source_path.contains(['*', '?', '[']) {
-            let source_files = self.resolve_source_files().await?;
-            let representative = source_files
-                .iter()
-                .max_by_key(|node_path| node_path.path.as_os_str())
-                .ok_or_else(|| {
-                    tinyfs::Error::Other(format!(
-                        "temporal-reduce source '{}' matched no files",
-                        self.pattern_url
-                    ))
-                })?;
-            self.source_url_for_path(&representative.path.to_string_lossy())
-        } else {
-            self.source_url()
-        };
+        let source_url = self.source_url_for_path(&representative.path.to_string_lossy());
         log::debug!(
             "TemporalReduceFile: discovering columns via Provider API with URL '{}'",
             source_url
@@ -925,13 +1054,7 @@ impl TemporalReduceSqlFile {
         // Consult the snapshot-bound schema cache before resolving source
         // membership. On a warm literal-output rollup, resolving the glob is
         // exactly the history-sized work the cache is intended to avoid.
-        let discovered_columns = if let Some(columns) = self.cached_source_columns().await? {
-            columns
-        } else if self.resolve_source_files().await?.is_empty() {
-            self.configured_empty_source_columns()?
-        } else {
-            self.discover_source_columns().await?
-        };
+        let discovered_columns = self.discover_source_columns().await?;
         log::debug!(
             "TemporalReduceFile: discovered {} columns: {:?}",
             discovered_columns.len(),
@@ -1112,10 +1235,7 @@ impl TemporalReduceSqlFile {
                 })
         });
         let derived_lineage = if format_provider.is_none() && !builtin_sources {
-            provider_api
-                .query_lineage_for_url(&self.pattern_url)
-                .await
-                .map_other()?
+            self.source_lineage(&provider_api).await?
         } else {
             None
         };
@@ -1164,7 +1284,7 @@ impl TemporalReduceSqlFile {
         let cfg_hash = crate::partial_aggregate_cache::cfg_hash(&partial_aggregate_cfg_canonical(
             &filled,
             finest_interval,
-            &self.pattern_url,
+            self.source_key(),
         ));
 
         // Key the cache by the parent site partition, which is shared by every
@@ -1178,9 +1298,7 @@ impl TemporalReduceSqlFile {
         let merged_dir =
             crate::partial_aggregate_cache::merged_dir(&cache_dir, &cfg_hash, &site_node_id);
 
-        // Collect every source node's query-selected live versions, plus the content identity
-        // of the set: blake3 -> event-time range. That map is the freshness key
-        // (design §5.3); nothing here is keyed by a version number or filename.
+        // A series contributes once per append, even when two chunks are byte-identical.
         let mut source_nodes: Vec<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> =
             Vec::with_capacity(source_files.as_ref().map_or(0, Vec::len));
         let mut now: std::collections::BTreeMap<
@@ -1192,7 +1310,12 @@ impl TemporalReduceSqlFile {
         let finest_manifest =
             crate::partial_aggregate_cache::read_verified_segment_manifest(&finest_res_dir)
                 .map_other()?;
-        let source_snapshot = context.persistence.snapshot_identity().await?;
+        // A pre-upgrade snapshot hit could reuse an old map that lost repeated chunks.
+        let source_snapshot = context
+            .persistence
+            .snapshot_identity()
+            .await?
+            .map(|snapshot| format!("series-versions-v2:{snapshot}"));
 
         // A stable persistence-snapshot identity covers both source membership
         // and every retained version. If it still matches the finest compatible
@@ -1268,7 +1391,7 @@ impl TemporalReduceSqlFile {
                 "temporal-reduce:discover:{}:{}:{}",
                 self.root_identity().await?,
                 cache_dir.display(),
-                self.pattern_url
+                self.source_key()
             );
             let discovered = match context.get_transaction_memo::<DiscoveredSources>(&memo_key) {
                 Some(discovered) => discovered,
@@ -1295,7 +1418,13 @@ impl TemporalReduceSqlFile {
                     discovered
                 }
             };
-            if discovered.source_nodes.is_empty() {
+            // Version-keyed sidecars and freshness maps cannot distinguish
+            // all live records in imported histories with repeated versions.
+            if discovered.source_nodes.is_empty()
+                || discovered.source_nodes.iter().any(|(_, versions)| {
+                    crate::format::oteljson::ambiguous_versions(scheme, versions)
+                })
+            {
                 return Ok(None);
             }
             source_nodes.clone_from(&discovered.source_nodes);
@@ -1376,7 +1505,7 @@ impl TemporalReduceSqlFile {
                     scheme,
                     &source_nodes,
                     builtin_source_ids.as_deref(),
-                    derived_lineage.as_ref().map(|_| self.pattern_url.as_str()),
+                    derived_lineage.is_some(),
                     context,
                     &now,
                     source_snapshot.as_deref(),
@@ -1759,7 +1888,7 @@ impl TemporalReduceSqlFile {
         scheme: &str,
         source_nodes: &[(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)],
         builtin_sources: Option<&[tinyfs::FileID]>,
-        derived_pattern: Option<&str>,
+        derived_source: bool,
         provider_context: &tinyfs::ProviderContext,
         now: &std::collections::BTreeMap<String, crate::partial_aggregate_cache::SourceRange>,
         source_snapshot: Option<&str>,
@@ -1909,21 +2038,12 @@ impl TemporalReduceSqlFile {
         // Aggregate the sources into partial columns on the fly. This view is
         // what `seal_and_recompute` folds, so it plays exactly the role the
         // partials directory used to -- as a query, not as a file population.
-        let provider = if let Some(pattern) = derived_pattern {
+        let provider = if derived_source {
             provider_context.record_dynamic_source_execution(read_lo_us);
             let bounds = read_lo_us.map_or(tinyfs::SeriesReadBounds::NONE, |lo| {
                 tinyfs::SeriesReadBounds::from_event_time_lo(lo)
             });
-            let fs = self.context.context.filesystem();
-            let mut provider_api =
-                crate::Provider::with_context(Arc::new(fs), Arc::new(provider_context.clone()));
-            if let Ok(root) = self.context.root().await {
-                provider_api = provider_api.with_root(root);
-            }
-            provider_api
-                .create_provider_for_url_bounded(pattern, ctx, bounds)
-                .await
-                .map_other()?
+            self.read_source(provider_context, ctx, bounds).await?
         } else {
             match builtin_sources {
                 None => {
@@ -2367,6 +2487,9 @@ impl TemporalReduceSqlFile {
             identities: std::collections::BTreeMap::new(),
         };
         for (node_path, (source_node_id, versions)) in source_files.iter().zip(listed) {
+            if crate::format::oteljson::known_empty_series(scheme, &versions) {
+                continue;
+            }
             // Series versions are disjoint chunks. Non-series sources must
             // select one revision, not merge replacement history. Format-backed
             // files were narrowed to current contents above; keep the guard
@@ -2388,9 +2511,15 @@ impl TemporalReduceSqlFile {
             }
 
             for v in &versions {
-                let _ = discovered
-                    .identities
-                    .insert(source_version_key(&source_node_id, v), source_range(v));
+                // This append changes the byte stream, not the OTLP input rows.
+                // Leaving it out of the metric source map permits Plan::Reuse.
+                if crate::format::oteljson::known_empty_version(scheme, v) {
+                    continue;
+                }
+                let _ = discovered.identities.insert(
+                    crate::provider_api::source_version_key(&source_node_id, v),
+                    source_range(scheme, v),
+                );
             }
             discovered.source_nodes.push((source_node_id, versions));
         }
@@ -2414,6 +2543,17 @@ impl TemporalReduceSqlFile {
     /// skipped. Memoized for the transaction: schema discovery, config filling
     /// and source discovery all ask for the same set.
     async fn resolve_source_files(&self) -> TinyFSResult<Vec<tinyfs::NodePath>> {
+        if let Some(partition) = &self.partition {
+            return self
+                .config
+                .captured_sites(&self.context)
+                .await?
+                .get(&partition.name)
+                .cloned()
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(tinyfs::Error::Other);
+        }
         let memo_key = format!(
             "temporal-reduce:resolve:{}:{}",
             self.root_identity().await?,
@@ -2423,19 +2563,33 @@ impl TemporalReduceSqlFile {
         if let Some(files) = context.get_transaction_memo::<Vec<tinyfs::NodePath>>(&memo_key) {
             return Ok(files.as_ref().clone());
         }
+
         let files = self.resolve_source_files_uncached().await?;
         context.set_transaction_memo(memo_key, Arc::new(files.clone()))?;
         Ok(files)
     }
 
+    async fn schema_source(&self) -> TinyFSResult<Option<tinyfs::NodePath>> {
+        let key = format!(
+            "temporal-reduce:schema-source:{}:{}",
+            self.root_identity().await?,
+            self.source_key()
+        );
+        let context = &self.context.context;
+        if let Some(file) = context.get_transaction_memo::<Option<tinyfs::NodePath>>(&key) {
+            return Ok(file.as_ref().clone());
+        }
+        let file = schema_representative(
+            self.resolve_source_files().await?,
+            self.config.in_pattern.scheme(),
+            &self.context,
+        )
+        .await?;
+        context.set_transaction_memo(key, Arc::new(file.clone()))?;
+        Ok(file)
+    }
+
     async fn resolve_source_files_uncached(&self) -> TinyFSResult<Vec<tinyfs::NodePath>> {
-        // Resolve the partition-scoped pattern_url, not the original in_pattern
-        // glob. pattern_url is the concrete file for a 1:1 source->output
-        // mapping and the original glob only when several files share one
-        // output, exactly matching the non-rollup SqlDerived source in
-        // ensure_inner. Using in_pattern here would pull in sibling files from
-        // other output partitions whose schemas differ, so the per-version
-        // partial SQL would reference columns absent from those siblings.
         let url = crate::Url::parse(&self.pattern_url)
             .map_other_context(format!("Invalid pattern URL '{}'", self.pattern_url))?;
         let tinyfs_path = url.path().to_string();
@@ -2452,7 +2606,8 @@ impl TemporalReduceSqlFile {
         let matches: Vec<tinyfs::NodePath> = if is_exact {
             match tinyfs_root.resolve_path(&tinyfs_path).await {
                 Ok((_wd, tinyfs::Lookup::Found(np))) => vec![np],
-                _ => Vec::new(),
+                Ok(_) | Err(tinyfs::Error::NotFound(_)) => Vec::new(),
+                Err(error) => return Err(error),
             }
         } else {
             tinyfs_root
@@ -2488,10 +2643,6 @@ impl TemporalReduceSqlFile {
             // a valid unquoted SQL identifier (spaces, parens, slashes, etc.).
             let pattern_name = self.pattern_name();
 
-            // Use the pattern_url for the SqlDerived source.  When the in_pattern
-            // glob matched multiple files mapping to the same output, pattern_url
-            // retains the glob so SqlDerivedFile can expand and UNION ALL the
-            // matching files.  For single-match cases it is the concrete file URL.
             let source_url = crate::Url::parse(&self.pattern_url)
                 .map_other_context(format!("Invalid pattern URL '{}'", self.pattern_url))?;
 
@@ -2521,7 +2672,7 @@ impl TemporalReduceSqlFile {
         );
         let filled = self.filled_config().await?;
         let pieces = AggSqlPieces::build(&filled)?;
-        let empty_source = self.resolve_source_files().await?.is_empty();
+        let empty_source = self.schema_source().await?.is_none();
         let source = if empty_source {
             let mut fields = vec![arrow::datatypes::Field::new(
                 &filled.time_column,
@@ -2555,21 +2706,28 @@ impl TemporalReduceSqlFile {
             self.ensure_inner().await?;
             let pattern_name = self.pattern_name();
             let inner = self.inner.lock().await;
-            let (source_tables, _) = inner
-                .as_ref()
-                .expect("inner initialized by ensure_inner")
-                .register_source_tables(id, context)
-                .await?;
-            let table_name = source_tables.get(&pattern_name).ok_or_else(|| {
-                tinyfs::Error::Other(format!(
-                    "temporal-reduce source table is missing for pattern '{pattern_name}'"
-                ))
-            })?;
-            context
-                .datafusion_session
-                .table(table_name)
-                .await
-                .map_other_context("failed to open temporal-reduce source")?
+            let inner = inner.as_ref().expect("inner initialized by ensure_inner");
+            if self.partition.is_some() {
+                let table = self
+                    .read_source(
+                        context,
+                        &context.datafusion_session,
+                        tinyfs::SeriesReadBounds::NONE,
+                    )
+                    .await?;
+                context
+                    .datafusion_session
+                    .read_table(inner.apply_transforms(table, &pattern_name).await?)
+            } else {
+                let (tables, _) = inner.register_source_tables(id, context).await?;
+                let table = tables.get(&pattern_name).ok_or_else(|| {
+                    tinyfs::Error::Other(format!(
+                        "temporal-reduce source table is missing for pattern '{pattern_name}'"
+                    ))
+                })?;
+                context.datafusion_session.table(table).await
+            }
+            .map_other_context("failed to open temporal-reduce source")?
         };
         let partials = query_foundation::plans::reduce::reduce_timestamp_windows(
             source,
@@ -2687,17 +2845,13 @@ impl tinyfs::QueryableFile for TemporalReduceSqlFile {
         update_schema_hash(&mut recipe_hasher, &recipe);
         update_schema_hash(&mut recipe_hasher, &self.duration.as_micros().to_le_bytes());
         update_schema_hash(&mut recipe_hasher, self.source_path.as_bytes());
-        update_schema_hash(&mut recipe_hasher, self.pattern_url.as_bytes());
+        update_schema_hash(&mut recipe_hasher, self.source_key().as_bytes());
 
         let root = self.context.root().await?;
         let fs = self.context.context.filesystem();
         let provider =
             crate::Provider::with_context(Arc::new(fs), Arc::new(context.clone())).with_root(root);
-        let Some(nested) = provider
-            .query_lineage_for_url(&self.pattern_url)
-            .await
-            .map_other_context("temporal-reduce lineage source")?
-        else {
+        let Some(nested) = self.source_lineage(&provider).await? else {
             return Ok(None);
         };
         let mut lineage = tinyfs::QueryLineage::new(recipe_hasher.finalize().to_hex().to_string());
@@ -2741,6 +2895,9 @@ fn partial_aggregate_cfg_canonical(
         finest_interval.as_secs(),
         filled.time_column
     );
+    if filled.in_pattern.scheme() == "oteljson" {
+        let _ = write!(s, "format={};", crate::format::oteljson::ROW_RECIPE);
+    }
     for agg in &filled.aggregations {
         let _ = write!(s, "agg={}:", agg.agg_type.to_sql());
         if let Some(cols) = &agg.columns {
@@ -3579,8 +3736,7 @@ impl TemporalReduceDirectory {
         })
     }
 
-    /// Discover source files using the in_pattern and generate output names using out_pattern
-    async fn discover_source_files(&self) -> TinyFSResult<Vec<(String, String)>> {
+    async fn captured_sites(&self) -> TinyFSResult<Arc<CapturedSites>> {
         #[cfg(test)]
         {
             _ = self
@@ -3588,119 +3744,55 @@ impl TemporalReduceDirectory {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        let pattern = self.config.in_pattern.path();
-        log::debug!(
-            "TemporalReduceDirectory::discover_source_files - scanning pattern {}",
-            pattern
-        );
-
-        let mut source_files = Vec::new();
-
-        // Use context.root() to respect effective_root for cross-pond imports
-        let root = self.context.root().await?;
-
-        // Use collect_matches to find source files with the given pattern
-        match root.collect_matches(pattern).await {
-            Ok(matches) => {
-                for (node_path, captured) in matches {
-                    let source_path = node_path.path.to_string_lossy().to_string();
-
-                    // Generate output name using out_pattern and captured groups
-                    let output_name =
-                        self.substitute_pattern(&self.config.out_pattern, &captured)?;
-                    log::debug!(
-                        "TemporalReduceDirectory::discover_source_files - found match {} -> output {}",
-                        source_path,
-                        output_name
-                    );
-                    source_files.push((source_path, output_name));
-                }
-            }
-            Err(e) => {
-                log::error!(
-                    "TemporalReduceDirectory::discover_source_files - failed to match pattern {}: {}",
-                    pattern,
-                    e
-                );
-                return Err(tinyfs::Error::Other(format!(
-                    "Failed to match source pattern: {}",
-                    e
-                )));
-            }
-        }
-
-        let count = source_files.len();
-        log::debug!(
-            "TemporalReduceDirectory::discover_source_files - discovered {} source files",
-            count
-        );
-        Ok(source_files)
-    }
-
-    /// Substitute pattern placeholders like $0, $1 with captured groups
-    fn substitute_pattern(&self, pattern: &str, captured: &[String]) -> TinyFSResult<String> {
-        let mut result = pattern.to_string();
-
-        for (i, capture) in captured.iter().enumerate() {
-            let placeholder = format!("${}", i);
-            result = result.replace(&placeholder, capture);
-        }
-
-        Ok(result)
-    }
-
-    /// Get source node by path from discovered source files
-    async fn get_source_node_by_path(&self, source_path: &str) -> TinyFSResult<Node> {
-        // Use context.root() to respect effective_root for cross-pond imports
-        let root = self.context.root().await?;
-
-        let matches = root.collect_matches(source_path).await?;
-
-        if matches.is_empty() {
-            return Err(tinyfs::Error::NotFound(std::path::PathBuf::from(
-                "Source file not found",
-            )));
-        }
-
-        let (node_path, _) = matches.into_iter().next().expect("checked");
-        Ok(node_path.node)
+        self.config.captured_sites(&self.context).await
     }
 
     /// Create a site directory node with consistent logic (eliminates duplication)
-    fn create_site_directory_node(
-        &self,
-        site_name: String,
-        source_path: String,
-        source_node: Node,
-        pattern_url: String,
-    ) -> Node {
-        let site_directory = TemporalReduceSiteDirectory::new(
+    fn create_site_directory_node(&self, site_name: String, source_node: Node) -> Node {
+        let pattern_url = self.config.in_pattern.to_string();
+        let mut site_directory = TemporalReduceSiteDirectory::new(
             site_name.clone(),
-            source_path.clone(),
+            self.config.in_pattern.path().to_owned(),
             source_node,
-            pattern_url,
+            pattern_url.clone(),
             self.config.clone(),
             self.context.clone(),
             self.parsed_resolutions.clone(),
         );
+        if self.config.out_pattern.contains('$') {
+            let mut hasher = blake3::Hasher::new();
+            if let Some(root) = self.context.effective_root() {
+                update_schema_hash(&mut hasher, root.id().to_string().as_bytes());
+            }
+            for value in [&pattern_url, &self.config.out_pattern, &site_name] {
+                update_schema_hash(&mut hasher, value.as_bytes());
+            }
+            site_directory.partition = Some(Arc::new(CapturedPartition {
+                key: format!("partition:v3:{}", hasher.finalize().to_hex()),
+                name: site_name.clone(),
+            }));
+        }
 
-        // Create deterministic FileID for this site directory
-        // Use site_name + in_pattern (not source_path) so the ID is stable
-        // regardless of which representative file was picked.
+        Node::new(
+            self.site_directory_id(&site_name),
+            NodeType::Directory(site_directory.create_handle()),
+        )
+    }
+
+    // Directory identity depends only on the capture, even if a member is a broken link.
+    fn site_directory_id(&self, site_name: &str) -> tinyfs::FileID {
         let mut id_bytes = Vec::new();
         id_bytes.extend_from_slice(site_name.as_bytes());
         id_bytes.extend_from_slice(self.config.in_pattern.to_string().as_bytes());
         id_bytes.extend_from_slice(b"temporal-reduce-site-directory");
         // Use this temporal reduce directory's NodeID as the PartID for children
         let parent_part_id = tinyfs::PartID::from_node_id(self.context.file_id.node_id());
-        let file_id = tinyfs::FileID::from_content(
+        tinyfs::FileID::from_content(
             parent_part_id,
             EntryType::DirectoryDynamic,
             &id_bytes,
             self.context.file_id.pond_id(),
-        );
-
-        Node::new(file_id, NodeType::Directory(site_directory.create_handle()))
+        )
     }
 
     /// Create a DirHandle from this temporal reduce directory
@@ -3724,62 +3816,20 @@ impl Directory for TemporalReduceDirectory {
             let root = self.context.root().await?;
             return Ok(Some(self.create_site_directory_node(
                 name.to_owned(),
-                self.config.in_pattern.path().to_owned(),
                 root.node_path().node,
-                self.config.in_pattern.to_string(),
             )));
         }
 
-        // Discover all source files first
-        let source_files = self.discover_source_files().await?;
-
-        // Group source files by output_name, collecting all paths per output.
-        // The last path (lexicographically) is used as the representative for
-        // schema discovery.  For rotating log files with timestamps in the
-        // filename this picks the newest file, which has the most complete
-        // schema (columns are only ever added over time).
-        let mut sites: HashMap<String, Vec<String>> = HashMap::new();
-        for (source_path, output_name) in source_files {
-            sites.entry(output_name).or_default().push(source_path);
-        }
-
-        // Look for the requested site directory name
-        if let Some(source_paths) = sites.get(name) {
-            // Use the lexicographically last path as the schema representative.
-            // For timestamped filenames (casparwater-2022-*.json, ...-2025-*.json)
-            // this picks the newest file with the most complete schema.
-            let representative_path = source_paths.iter().max().unwrap_or(&source_paths[0]);
-
-            // Get the source node for this site (any representative file works)
-            let source_node = self.get_source_node_by_path(representative_path).await?;
-
-            // Build the pattern URL.  When multiple source files map to the
-            // same output name, use the original in_pattern glob so that
-            // SqlDerivedFile expands and UNIONs all matching files.  When
-            // there is a 1:1 mapping, use the concrete source URL.
-            let pattern_url = if source_paths.len() > 1 {
-                self.config.in_pattern.to_string()
-            } else {
-                let scheme = self.config.in_pattern.full_scheme();
-                if representative_path.starts_with('/') {
-                    format!("{}://{}", scheme, representative_path)
-                } else {
-                    format!("{}:///{}", scheme, representative_path)
-                }
-            };
-
-            // Create the site directory using shared helper
-            let node_ref = self.create_site_directory_node(
-                name.to_string(),
-                representative_path.clone(),
-                source_node,
-                pattern_url,
-            );
-
-            return Ok(Some(node_ref));
-        }
-
-        Ok(None)
+        let sites = self.captured_sites().await?;
+        let Some(files) = sites.get(name) else {
+            return Ok(None);
+        };
+        let files = files
+            .as_ref()
+            .map_err(|message| tinyfs::Error::Other(message.clone()))?;
+        Ok(files
+            .first()
+            .map(|file| self.create_site_directory_node(name.to_owned(), file.node.clone())))
     }
 
     async fn insert(&mut self, _name: String, _id: Node) -> TinyFSResult<()> {
@@ -3799,41 +3849,21 @@ impl Directory for TemporalReduceDirectory {
     ) -> TinyFSResult<Pin<Box<dyn Stream<Item = TinyFSResult<tinyfs::DirectoryEntry>> + Send>>>
     {
         if !self.config.out_pattern.contains('$') {
-            let node = self
-                .get(&self.config.out_pattern)
-                .await?
-                .expect("literal temporal-reduce output must resolve");
             let entry = tinyfs::DirectoryEntry::new(
                 self.config.out_pattern.clone(),
-                node.id.node_id(),
+                self.site_directory_id(&self.config.out_pattern).node_id(),
                 EntryType::DirectoryDynamic,
                 0,
             );
             return Ok(Box::pin(stream::iter(vec![Ok(entry)])));
         }
 
-        // Discover all source files - fail fast on error
-        let source_files = self.discover_source_files().await?;
-
-        // Group source files by output_name, collecting all paths per output
-        let mut sites: HashMap<String, Vec<String>> = HashMap::new();
-        for (source_path, output_name) in source_files {
-            sites.entry(output_name).or_default().push(source_path);
-        }
-
-        // Create DirectoryEntry for each unique output_name (site)
+        let sites = self.captured_sites().await?;
         let mut entries = Vec::new();
-        for (site_name, _source_path) in sites {
-            // Get the actual node to extract its real node_id - fail fast on error
-            let node = self.get(&site_name).await?.ok_or_else(|| {
-                tinyfs::Error::Other(format!(
-                    "Failed to create temporal-reduce site '{}'",
-                    site_name
-                ))
-            })?;
+        for site_name in sites.keys() {
             let dir_entry = tinyfs::DirectoryEntry::new(
                 site_name.clone(),
-                node.id.node_id(),
+                self.site_directory_id(site_name).node_id(),
                 EntryType::DirectoryDynamic,
                 0,
             );
@@ -3867,6 +3897,7 @@ pub struct TemporalReduceSiteDirectory {
     source_node: Node,
     /// URL to use as the SqlDerived pattern source (may contain glob for multi-file cases).
     pattern_url: String,
+    partition: Option<Arc<CapturedPartition>>,
     config: TemporalReduceConfig,
     context: crate::FactoryContext,
     parsed_resolutions: Vec<(String, Duration)>,
@@ -3888,6 +3919,7 @@ impl TemporalReduceSiteDirectory {
             source_path,
             source_node,
             pattern_url,
+            partition: None,
             config,
             context,
             parsed_resolutions,
@@ -3904,7 +3936,7 @@ impl TemporalReduceSiteDirectory {
         &self,
         duration: Duration,
     ) -> TinyFSResult<tinyfs::FileHandle> {
-        let sql_file = TemporalReduceSqlFile::new(
+        let mut sql_file = TemporalReduceSqlFile::new(
             self.config.clone(),
             duration,
             self.source_node.clone(),
@@ -3912,6 +3944,7 @@ impl TemporalReduceSiteDirectory {
             self.pattern_url.clone(),
             self.context.clone(),
         );
+        sql_file.partition.clone_from(&self.partition);
 
         Ok(tinyfs::FileHandle::new(Arc::new(tokio::sync::Mutex::new(
             Box::new(sql_file),
@@ -4133,34 +4166,35 @@ register_dynamic_factory!(
     validate: validate_temporal_reduce_series_config
 );
 
-/// Content identity of one live source version: its blake3, qualified by node so
-/// two nodes with byte-identical versions stay distinct entries.
-///
-/// A version with no recorded blake3 falls back to node+version, which is
-/// unstable across a collapse and so degrades to "looks changed" -- a rebuild,
-/// never a stale reuse.
-///
-/// The map this feeds is a set, so the key must also be UNIQUE across a single
-/// node's live versions, or two of them collapse into one member and an append
-/// becomes invisible -- `sources == now` would reuse a cache that counted the
-/// payload once while a series read counts it twice. Two facts outside this
-/// module make that safe, and neither is local enough to be obvious:
-///
-///  - For series entry types the stored blake3 is the CUMULATIVE hash over
-///    every version's content, not that version's own bytes, so re-appending
-///    identical bytes still yields a different digest (tlogfs
-///    `extract_blake3_from_outboard`).
-///  - A non-series source with more than one live version is rejected before
-///    this is ever called, since its versions are overlapping re-snapshots.
-///
-/// `test_identical_content_appended_twice_is_not_mistaken_for_no_change` pins
-/// the consequence, so a change to either fact fails a test here rather than
-/// silently freezing the cache.
-fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> String {
-    match &v.blake3 {
-        Some(h) => format!("{}:{}", node_id, h),
-        None => format!("{}:v{}", node_id, v.version),
+/// Prefer the newest filename in this output partition. A rotated OTLP file
+/// containing only proven zero-point versions cannot supply metric columns;
+/// a file with even one older sample-bearing (or unclassified) version can.
+async fn schema_representative(
+    mut files: Vec<tinyfs::NodePath>,
+    scheme: &str,
+    context: &crate::FactoryContext,
+) -> TinyFSResult<Option<tinyfs::NodePath>> {
+    let by_name =
+        |a: &tinyfs::NodePath, b: &tinyfs::NodePath| a.path.as_os_str().cmp(b.path.as_os_str());
+    if scheme != "oteljson" {
+        return Ok(files.into_iter().max_by(by_name));
     }
+
+    files.sort_unstable_by(by_name);
+    while let Some(file) = files.pop() {
+        if file.id().entry_type() != EntryType::FilePhysicalSeries {
+            return Ok(Some(file));
+        }
+        let versions = context
+            .context
+            .persistence
+            .list_file_versions(file.id())
+            .await?;
+        if !crate::format::oteljson::known_empty_series(scheme, &versions) {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
 }
 
 /// Event-time range covered by one source version (epoch microseconds, `max`
@@ -4169,16 +4203,12 @@ fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> 
 /// A version without recorded bounds gets the whole axis. That is not a special
 /// case to test for later: it makes any dirty range containing it unbounded, so
 /// the build falls back to reading everything -- correct, merely not pruned.
-fn source_range(v: &tinyfs::FileVersionInfo) -> crate::partial_aggregate_cache::SourceRange {
-    let md = v.extended_metadata.as_ref();
-    let get = |k: &str| {
-        md.and_then(|m| m.get(k))
-            .and_then(|s| s.parse::<i64>().ok())
-    };
-    match (get("min_event_time"), get("max_event_time")) {
-        (Some(min_us), Some(max_us)) => {
-            crate::partial_aggregate_cache::SourceRange { min_us, max_us }
-        }
+fn source_range(
+    scheme: &str,
+    v: &tinyfs::FileVersionInfo,
+) -> crate::partial_aggregate_cache::SourceRange {
+    match crate::format_cache::version_event_time_range(scheme, v) {
+        Some((min_us, max_us)) => crate::partial_aggregate_cache::SourceRange { min_us, max_us },
         _ => crate::partial_aggregate_cache::SourceRange::UNKNOWN,
     }
 }
@@ -4393,7 +4423,7 @@ fn bounded_source_set(
     scheme: &str,
     source_nodes: &[(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)],
     read_lo_us: Option<i64>,
-) -> crate::version_cache::CachedSet {
+) -> crate::format_cache::FormatCachedSet {
     let bounds = read_lo_us.map_or(tinyfs::SeriesReadBounds::NONE, |lo| {
         tinyfs::SeriesReadBounds::from_event_time_lo(lo)
     });
@@ -4418,7 +4448,7 @@ fn bounded_source_set(
 /// Split out from the call site so the check has a name and a test: the
 /// condition it guards is by construction unreachable in-process, which is
 /// exactly the kind of guard that rots unnoticed.
-fn require_complete_coverage(set: &crate::version_cache::CachedSet) -> TinyFSResult<()> {
+fn require_complete_coverage(set: &crate::format_cache::FormatCachedSet) -> TinyFSResult<()> {
     if set.missing().is_empty() {
         return Ok(());
     }
@@ -4799,6 +4829,245 @@ mod tests {
                 .unwrap()
         );
         assert!(stale.discovered_columns.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn captured_reductions_apply_the_same_parquet_cast_as_sql_patterns() {
+        use crate::factory::test_support::create_parquet_from_batch;
+        let (fs, ctx) = create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        _ = root.create_dir_all("/logs/weather").await.unwrap();
+        for (name, kind, value) in [
+            ("a.raw", EntryType::FilePhysicalVersion, 7.0),
+            ("z.series", EntryType::TablePhysicalSeries, 2.0),
+            ("snapshot.parquet", EntryType::TablePhysicalVersion, 11.0),
+        ] {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "timestamp",
+                    Arc::new(TimestampMillisecondArray::from(vec![1000])) as arrow::array::ArrayRef,
+                ),
+                ("flow", Arc::new(Float64Array::from(vec![value]))),
+            ])
+            .unwrap();
+            _ = create_parquet_from_batch(&fs, &format!("/logs/weather/{name}"), &batch, kind)
+                .await
+                .unwrap();
+        }
+        let mut config = cfg_with_aggs(vec![agg(AggregationType::Sum, &["flow"])]);
+        _ = root.create_dir_all("/logs/notes").await.unwrap();
+        _ = crate::factory::test_support::create_file_with_type(
+            &fs,
+            "/logs/notes/readme.txt",
+            b"raw text".to_vec(),
+            EntryType::FilePhysicalVersion,
+        )
+        .await
+        .unwrap();
+        // Same captures and transaction; only the second URL requests a cast.
+        for (scheme, sum) in [("file", 13.0), ("series", 9.0)] {
+            config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
+            let directory =
+                TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
+                    .unwrap();
+            assert_eq!(
+                directory.get("notes").await.unwrap().is_some(),
+                scheme == "series"
+            );
+            assert_eq!(
+                daily_max_col(&ctx, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [sum]
+            );
+        }
+        let cache = tempfile::tempdir().unwrap();
+        for scheme in ["file", "table"] {
+            config.in_pattern =
+                crate::Url::parse(&format!("{scheme}:///logs/*/*.parquet")).unwrap();
+            for context in [&ctx, &ctx.clone().with_cache_dir(cache.path().into())] {
+                assert_eq!(
+                    daily_max_col(context, config.clone(), "flow.sum")
+                        .await
+                        .unwrap(),
+                    [11.0]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_file_links_preserve_captures_and_reduce_the_target_once() {
+        let (fs, ctx) = create_test_environment().await;
+        let root = fs.root().await.unwrap();
+        append_day_series(&fs, "/station.data", 1).await;
+        for (dir, target) in [("a", "/station.data"), ("b", "../../station.data")] {
+            _ = root.create_dir_all(format!("/logs/{dir}")).await.unwrap();
+            _ = root
+                .create_symlink_path(format!("/logs/{dir}/weather.csv"), target)
+                .await
+                .unwrap();
+        }
+        _ = root
+            .create_symlink_path("/logs/b/broken.csv", "/missing.data")
+            .await
+            .unwrap();
+        let mut config = cfg_with_aggs(vec![agg(AggregationType::Sum, &["temperature"])]);
+        config.in_pattern = crate::Url::parse("csv:///logs/*/*.csv").unwrap();
+        config.out_pattern = "$1".into();
+        let directory =
+            TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
+                .unwrap();
+        let entries = directory.entries().await.unwrap().collect::<Vec<_>>().await;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.as_ref().unwrap().name.as_str())
+                .collect::<Vec<_>>(),
+            ["broken", "weather"]
+        );
+        assert!(
+            matches!(directory.get("broken").await, Err(error) if error.to_string().contains("/logs/b/broken.csv"))
+        );
+        assert_eq!(
+            daily_max_col(&ctx, config, "temperature.sum")
+                .await
+                .unwrap(),
+            [expected_day_sum(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_otel_rotation_preserves_partition_rows_schema_and_cache() {
+        use tokio::io::AsyncWriteExt;
+        let persistence = tinyfs::MemoryPersistence::default();
+        let fs = tinyfs::FS::new(persistence.clone()).await.unwrap();
+        let root = fs.root().await.unwrap();
+        for dir in ["/logs", "/logs/a", "/logs/b"] {
+            _ = root.create_dir_path(dir).await.unwrap();
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let context = |cached| {
+            let session = Arc::new(datafusion::prelude::SessionContext::new());
+            _ = crate::register_tinyfs_object_store(&session, persistence.clone()).unwrap();
+            let ctx = crate::ProviderContext::new(session, Arc::new(persistence.clone()));
+            if cached {
+                ctx.with_cache_dir(cache.path().to_owned())
+            } else {
+                ctx
+            }
+        };
+        async fn append(root: &tinyfs::WD, path: &str, value: Option<f64>) {
+            let mut writer = root
+                .async_writer_path_with_type(path, EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            let line = if let Some(value) = value {
+                serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{
+                    "dataPoints":[{"timeUnixNano":"1000000000","asDouble":value}]
+                }}]}]}]})
+            } else {
+                writer.set_exact_logical_attributes(
+                    crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                        .as_bytes()
+                        .to_vec(),
+                );
+                serde_json::json!({"resourceMetrics":[]})
+            };
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        }
+        async fn read(
+            ctx: &crate::ProviderContext,
+            config: &TemporalReduceConfig,
+            name: &str,
+        ) -> (FileID, Vec<f64>, Option<tinyfs::QueryLineage>) {
+            let dir =
+                TemporalReduceDirectory::new(config.clone(), test_context(ctx, FileID::root()))
+                    .unwrap();
+            let site = dir.get(name).await.unwrap().unwrap();
+            let NodeType::Directory(site) = site.node_type else {
+                panic!("expected site")
+            };
+            let output = site.get("res=1d.series").await.unwrap().unwrap();
+            let NodeType::File(file) = output.node_type else {
+                panic!("expected resolution")
+            };
+            let file = file.get_file().await;
+            let guard = file.lock().await;
+            let query = guard.as_queryable().unwrap();
+            let table = query.as_table_provider(output.id, ctx).await.unwrap();
+            assert!(table.schema().field_with_name("flow.sum").is_ok());
+            let batches = ctx
+                .datafusion_session
+                .read_table(table)
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let rows = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("flow.sum")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            (
+                output.id,
+                rows,
+                query.query_lineage(output.id, ctx).await.unwrap(),
+            )
+        }
+
+        let mut captured = cfg_with_aggs(vec![agg(AggregationType::Sum, &["flow"])]);
+        captured.in_pattern = crate::Url::parse("oteljson:///logs/*/*.json").unwrap();
+        let mut literal = captured.clone();
+        literal.in_pattern = crate::Url::parse("oteljson:///logs/a/*.json").unwrap();
+        literal.out_pattern = "data".to_owned();
+
+        append(&root, "/logs/a/one.json", None).await;
+        append(&root, "/logs/b/one.json", Some(37.0)).await;
+        for cached in [false, true] {
+            assert!(read(&context(cached), &literal, "data").await.1.is_empty());
+        }
+        append(&root, "/logs/a/one.json", Some(2.0)).await;
+        let (id, before, lineage) = read(&context(true), &captured, "a").await;
+        assert_eq!(before, [2.0]);
+        let lineage = lineage.expect("cached OTLP lineage");
+        assert_eq!(
+            lineage
+                .leaves
+                .iter()
+                .filter(|leaf| !leaf.identity.starts_with("recipe:"))
+                .count(),
+            1
+        );
+
+        append(&root, "/logs/a/two.json", None).await;
+        for cached in [false, true] {
+            let ctx = context(cached);
+            let (after_id, rows, after_lineage) = read(&ctx, &captured, "a").await;
+            assert_eq!(after_id, id);
+            assert_eq!(rows, [2.0]);
+            assert_eq!(read(&ctx, &captured, "b").await.1, [37.0]);
+            if cached {
+                assert_eq!(after_lineage.as_ref(), Some(&lineage));
+                assert_eq!(
+                    ctx.get_export_hint(&id).unwrap().change,
+                    tinyfs::ExportChange::Unchanged
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -7851,6 +8120,142 @@ output_aliases:
     }
 
     #[tokio::test]
+    async fn otel_backfill_pivots_within_each_file_before_reducing() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn append(
+            root: &tinyfs::WD,
+            path: &str,
+            day: i64,
+            received_day: Option<i64>,
+            observations: &[(&str, f64)],
+        ) {
+            let mut writer = root
+                .async_writer_path_with_type(path, EntryType::FilePhysicalSeries)
+                .await
+                .unwrap();
+            let line = if observations.is_empty() {
+                writer.set_exact_logical_attributes(
+                    crate::format::oteljson::NO_POINTS_ATTRIBUTES
+                        .as_bytes()
+                        .to_vec(),
+                );
+                serde_json::json!({"resourceMetrics":[]})
+            } else {
+                let us = day * 86_400_000_000;
+                let (field, unit, indexed_us) = match received_day {
+                    Some(d) => ("received_at", "microseconds", d * 86_400_000_000),
+                    None => ("timeUnixNano", "nanoseconds", us),
+                };
+                writer.set_temporal_metadata(indexed_us, indexed_us, field.to_owned());
+                writer.set_exact_logical_attributes(if received_day.is_none() {
+                    crate::format::oteljson::POINT_TIME_ATTRIBUTES
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    crate::format::temporal_log_attributes(field, unit)
+                });
+                let metrics: Vec<_> = observations
+                    .iter()
+                    .map(|(name, value)| {
+                        serde_json::json!({"name":name, "gauge":{"dataPoints":[
+                            {"timeUnixNano":(us * 1000).to_string(), "asDouble":value}
+                        ]}})
+                    })
+                    .collect();
+                serde_json::json!({"resourceMetrics":[{"scopeMetrics":[{"metrics":metrics}]}]})
+            };
+            writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        }
+
+        let persistence = tinyfs::MemoryPersistence::default();
+        let fs = Arc::new(tinyfs::FS::new(persistence.clone()).await.unwrap());
+        let root = fs.root().await.unwrap();
+        _ = root.create_dir_path("/ingest").await.unwrap();
+        let a = "/ingest/a.json";
+        let b = "/ingest/b.json";
+        // a's first chunk has recorded bounds on a different axis. Pruning it
+        // by received_at would silently discard its sparse metric on backfill.
+        append(
+            &root,
+            a,
+            2,
+            Some(0),
+            &[("temperature", 5.), ("scope.keep", 4.)],
+        )
+        .await;
+        for (day, value) in [(1, 1.), (2, 100.), (3, 7.)] {
+            append(
+                &root,
+                b,
+                day,
+                None,
+                &[("temperature", value), ("scope.keep", 1.)],
+            )
+            .await;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let ctx = || reduce_ctx(&persistence, cache.path());
+        let mut config = lateness_config(Some("0s"));
+        config.in_pattern = crate::Url::parse("oteljson:///ingest/*.json").unwrap();
+        config.aggregations = vec![agg(AggregationType::Sum, &["temperature", "scope.keep"])];
+        assert_eq!(
+            daily_max_col(&ctx(), config.clone(), "temperature.sum")
+                .await
+                .unwrap(),
+            [1., 105., 7.]
+        );
+
+        // A sparse correction to the already-sealed middle day. It overwrites
+        // only a's temperature; both the other metric and file b must survive.
+        append(&root, a, 2, None, &[]).await;
+        append(
+            &root,
+            a,
+            2,
+            None,
+            &[("temperature", 2.), ("__wt_order", 9.)],
+        )
+        .await;
+        assert_eq!(
+            daily_max_col(&ctx(), config.clone(), "temperature.sum")
+                .await
+                .unwrap(),
+            [1., 102., 7.]
+        );
+        assert_eq!(
+            daily_max_col(&ctx(), config, "scope.keep.sum")
+                .await
+                .unwrap(),
+            [1., 5., 1.]
+        );
+
+        let session = datafusion::prelude::SessionContext::new();
+        let mut reads = Vec::new();
+        for provider in [
+            crate::Provider::new(fs.clone()),
+            crate::Provider::with_context(fs, Arc::new(ctx())),
+        ] {
+            let table = provider
+                .create_provider_for_url("oteljson:///ingest/a.json", &session)
+                .await
+                .unwrap();
+            let schema = table.schema();
+            let batches = session.read_table(table).unwrap().collect().await.unwrap();
+            reads.push(arrow::compute::concat_batches(&schema, &batches).unwrap());
+        }
+        assert_eq!(reads[0].num_rows(), 1);
+        assert_eq!(
+            reads[0], reads[1],
+            "the cache must match the byte-stream pivot, including sparse metrics"
+        );
+    }
+
+    #[tokio::test]
     async fn bounded_builtin_glob_preserves_columns_from_pruned_versions() {
         use arrow::array::{ArrayRef, Int64Array};
         use arrow::datatypes::{DataType, Field, Schema};
@@ -7917,25 +8322,8 @@ output_aliases:
         assert_eq!(batch.column(1).null_count(), 2);
     }
 
-    /// Guards the invariant the freshness key rests on: a set of content
-    /// digests is only a sound identity for the live version set if two live
-    /// versions can never share a digest.
-    ///
-    /// `sources` is a `BTreeMap` keyed on blake3, so a genuine duplicate would
-    /// collapse into one member and the append would look like no change at all
-    /// -- `sources == now` → reuse → the cache keeps serving the single-copy
-    /// answer while a direct read of the series counts both. That cannot happen
-    /// today for the two reasons spelled out at `source_version_key`: a series
-    /// stores the CUMULATIVE hash, which strictly changes on every append, and
-    /// a non-series source with more than one live version is rejected outright.
-    ///
-    /// Both reasons live far from this cache -- one in tlogfs's outboard, one in
-    /// a guard several hundred lines up -- so this pins the consequence. Append
-    /// the same bytes twice: two live versions, identical payload, and the sum
-    /// must double. Max would hide it entirely (`max(x, x) == x`); only an
-    /// additive statistic can tell. If someone ever makes the stored hash
-    /// per-version content rather than cumulative, this fails instead of the
-    /// rollup silently freezing.
+    /// Two live appends must contribute twice, regardless of whether the
+    /// backend reports a per-chunk or cumulative hash.
     #[tokio::test]
     async fn test_identical_content_appended_twice_is_not_mistaken_for_no_change() {
         let _ = env_logger::try_init();

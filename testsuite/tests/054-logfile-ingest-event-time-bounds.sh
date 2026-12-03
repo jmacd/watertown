@@ -50,7 +50,7 @@ awk 'BEGIN {
 }' > /tmp/054-next.jsonl
 
 cat > /tmp/054-reduce.yaml << 'YAML'
-in_pattern: "oteljson:///ingest/well.json"
+in_pattern: "oteljson:///ingest/well*.json"
 out_pattern: "data"
 time_column: "timestamp"
 resolutions: ["1h"]
@@ -108,7 +108,7 @@ survivors() {
 
 # ---- Arm A: bounds recorded (the fix) --------------------------------------
 cat > /tmp/054-ingest-bounded.yaml << 'EOF'
-archived_pattern: /var/log/well/well.json.*
+archived_pattern: /var/log/well/well-*.json
 active_pattern: /var/log/well/well.json
 pond_path: /ingest
 timestamp_field: timeUnixNano
@@ -155,6 +155,82 @@ MAX_SEEN=$(manifests "$POND" | grep -oE '"max_us":[[:space:]]*-?[0-9]+' \
     | grep -oE '\-?[0-9]+$' | sort -n | tail -1)
 
 SEG_FIXED_BEFORE=$(seg_digests "$POND")
+
+# A zero-point append advances the raw cursor, but changes no OTLP buckets.
+# Compare actual aggregate files, not just their (possibly recomputed) values.
+rollup_files() {
+    find "$POND/cache" -type f \( -name 'seg-*.parquet' -o -name hot.parquet \) \
+        -printf '%p %i %T@\n' | sort
+}
+rollup_files > /tmp/054-rollup-before
+check "test -s /tmp/054-rollup-before" "the warm rollup has output files"
+otel_sidecars() {
+    find "$POND/cache" -type f -path '*/oteljson_*/*.parquet' | sort
+}
+otel_sidecars > /tmp/054-sidecars-before
+check "test -s /tmp/054-sidecars-before" "sample-bearing OTLP versions have cached Parquets"
+
+# Before rotation, well.json is the only file series in /ingest. Count its
+# stored versions, including zero-byte writes that would evade a byte comparison.
+well_versions() (
+    set -o pipefail
+    pond show --mode detailed | awk '
+        $1 == "Partition" { in_ingest = ($NF == "/ingest:") }
+        in_ingest && / file:physical:series v[0-9]+ / { versions++ }
+        END {
+            if (!versions) { print "No stored well.json versions found" > "/dev/stderr"; exit 1 }
+            print versions
+        }'
+)
+VERSIONS_BEFORE=$(well_versions)
+printf '%s\n' '{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}' \
+    >> /var/log/well/well.json
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json > /tmp/054-with-empty.json
+check "cmp /tmp/054-with-empty.json /var/log/well/well.json" \
+    "the first ingest stores the empty-only append byte-for-byte"
+VERSIONS_FIRST=$(well_versions)
+check '[ "$VERSIONS_FIRST" -eq "$((VERSIONS_BEFORE + 1))" ]' \
+    "the first ingest commits exactly one new well.json version"
+
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json > /tmp/054-after-idle.json
+check "cmp /tmp/054-with-empty.json /tmp/054-after-idle.json" \
+    "an idle retry leaves the archived bytes unchanged"
+VERSIONS_IDLE=$(well_versions)
+check '[ "$VERSIONS_IDLE" -eq "$VERSIONS_FIRST" ]' \
+    "an idle retry does not create another well.json version"
+pond cat jsonlogs:///ingest/well.json --format=table --sql 'SELECT COUNT(*) AS n FROM source' \
+    > /tmp/054-raw-rows
+check "grep -qE '^\| *49 *\|' /tmp/054-raw-rows" "jsonlogs still sees the empty envelope as a row"
+pond cat /reduced/data/res=1h.series --format=table \
+    --sql 'SELECT CAST(SUM("well_depth_value.count") AS BIGINT) AS n FROM source' \
+    > /tmp/054-after-empty
+check "grep -qE '^\| *48 *\|' /tmp/054-after-empty" "the empty append contributes no metric points"
+rollup_files > /tmp/054-rollup-after
+check "cmp /tmp/054-rollup-before /tmp/054-rollup-after" "no hot or sealed buckets were rewritten"
+
+# Like septicstation*.json in production, the active name sorts after dated
+# archives. Query the warm rollup before the new active file has any readings.
+mv /var/log/well/well.json /var/log/well/well-2026-07-17.json
+printf '%s\n' '{"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}' \
+    > /var/log/well/well.json
+pond run /system/run/10-well >/dev/null
+pond cat /reduced/data/res=1h.series --format=table \
+    --sql 'SELECT CAST(SUM("well_depth_value.count") AS BIGINT) AS n FROM source' \
+    > /tmp/054-after-rotation
+check "cmp /tmp/054-after-empty /tmp/054-after-rotation" \
+    "the archive still supplies the metric column and its 48 readings after rotation"
+rollup_files > /tmp/054-rollup-rotated
+check "cmp /tmp/054-rollup-before /tmp/054-rollup-rotated" \
+    "the empty-only replacement file leaves the warm aggregate files unchanged"
+pond cat oteljson:///ingest/well.json --format=table --sql 'SELECT COUNT(timestamp) AS n FROM source' \
+    > /tmp/054-empty-active-metrics
+check "grep -qE '^\| *0 *\|' /tmp/054-empty-active-metrics" \
+    "the new empty-only OTLP file exposes a queryable timestamp column"
+otel_sidecars > /tmp/054-sidecars-rotated
+check "cmp /tmp/054-sidecars-before /tmp/054-sidecars-rotated" \
+    "neither the empty append nor the empty replacement file creates an OTLP sidecar"
 
 # The incremental append.
 cat /tmp/054-next.jsonl >> /var/log/well/well.json

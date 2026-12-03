@@ -124,6 +124,24 @@ UNBOUNDED_FULL=$(count_unbounded "$POND")
 check "[ '$UNBOUNDED_FULL' -eq 0 ]" \
   "still no unbounded version after the append (found $UNBOUNDED_FULL sentinels)"
 
+# Rotation before the next tick: the missed tail has zero-point envelopes and
+# a corrupt line, including an envelope with no terminating newline.
+empty='{"resourceMetrics":[{"resource":{},"scopeMetrics":[{"scope":{"name":"modbus"}}]}]}'
+printf '%s\nnot-json\n%s' "$empty" "$empty" >> /var/log/torn/well.json
+mv /var/log/torn/well.json /var/log/torn/well.json.1
+printf '%s\n' "$empty" > /var/log/torn/well.json
+RUST_LOG=warn pond run /system/run/10-well > /tmp/056-rotation-log 2>&1
+check_contains /tmp/056-rotation-log \
+  "rotation reports the skipped corrupt line" 'skipped 1 unparseable JSON line'
+pond cat /ingest/well.json.1 > /tmp/056-rotated
+pond cat /ingest/well.json > /tmp/056-empty-active
+check "cmp /tmp/056-rotated /var/log/torn/well.json.1" "rotation preserves the empty envelopes and corrupt bytes"
+check "cmp /tmp/056-empty-active /var/log/torn/well.json" "even a new empty-only log advances immediately"
+record 1784084400 >> /var/log/torn/well.json
+pond run /system/run/10-well >/dev/null
+pond cat /ingest/well.json > /tmp/056-resumed
+check "cmp /tmp/056-resumed /var/log/torn/well.json" "subsequent readings resume at the exact offset"
+
 # ---- A field that does not match the data must fail loudly -----------------
 echo ""
 echo "--- A mismatched timestamp_field fails the run ---"
@@ -186,5 +204,19 @@ check "diff -q /tmp/056-opaque.txt /var/log/opaque/blob.log" \
 check_contains /tmp/056-opaque-log.txt \
   "storing null bounds without an extractor is logged, not silent" \
   'null event-time bounds'
+
+# An exporter extension is ignored by the OTLP decoder. It must not bypass
+# timestamp validation for a real point next to a correctly timed sibling.
+cat >> /var/log/torn/well.json <<'EOF'
+{"producer":"station","resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"well","gauge":{"dataPoints":[{"timeUnixNano":"1784088000000000000","asDouble":1},{"asDouble":7}]}}]}]}]}
+EOF
+RUN_RC=0
+pond run /system/run/10-well > /tmp/056-untimed-point-log 2>&1 || RUN_RC=$?
+check "[ '$RUN_RC' -ne 0 ]" "an untimed OTLP point rejects the append even with an extra root field"
+check_contains /tmp/056-untimed-point-log \
+  "the diagnostic identifies the offending record in the active file" \
+  "byte offset $(wc -c < /tmp/056-resumed | tr -d ' ')"
+pond cat /ingest/well.json > /tmp/056-after-rejection
+check "cmp /tmp/056-resumed /tmp/056-after-rejection" "a rejected point does not advance the stored bytes"
 
 check_finish
