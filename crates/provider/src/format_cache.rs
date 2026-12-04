@@ -516,7 +516,9 @@ fn sidecar_error(path: &Path, error: impl std::fmt::Display) -> crate::Error {
 }
 
 async fn open_sidecar(path: &Path) -> Result<ParquetRecordBatchStreamBuilder<tokio::fs::File>> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| sidecar_error(path, error))?;
     ParquetRecordBatchStreamBuilder::new(file)
         .await
         .map_err(|error| sidecar_error(path, error))
