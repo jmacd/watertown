@@ -13,14 +13,21 @@
 //!   so there is nothing to invalidate.
 //! - Incremental: only uncached versions are parsed; cached versions are free.
 //! - Throwaway: `rm -rf {POND}/cache/` is always safe.
-//! - Scans selected Parquets directly, except where OTLP chunks of the same
-//!   file can contribute observations at the same timestamp.
+//! - Scans selected Parquets directly. Where chunks of one OTLP file observe
+//!   the same timestamp, their rows merge into one, as the byte stream's pivot
+//!   does. Footer statistics and the timestamp column locate those rows, and
+//!   the scan keeps a constant number of partitions however many chunks exist.
 
+use arrow::array::{Array, ArrayRef, Float64Array, TimestampNanosecondArray};
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
-use datafusion::dataframe::DataFrame;
 use datafusion::execution::context::SessionContext;
-use datafusion::logical_expr::{LogicalPlan, Union};
+use futures::{StreamExt, TryStreamExt};
+use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
+use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::statistics::Statistics;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tinyfs::FileVersionInfo;
@@ -226,16 +233,16 @@ pub async fn listing_table_from_cache_bounded(
     set.table_provider().await
 }
 
-/// A format scan preserves file boundaries until overlapping OTLP chunks have
-/// been pivoted. Other formats, and OTLP chunks with disjoint times, are
-/// ordinary concatenations and share a single listing scan.
+/// A format scan over explicit sidecars. Rows concatenate, except that the
+/// rows of one OTLP file's chunks at a shared timestamp merge into one row.
 #[derive(Debug, Clone)]
 pub struct FormatCachedSet {
     sidecars: CachedSet,
     otel: bool,
     ambiguous_node: Option<tinyfs::NodeID>,
-    /// Each group indexes sidecars from ONE file, in byte-stream order.
-    overlaps: Vec<Vec<usize>>,
+    /// The sidecars of each OTLP file with several retained chunks, in
+    /// byte-stream order.
+    chunked_files: Vec<Vec<usize>>,
 }
 
 impl FormatCachedSet {
@@ -244,7 +251,7 @@ impl FormatCachedSet {
             sidecars: CachedSet::empty(),
             otel: scheme == "oteljson",
             ambiguous_node: None,
-            overlaps: Vec::new(),
+            chunked_files: Vec::new(),
         }
     }
 
@@ -269,43 +276,23 @@ impl FormatCachedSet {
             return;
         }
         let offset = self.files().len();
-        let mut intervals = Vec::new();
+        let mut order = Vec::new();
         let set = node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
             if !self.otel {
                 return bounds.retains(version_max_event_time(v), v.version as i64);
             }
-            let range = version_event_time_range(scheme, v);
-            if !retains_otel_chunk(bounds, v, range) {
-                return false;
+            let retained = retains_otel_chunk(bounds, v, version_event_time_range(scheme, v));
+            if retained {
+                order.push(otel_chunk_order(v));
             }
-            if live.len() > 1 {
-                let seq = otel_chunk_order(v);
-                let (lo, hi) = range.unwrap_or((i64::MIN, i64::MAX));
-                intervals.push((lo, hi, seq, offset + intervals.len()));
-            }
-            true
+            retained
         });
-        if intervals.len() > 1 && set.missing().is_empty() {
-            intervals.sort_unstable();
-            let mut remaining = intervals.as_mut_slice();
-            while let Some(&(_, mut hi, _, _)) = remaining.first() {
-                // Closed intervals: equality at a chunk boundary is precisely
-                // the case where a raw UNION can double-count a timestamp.
-                let mut end = 1;
-                while let Some(&(lo, next_hi, _, _)) = remaining.get(end)
-                    && lo <= hi
-                {
-                    hi = hi.max(next_hi);
-                    end += 1;
-                }
-                let (group, rest) = remaining.split_at_mut(end);
-                if group.len() > 1 {
-                    group.sort_unstable_by_key(|&(_, _, seq, i)| (seq, i));
-                    self.overlaps
-                        .push(group.iter().map(|&(_, _, _, i)| i).collect());
-                }
-                remaining = rest;
-            }
+        // A missing sidecar fails the read before these indexes are used.
+        if order.len() > 1 && set.missing().is_empty() {
+            let mut chunks: Vec<_> = order.into_iter().zip(offset..).collect();
+            chunks.sort_unstable();
+            self.chunked_files
+                .push(chunks.into_iter().map(|(_, i)| i).collect());
         }
         self.sidecars.extend(set);
     }
@@ -332,10 +319,8 @@ impl FormatCachedSet {
     }
 
     pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
-        use datafusion::common::Column;
-        use datafusion::functions_aggregate::first_last::last_value_udaf;
-        use datafusion::logical_expr::{ExprFunctionExt, expr::NullTreatment};
         use datafusion::prelude::{col, lit};
+        use datafusion::scalar::ScalarValue;
 
         if let Some(node) = self.ambiguous_node {
             return Err(crate::Error::Arrow(format!(
@@ -361,58 +346,305 @@ impl FormatCachedSet {
         metrics.sort_unstable();
         let schema = crate::format::oteljson::create_arrow_schema(&metrics);
         let all = 0..self.files().len();
-        if self.overlaps.is_empty() {
+        let shared = self.shared_observations().await?;
+        if shared.times.is_empty() {
             return self.sidecars.scan_members(schema, all);
         }
+        // Operators above a union run once per input partition, and each
+        // spillable one receives an equal share of the memory pool, so the
+        // width of this plan must stay constant as chunks accumulate.
+        let merged = self.merge_shared(&schema, &metrics, &shared).await?;
         let ctx = SessionContext::new();
-        let mut order = "__wt_order".to_owned();
-        while schema.field_with_name(&order).is_ok() {
-            order.push('_');
-        }
-        let aggs = metrics
+        let times = shared
+            .times
             .iter()
-            .map(|metric| {
-                Ok(last_value_udaf()
-                    .call(vec![col(Column::from_name(metric))])
-                    .order_by(vec![col(Column::from_name(&order)).sort(true, true)])
-                    .null_treatment(NullTreatment::IgnoreNulls)
-                    .build()?
-                    .alias(metric))
-            })
-            .collect::<datafusion::common::Result<Vec<_>>>()?;
-
-        let mut pivoted = vec![false; self.files().len()];
-        let mut outputs = Vec::new();
-        for group in &self.overlaps {
-            let mut versions = Vec::with_capacity(group.len());
-            for (seq, &i) in group.iter().enumerate() {
-                pivoted[i] = true;
-                let scan = self.sidecars.scan_members(schema.clone(), [i])?;
-                let tagged = ctx.read_table(scan)?.with_column(&order, lit(seq as u64))?;
-                versions.push(Arc::new(tagged.into_unoptimized_plan()));
-            }
-            let rows =
-                union_plans(&ctx, versions)?.aggregate(vec![col("timestamp")], aggs.clone())?;
-            outputs.push(Arc::new(rows.into_unoptimized_plan()));
-        }
-        if pivoted.contains(&false) {
+            .map(|&t| lit(ScalarValue::TimestampNanosecond(Some(t), None)))
+            .collect();
+        let holders = self
+            .sidecars
+            .scan_members(schema.clone(), shared.files.iter().copied())?;
+        let mut rows = ctx
+            .read_table(holders)?
+            .filter(col("timestamp").in_list(times, true))?
+            .union(ctx.read_batch(merged)?)?;
+        if shared.files.len() < self.files().len() {
             let plain = self
                 .sidecars
-                .scan_members(schema, all.filter(|&i| !pivoted[i]))?;
-            outputs.push(Arc::new(ctx.read_table(plain)?.into_unoptimized_plan()));
+                .scan_members(schema, all.filter(|i| !shared.files.contains(i)))?;
+            rows = rows.union(ctx.read_table(plain)?)?;
         }
-        Ok(union_plans(&ctx, outputs)?.into_view())
+        Ok(rows.into_view())
+    }
+
+    /// The timestamps that two chunks of one OTLP file both observe, and the
+    /// sidecars with a row at any of them.
+    ///
+    /// Footer statistics give each chunk's time range. Only the timestamp
+    /// column of row groups where ranges of one file overlap is read.
+    async fn shared_observations(&self) -> Result<SharedObservations> {
+        let mut shared = SharedObservations::default();
+        for chunks in &self.chunked_files {
+            let ranges: Vec<_> = futures::stream::iter(chunks.iter().copied())
+                .map(|i| sidecar_time_range(&self.files()[i]))
+                .buffered(SIDECAR_READS)
+                .try_collect()
+                .await?;
+            let overlaps = overlapping_times(&ranges);
+            if overlaps.is_empty() {
+                continue;
+            }
+            let overlaps = &overlaps;
+            let times: Vec<_> = futures::stream::iter(chunks.iter().copied().zip(ranges))
+                .map(|(i, range)| async move {
+                    let path = &self.files()[i];
+                    if !range.is_some_and(|(lo, hi)| intersects(overlaps, lo, hi)) {
+                        return Ok(Vec::new());
+                    }
+                    let mut times = Vec::new();
+                    for batch in
+                        read_sidecar(path, true, |lo, hi| intersects(overlaps, lo, hi)).await?
+                    {
+                        times.extend(
+                            sidecar_times(path, &batch)?
+                                .iter()
+                                .flatten()
+                                .filter(|&t| intersects(overlaps, t, t)),
+                        );
+                    }
+                    Ok::<_, crate::Error>(times)
+                })
+                .buffered(SIDECAR_READS)
+                .try_collect()
+                .await?;
+            let mut first = HashMap::new();
+            for (&file, times) in chunks.iter().zip(times) {
+                for time in times {
+                    let owner = *first.entry(time).or_insert(file);
+                    if owner != file {
+                        _ = shared.times.insert(time);
+                        _ = shared.files.insert(owner);
+                        _ = shared.files.insert(file);
+                    }
+                }
+            }
+        }
+        Ok(shared)
+    }
+
+    /// One row per OTLP file and shared timestamp, holding each metric's last
+    /// non-null value in byte-stream order, as the byte stream's pivot does.
+    ///
+    /// A sidecar holding a shared timestamp of another file contributes its
+    /// row at that timestamp unchanged, since the scan of its other rows
+    /// filters every shared timestamp.
+    async fn merge_shared(
+        &self,
+        schema: &SchemaRef,
+        metrics: &[String],
+        shared: &SharedObservations,
+    ) -> Result<RecordBatch> {
+        let mut rows: BTreeMap<(usize, i64), Vec<Option<f64>>> = BTreeMap::new();
+        let wanted = |lo: i64, hi: i64| shared.times.range(lo..=hi).next().is_some();
+        for (file, chunks) in self.chunked_files.iter().enumerate() {
+            for i in chunks.iter().copied().filter(|i| shared.files.contains(i)) {
+                let path = &self.files()[i];
+                for batch in read_sidecar(path, false, wanted).await? {
+                    let times = sidecar_times(path, &batch)?;
+                    let values = metrics
+                        .iter()
+                        .map(|metric| {
+                            batch
+                                .column_by_name(metric)
+                                .map(|column| {
+                                    column.as_any().downcast_ref::<Float64Array>().ok_or_else(
+                                        || {
+                                            sidecar_error(
+                                                path,
+                                                format!("'{metric}' is not Float64"),
+                                            )
+                                        },
+                                    )
+                                })
+                                .transpose()
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    for (row, time) in times.iter().enumerate() {
+                        let Some(time) = time.filter(|t| shared.times.contains(t)) else {
+                            continue;
+                        };
+                        let merged = rows
+                            .entry((file, time))
+                            .or_insert_with(|| vec![None; metrics.len()]);
+                        for (slot, column) in merged.iter_mut().zip(&values) {
+                            if let Some(column) = column
+                                && column.is_valid(row)
+                            {
+                                *slot = Some(column.value(row));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(
+            TimestampNanosecondArray::from_iter_values(rows.keys().map(|&(_, time)| time)),
+        )];
+        for m in 0..metrics.len() {
+            columns.push(Arc::new(
+                rows.values().map(|row| row[m]).collect::<Float64Array>(),
+            ));
+        }
+        RecordBatch::try_new(schema.clone(), columns)
+            .map_err(|error| crate::Error::Arrow(error.to_string()))
     }
 }
 
-/// Keep plans flat even for a historical file with many untimed chunks.
-fn union_plans(ctx: &SessionContext, mut inputs: Vec<Arc<LogicalPlan>>) -> Result<DataFrame> {
-    let plan = if inputs.len() == 1 {
-        Arc::unwrap_or_clone(inputs.pop().expect("one input"))
-    } else {
-        LogicalPlan::Union(Union::try_new(inputs)?)
+/// Concurrent reads of one OTLP file's sidecars.
+const SIDECAR_READS: usize = 16;
+
+#[derive(Default)]
+struct SharedObservations {
+    times: BTreeSet<i64>,
+    files: BTreeSet<usize>,
+}
+
+fn sidecar_error(path: &Path, error: impl std::fmt::Display) -> crate::Error {
+    crate::Error::Arrow(format!(
+        "Failed to read OTLP sidecar '{}': {error}",
+        path.display()
+    ))
+}
+
+async fn open_sidecar(path: &Path) -> Result<ParquetRecordBatchStreamBuilder<tokio::fs::File>> {
+    let file = tokio::fs::File::open(path).await?;
+    ParquetRecordBatchStreamBuilder::new(file)
+        .await
+        .map_err(|error| sidecar_error(path, error))
+}
+
+/// The timestamp column's leaf index, and each row group's timestamp range;
+/// `None` marks a row group without rows.
+fn row_group_times(
+    path: &Path,
+    builder: &ParquetRecordBatchStreamBuilder<tokio::fs::File>,
+) -> Result<(usize, Vec<Option<(i64, i64)>>)> {
+    let leaf = builder
+        .parquet_schema()
+        .columns()
+        .iter()
+        .position(|column| column.path().parts() == ["timestamp"])
+        .ok_or_else(|| sidecar_error(path, "no timestamp column"))?;
+    let ranges = builder
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|row_group| row_group_range(path, row_group, leaf))
+        .collect::<Result<_>>()?;
+    Ok((leaf, ranges))
+}
+
+fn row_group_range(
+    path: &Path,
+    row_group: &RowGroupMetaData,
+    leaf: usize,
+) -> Result<Option<(i64, i64)>> {
+    if row_group.num_rows() == 0 {
+        return Ok(None);
+    }
+    let range = match row_group.column(leaf).statistics() {
+        Some(Statistics::Int64(stats)) => stats.min_opt().copied().zip(stats.max_opt().copied()),
+        Some(stats) => {
+            return Err(sidecar_error(
+                path,
+                format!("timestamp statistics are {}", stats.physical_type()),
+            ));
+        }
+        None => None,
     };
-    Ok(DataFrame::new(ctx.state(), plan))
+    match range {
+        Some((lo, hi)) if lo > hi => Err(sidecar_error(
+            path,
+            format!("timestamp statistics run backwards, {lo} > {hi}"),
+        )),
+        Some(range) => Ok(Some(range)),
+        // Absent statistics are unknown and select the whole row group.
+        None => Ok(Some((i64::MIN, i64::MAX))),
+    }
+}
+
+/// A sidecar's timestamp range, or `None` when it has no rows.
+async fn sidecar_time_range(path: &Path) -> Result<Option<(i64, i64)>> {
+    let (_, ranges) = row_group_times(path, &open_sidecar(path).await?)?;
+    Ok(ranges
+        .into_iter()
+        .flatten()
+        .reduce(|(lo, hi), (l, h)| (lo.min(l), hi.max(h))))
+}
+
+/// The row groups whose timestamp ranges satisfy `wanted`, with only the
+/// timestamp column when `times_only`.
+async fn read_sidecar(
+    path: &Path,
+    times_only: bool,
+    wanted: impl Fn(i64, i64) -> bool,
+) -> Result<Vec<RecordBatch>> {
+    let builder = open_sidecar(path).await?;
+    let (leaf, ranges) = row_group_times(path, &builder)?;
+    let row_groups: Vec<_> = ranges
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, range)| range.filter(|&(lo, hi)| wanted(lo, hi)).map(|_| i))
+        .collect();
+    if row_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut builder = builder.with_row_groups(row_groups);
+    if times_only {
+        let mask = ProjectionMask::leaves(builder.parquet_schema(), [leaf]);
+        builder = builder.with_projection(mask);
+    }
+    builder
+        .build()
+        .map_err(|error| sidecar_error(path, error))?
+        .try_collect()
+        .await
+        .map_err(|error| sidecar_error(path, error))
+}
+
+fn sidecar_times<'a>(path: &Path, batch: &'a RecordBatch) -> Result<&'a TimestampNanosecondArray> {
+    batch
+        .column_by_name("timestamp")
+        .and_then(|column| column.as_any().downcast_ref())
+        .ok_or_else(|| sidecar_error(path, "expected a nanosecond timestamp column"))
+}
+
+/// The times inside at least two of `ranges`, as sorted, disjoint, closed
+/// intervals.
+fn overlapping_times(ranges: &[Option<(i64, i64)>]) -> Vec<(i64, i64)> {
+    let mut sorted: Vec<_> = ranges.iter().flatten().copied().collect();
+    sorted.sort_unstable();
+    let mut overlaps: Vec<(i64, i64)> = Vec::new();
+    let mut reach: Option<i64> = None;
+    for (lo, hi) in sorted {
+        // [lo, min(hi, reach)] lies inside this range and an earlier one.
+        if let Some(r) = reach
+            && lo <= r
+        {
+            let end = hi.min(r);
+            match overlaps.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(end),
+                _ => overlaps.push((lo, end)),
+            }
+        }
+        reach = Some(reach.map_or(hi, |r| r.max(hi)));
+    }
+    overlaps
+}
+
+/// Whether `[lo, hi]` meets one of the sorted, disjoint `intervals`.
+fn intersects(intervals: &[(i64, i64)], lo: i64, hi: i64) -> bool {
+    let next = intervals.partition_point(|&(_, end)| end < lo);
+    intervals.get(next).is_some_and(|&(start, _)| start <= hi)
 }
 
 /// The cached Parquets of the live versions of EVERY node matched by a glob,
@@ -509,7 +741,7 @@ mod tests {
     /// A series version stamped with a recorded `max_event_time` (epoch µs),
     /// as `list_file_versions` exposes for `FilePhysicalSeries` files.
     fn test_series_version(version: u64, blake3: &str, max_event_time: i64) -> FileVersionInfo {
-        let mut meta = std::collections::HashMap::new();
+        let mut meta = HashMap::new();
         let _ = meta.insert("max_event_time".to_string(), max_event_time.to_string());
         FileVersionInfo {
             version,
@@ -584,6 +816,197 @@ mod tests {
                 .value(0),
             2.
         );
+    }
+
+    type OtelRow = (i64, Option<f64>, Option<f64>);
+
+    fn sorted(mut rows: Vec<OtelRow>) -> Vec<OtelRow> {
+        rows.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        rows
+    }
+
+    /// Caches one OTLP chunk holding the listed metrics.
+    async fn cache_otel_chunk(
+        cache: &Path,
+        node: &tinyfs::NodeID,
+        version: &FileVersionInfo,
+        times: &[i64],
+        metrics: &[(&str, &[Option<f64>])],
+    ) {
+        let names: Vec<_> = metrics.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let schema = crate::format::oteljson::create_arrow_schema(&names);
+        let mut columns: Vec<ArrayRef> =
+            vec![Arc::new(TimestampNanosecondArray::from(times.to_vec()))];
+        for (_, values) in metrics {
+            columns.push(Arc::new(Float64Array::from(values.to_vec())));
+        }
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        _ = cache_write_version(
+            cache,
+            "oteljson",
+            node,
+            version,
+            schema,
+            Box::pin(futures::stream::iter([Ok(batch)])),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `count` chunks of one file whose time ranges each overlap the next at
+    /// distinct timestamps, as hourly chunks on site-staging do.
+    async fn interleaved_chunks(
+        cache: &Path,
+        node: &tinyfs::NodeID,
+        count: i64,
+    ) -> Vec<FileVersionInfo> {
+        let mut versions = Vec::new();
+        for k in 0..count {
+            let version = test_series_version(k as u64 + 1, &format!("chunk{k}"), 0);
+            let t = 1000 + 10 * k;
+            let x: &[Option<f64>] = &[Some(k as f64), None];
+            cache_otel_chunk(cache, node, &version, &[t, t + 15], &[("x", x)]).await;
+            versions.push(version);
+        }
+        versions
+    }
+
+    fn interleaved_rows(count: i64) -> impl Iterator<Item = OtelRow> {
+        (0..count).flat_map(|k| {
+            [
+                (1000 + 10 * k, Some(k as f64), None),
+                (1015 + 10 * k, None, None),
+            ]
+        })
+    }
+
+    /// The most partitions any stage of `plan` has.
+    fn widest(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize {
+        plan.children().into_iter().map(widest).fold(
+            plan.properties().output_partitioning().partition_count(),
+            usize::max,
+        )
+    }
+
+    /// The widest stage of the scan, and its `(timestamp, x, y)` rows.
+    async fn read_otel(set: &FormatCachedSet) -> (usize, Vec<OtelRow>) {
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+        );
+        let table = set.table_provider().await.unwrap();
+        let plan = ctx
+            .read_table(table)
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let width = widest(&plan);
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let times = batch
+                .column_by_name("timestamp")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
+            let metric = |name| {
+                batch.column_by_name(name).map(|column| {
+                    column
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .clone()
+                })
+            };
+            let (x, y) = (metric("x"), metric("y"));
+            let value = |column: &Option<Float64Array>, row| {
+                column
+                    .as_ref()
+                    .filter(|c| c.is_valid(row))
+                    .map(|c| c.value(row))
+            };
+            for row in 0..batch.num_rows() {
+                rows.push((times.value(row), value(&x, row), value(&y, row)));
+            }
+        }
+        (width, sorted(rows))
+    }
+
+    /// Hourly chunks overlap in time without sharing a timestamp. They read as
+    /// one plain scan whose width is independent of the chunk count: an input
+    /// per chunk split site-staging's memory pool into thousands of shares.
+    #[tokio::test]
+    async fn otel_interleaved_chunks_scan_at_constant_width() {
+        let cache = tempfile::tempdir().unwrap();
+        let node = test_node_id();
+        let versions = interleaved_chunks(cache.path(), &node, 40).await;
+        let set = glob_cached_set(cache.path(), "oteljson", &[(node, versions)]);
+        let (width, rows) = read_otel(&set).await;
+        assert!(width <= 2, "40 chunks scan {width} partitions wide");
+        assert_eq!(rows, sorted(interleaved_rows(40).collect()));
+    }
+
+    /// Chunks of one file at a shared timestamp merge into one row holding
+    /// each metric's last value in byte-stream order, and the scan keeps a
+    /// constant width beside a file of many plain chunks.
+    #[tokio::test]
+    async fn otel_shared_timestamps_merge_at_constant_width() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path();
+        let (a, b, c) = (test_node_id(), test_node_id(), test_node_id());
+        let a_versions: Vec<_> = (1..=3)
+            .map(|v| test_series_version(v, &format!("a{v}"), 0))
+            .collect();
+        let x: &[Option<f64>] = &[Some(1.), Some(2.)];
+        let y: &[Option<f64>] = &[Some(1.), None];
+        cache_otel_chunk(dir, &a, &a_versions[0], &[100, 200], &[("x", x), ("y", y)]).await;
+        let y: &[Option<f64>] = &[Some(20.), Some(3.)];
+        cache_otel_chunk(dir, &a, &a_versions[1], &[200, 300], &[("y", y)]).await;
+        let x: &[Option<f64>] = &[Some(30.)];
+        cache_otel_chunk(dir, &a, &a_versions[2], &[300], &[("x", x)]).await;
+        let b_versions: Vec<_> = (1..=2)
+            .map(|v| test_series_version(v, &format!("b{v}"), 0))
+            .collect();
+        // b's row at 200 shares its timestamp only with chunks of a.
+        let x: &[Option<f64>] = &[Some(7.), Some(4.)];
+        cache_otel_chunk(dir, &b, &b_versions[0], &[200, 400], &[("x", x)]).await;
+        let y: &[Option<f64>] = &[Some(40.)];
+        cache_otel_chunk(dir, &b, &b_versions[1], &[400], &[("y", y)]).await;
+        let c_versions = interleaved_chunks(dir, &c, 24).await;
+        let nodes = [(a, a_versions), (b, b_versions), (c, c_versions)];
+        let set = glob_cached_set(dir, "oteljson", &nodes);
+        let (width, rows) = read_otel(&set).await;
+        // Two partitions for each scan, and one for the merged rows.
+        assert!(width <= 5, "the merging scan is {width} partitions wide");
+        let mut expected = vec![
+            (100, Some(1.), Some(1.)),
+            (200, Some(2.), Some(20.)),
+            (200, Some(7.), None),
+            (300, Some(30.), Some(3.)),
+            (400, Some(4.), Some(40.)),
+        ];
+        expected.extend(interleaved_rows(24));
+        assert_eq!(rows, sorted(expected));
+    }
+
+    #[test]
+    fn overlapping_times_are_the_times_two_ranges_cover() {
+        let ranges = [
+            Some((0, 100)),
+            None,
+            Some((10, 20)),
+            Some((50, 60)),
+            Some((55, 120)),
+        ];
+        let overlaps = overlapping_times(&ranges);
+        assert_eq!(overlaps, [(10, 20), (50, 100)]);
+        assert!(intersects(&overlaps, 0, 10));
+        assert!(intersects(&overlaps, 20, 20));
+        assert!(!intersects(&overlaps, 21, 49));
+        assert!(!intersects(&overlaps, 101, 200));
     }
 
     /// Reconciling retires the sidecars of versions that are no longer live and
@@ -904,7 +1327,7 @@ mod tests {
         .unwrap();
         let new = RecordBatch::try_from_iter([(
             "timestamp",
-            Arc::new(Int64Array::from(vec![200])) as arrow::array::ArrayRef,
+            Arc::new(Int64Array::from(vec![200])) as ArrayRef,
         )])
         .unwrap();
         for (version, batch) in versions.iter().zip([old, new]) {
@@ -922,7 +1345,7 @@ mod tests {
         // A superseded or unselected sidecar must not contribute even its schema.
         let orphan = RecordBatch::try_from_iter([(
             "orphan",
-            Arc::new(Int64Array::from(vec![999])) as arrow::array::ArrayRef,
+            Arc::new(Int64Array::from(vec![999])) as ArrayRef,
         )])
         .unwrap();
         _ = cache_write_version(

@@ -8,6 +8,7 @@ Written after [jmacd/watertown#232](https://github.com/jmacd/watertown/pull/232)
 - **The optimization had to agree with a rule that has many owners.** Watertown decides "what rows does this version contribute?" in 19 places across 6 files ([D1](#d1-one-rule-nineteen-copies)). Each review round fixed the copy it found, and the next round found another. Comments such as "Match the byte reader" keep the copies in step today.
 - **Related debt made each round slower and riskier:** version metadata stored as strings, decode failures that read as "absent", reads that address records by version number, hand-versioned cache keys, DataFusion sessions built outside the production configuration, look-alike factories, and very large files.
 - **The repair is a sequence of focused changes, each shippable alone:** a cold-versus-warm differential harness, one session builder, typed version metadata, a contribution rule owned by each format, record identity in reads, and one resolved read plan per site that also defines cache identity.
+- **After the merge, the OTLP chunk merge exhausted site-staging's memory pool.** It gave every chunk its own plan input, and the tests used a few chunks and an unlimited pool. [jmacd/watertown#233](https://github.com/jmacd/watertown/pull/233) merges shared timestamps with a plan of constant width ([details](#after-the-merge-a-plan-as-wide-as-the-history)).
 
 ## Part 1: What happened
 
@@ -43,6 +44,14 @@ The first commit fixed the stall. Each later commit added machinery for the opti
 - **A missing timestamp had several meanings.** A verified empty envelope affects no metric bucket. An old file without trustworthy time metadata may contain readings anywhere. A real point missing its required timestamp is an input error. Only the first case justifies skipping work, and only for the OTLP metric reader: a raw JSON reader still sees the envelope.
 - **Identifying stored bytes is different from identifying contributions to a query.** Two links to one file in a capture count once. Two distinct derived files over the same bytes count twice. Two live records can share a version number. A content hash settles the first case; the other two need membership and record identity. The cache's account of its inputs must match what execution actually reads.
 - **Most failures lived between components or between two reads.** Parsing an empty envelope, building a fresh aggregate, and exporting a capsule each succeed in isolation. The failures appeared after splitting a stream, adding a source to a warm cache, rotating a file, or reopening an export. Each round repaired the latest example and left the next reviewer to rediscover the class. A fixture that named the wrong factory compiled cleanly and surfaced only when CI ran it.
+
+### After the merge: a plan as wide as the history
+
+Image `0.313.232` stopped `pond@site-staging` while exporting `/sources/water/analysis/drawdown-by-month`, with `Resources exhausted … FinalHashAggregateStream … fair(pool_size: 1024.0 MB)`, and the site's monitors went stale. #232 merged an OTLP file's chunks wherever their time ranges overlapped, through one `ListingTable` per chunk, a union, and a `last_value` aggregate. A chunk without a recorded range counted as spanning all time, so each file of legacy chunks became one group. site-staging has 11 files of 66 to 650 hourly chunks; the unions fed about 3,000 aggregate partitions, and the production `FairSpillPool` gave each spillable aggregate under 1 MB. The data needed no merge: of 3,171 sidecars, 520 overlap an earlier chunk's range, and every timestamp appears in exactly one chunk of its file.
+
+The fix in [jmacd/watertown#233](https://github.com/jmacd/watertown/pull/233) finds shared timestamps from footer statistics and, where ranges overlap, the timestamp column. It merges those rows in Rust and returns a plan of at most two scans and one batch, so the width stays constant as chunks accumulate. Its tests assert the physical plan's width as well as its rows.
+
+Two gaps let it through. The tests used a few chunks and bare sessions with an unlimited pool ([D7](#d7-sessions-built-outside-the-production-configuration)), so the production limit applied only in production. The tests also checked rows alone, and the plan's shape at production scale went unexamined. Harness scenario 8 covers both.
 
 ## Part 2: Debt inventory
 
@@ -210,6 +219,7 @@ Compute each scenario two ways: through the warm path (caches, sidecars, capture
 5. Reordered JSON keys keep their meaning; an invalid point fails at its source offset and leaves the ingest offset in place.
 6. Capsule export then import preserves bytes, attributes (arrays included), and query results.
 7. A `sql-derived` pattern over a series file plus a `FilePhysicalVersion` file returns their union. This scenario lands with Step 1.
+8. A file of several hundred chunks with interleaved time ranges reads under the production memory pool, with a plan of constant width as chunks accumulate. This scenario lands with Step 1, which gives tests the production session.
 
 Seeds:
 
@@ -230,7 +240,7 @@ Move the `temporal_reduce/mod.rs` tests (L4504–9589) to `temporal_reduce/tests
 
 ### Step 1: One session builder
 
-One constructor derives every provider session from the production session: the same `RuntimeEnv` (memory pool, object store registry, cache manager) and the same `SessionConfig`. Replace the six provider constructions in D7, and prefer returning `DataFrame::into_view()` from the union over collecting into a `MemTable`, so the caller's memory pool governs execution. Then ban `SessionContext::new` and its variants with Clippy's `disallowed-methods` in `clippy.toml`, with an `#[allow]` on the builder. CI's [Clippy run](https://github.com/jmacd/watertown/blob/ad9f75e3/.github/workflows/rust-ci.yml#L77) lints non-test targets, so tests keep their own sessions and the ban reaches the eighteen other production constructions in D7: the ones that scan pond data or serve queries move to the builder, and the rest carry an `#[allow]` that states the reason. **Done when:** Clippy rejects a new bare session in production code, each existing construction uses the builder or states its reason, and harness scenario 7 passes.
+One constructor derives every provider session from the production session: the same `RuntimeEnv` (memory pool, object store registry, cache manager) and the same `SessionConfig`. Replace the six provider constructions in D7, and prefer returning `DataFrame::into_view()` from the union over collecting into a `MemTable`, so the caller's memory pool governs execution. Then ban `SessionContext::new` and its variants with Clippy's `disallowed-methods` in `clippy.toml`, with an `#[allow]` on the builder. CI's [Clippy run](https://github.com/jmacd/watertown/blob/ad9f75e3/.github/workflows/rust-ci.yml#L77) lints non-test targets, so tests keep their own sessions and the ban reaches the eighteen other production constructions in D7: the ones that scan pond data or serve queries move to the builder, and the rest carry an `#[allow]` that states the reason. **Done when:** Clippy rejects a new bare session in production code, each existing construction uses the builder or states its reason, and harness scenarios 7 and 8 pass.
 
 ### Step 2: Typed version metadata
 
