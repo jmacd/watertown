@@ -344,10 +344,10 @@ impl PersistenceLayer for HostmountPersistence {
     async fn set_extended_attributes(
         &self,
         _id: FileID,
-        _attributes: HashMap<String, String>,
+        _attributes: crate::LogicalAttributes,
     ) -> Result<()> {
-        // No-op: host files don't support extended attributes through tinyfs
-        log::debug!("set_extended_attributes is a no-op on hostmount");
-        Ok(())
+        Err(Error::Other(
+            "host files do not persist pond logical attributes".into(),
+        ))
     }
 }

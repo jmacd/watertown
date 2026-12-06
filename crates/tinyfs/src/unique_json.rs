@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// `Value` normally keeps the last duplicate key. The OTLP wire decoder can
 /// select the first payload instead, so such a tree cannot prove point bounds.
-pub(super) struct UniqueValue(pub Value);
+pub struct UniqueValue(pub Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

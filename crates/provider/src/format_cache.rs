@@ -168,11 +168,7 @@ pub async fn cache_write_version(
 /// event-time bound -- a missing bound must never drop data).
 #[must_use]
 pub fn version_max_event_time(v: &FileVersionInfo) -> Option<i64> {
-    metadata_number(v, "max_event_time")
-}
-
-fn metadata_number(v: &FileVersionInfo, key: &str) -> Option<i64> {
-    v.extended_metadata.as_ref()?.get(key)?.parse().ok()
+    v.event_times().1
 }
 
 /// Bounds can index a different JSON field from the one OTLP pivots on.
@@ -181,14 +177,15 @@ pub(crate) fn version_event_time_range(scheme: &str, v: &FileVersionInfo) -> Opt
     if scheme == "oteljson" && !crate::format::oteljson::has_point_time_bounds(v) {
         return None;
     }
-    let lo = metadata_number(v, "min_event_time")?;
-    let hi = version_max_event_time(v)?;
-    (lo <= hi).then_some((lo, hi))
+    let (lo, hi) = v.event_times();
+    lo.zip(hi)
 }
 
 pub(crate) fn otel_chunk_order(v: &FileVersionInfo) -> i64 {
-    if metadata_number(v, "collapsed_through").is_some() {
-        metadata_number(v, "collapsed_from").unwrap_or(0)
+    if let Some(md) = v.extended_metadata.as_ref()
+        && md.collapsed_through.is_some()
+    {
+        md.collapsed_from.unwrap_or(0)
     } else {
         v.version as i64
     }
@@ -201,7 +198,10 @@ pub(crate) fn retains_otel_chunk(
 ) -> bool {
     bounds.retains(
         range.map(|(_, hi)| hi),
-        metadata_number(v, "collapsed_through").unwrap_or(v.version as i64),
+        v.extended_metadata
+            .as_ref()
+            .and_then(|m| m.collapsed_through)
+            .unwrap_or(v.version as i64),
     )
 }
 
@@ -226,11 +226,11 @@ pub async fn listing_table_from_cache_bounded(
     node_id: &tinyfs::NodeID,
     versions: &[FileVersionInfo],
     bounds: &tinyfs::SeriesReadBounds,
-    _ctx: &SessionContext,
+    ctx: &SessionContext,
 ) -> Result<Arc<dyn TableProvider>> {
     let mut set = FormatCachedSet::new(scheme);
     set.add_node(cache_dir, scheme, node_id, versions, bounds);
-    set.table_provider().await
+    set.table_provider(ctx).await
 }
 
 /// A format scan over explicit sidecars. Rows concatenate, except that the
@@ -318,7 +318,7 @@ impl FormatCachedSet {
         self.ambiguous_node.is_some()
     }
 
-    pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
+    pub async fn table_provider(&self, ctx: &SessionContext) -> Result<Arc<dyn TableProvider>> {
         use datafusion::prelude::{col, lit};
         use datafusion::scalar::ScalarValue;
 
@@ -354,7 +354,6 @@ impl FormatCachedSet {
         // spillable one receives an equal share of the memory pool, so the
         // width of this plan must stay constant as chunks accumulate.
         let merged = self.merge_shared(&schema, &metrics, &shared).await?;
-        let ctx = SessionContext::new();
         let times = shared
             .times
             .iter()
@@ -743,15 +742,16 @@ mod tests {
     /// A series version stamped with a recorded `max_event_time` (epoch µs),
     /// as `list_file_versions` exposes for `FilePhysicalSeries` files.
     fn test_series_version(version: u64, blake3: &str, max_event_time: i64) -> FileVersionInfo {
-        let mut meta = HashMap::new();
-        let _ = meta.insert("max_event_time".to_string(), max_event_time.to_string());
         FileVersionInfo {
             version,
             timestamp: 0,
             size: 100,
             blake3: Some(blake3.to_string()),
             entry_type: tinyfs::EntryType::FilePhysicalSeries,
-            extended_metadata: Some(meta),
+            extended_metadata: Some(tinyfs::VersionMetadata {
+                max_event_time: Some(max_event_time),
+                ..Default::default()
+            }),
         }
     }
 
@@ -769,11 +769,7 @@ mod tests {
         let mut merged = test_series_version(9, "merged", 100);
         // A pre-tiering run without collapsed_from covers [0, 5], even
         // though its physical version was allocated after the loose tail.
-        _ = merged
-            .extended_metadata
-            .as_mut()
-            .unwrap()
-            .insert("collapsed_through".into(), "5".into());
+        merged.extended_metadata.as_mut().unwrap().collapsed_through = Some(5);
         let schema = crate::format::oteljson::create_arrow_schema(&["value".into()]);
         for (v, value) in [(&tail, 2.), (&merged, 5.)] {
             let batch = RecordBatch::try_new(
@@ -892,10 +888,8 @@ mod tests {
 
     /// The widest stage of the scan, and its `(timestamp, x, y)` rows.
     async fn read_otel(set: &FormatCachedSet) -> (usize, Vec<OtelRow>) {
-        let ctx = SessionContext::new_with_config(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-        );
-        let table = set.table_provider().await.unwrap();
+        let ctx = utilities::query_session::pond_session().unwrap();
+        let table = set.table_provider(&ctx).await.unwrap();
         let plan = ctx
             .read_table(table)
             .unwrap()
@@ -944,11 +938,12 @@ mod tests {
     async fn otel_interleaved_chunks_scan_at_constant_width() {
         let cache = tempfile::tempdir().unwrap();
         let node = test_node_id();
-        let versions = interleaved_chunks(cache.path(), &node, 40).await;
+        const CHUNKS: i64 = 320;
+        let versions = interleaved_chunks(cache.path(), &node, CHUNKS).await;
         let set = glob_cached_set(cache.path(), "oteljson", &[(node, versions)]);
         let (width, rows) = read_otel(&set).await;
-        assert!(width <= 2, "40 chunks scan {width} partitions wide");
-        assert_eq!(rows, sorted(interleaved_rows(40).collect()));
+        assert!(width <= 2, "{CHUNKS} chunks scan {width} partitions wide");
+        assert_eq!(rows, sorted(interleaved_rows(CHUNKS).collect()));
     }
 
     /// Chunks of one file at a shared timestamp merge into one row holding
@@ -1383,7 +1378,7 @@ mod tests {
                         &[(node, versions.clone())],
                         &bounds,
                     )
-                    .table_provider()
+                    .table_provider(&ctx)
                     .await
                     .unwrap()
                 } else {
@@ -1550,7 +1545,7 @@ mod tests {
         let nodes = vec![(node1, vec![v1.clone()]), (node2, vec![v2.clone()])];
         let ctx = SessionContext::new();
         let table = glob_cached_set(cache_dir, "csv", &nodes)
-            .table_provider()
+            .table_provider(&ctx)
             .await
             .unwrap();
 
@@ -1640,7 +1635,7 @@ mod tests {
         let nodes = vec![(node1, vec![v1.clone()]), (node2, vec![v2.clone()])];
         let ctx = SessionContext::new();
         let table = glob_cached_set(cache_dir, "csv", &nodes)
-            .table_provider()
+            .table_provider(&ctx)
             .await
             .unwrap();
 
@@ -1698,7 +1693,7 @@ mod tests {
             &nodes,
             &tinyfs::SeriesReadBounds::from_event_time_lo(9999),
         )
-        .table_provider()
+        .table_provider(&ctx)
         .await
         .unwrap();
         assert_eq!(empty.schema().fields().len(), 3);

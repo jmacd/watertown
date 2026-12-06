@@ -27,6 +27,49 @@ pub const TABLE_SERIES_PATH: &str = "/provider-contract/events.series";
 pub const MATERIALIZED_SERIES_PATH: &str = "/provider-contract/materialized.series";
 pub const EMPTY_MATERIALIZED_SERIES_PATH: &str = "/provider-contract/empty-materialized.series";
 
+/// Reference side of the OTLP differential contract: decode one original
+/// file in byte order, without consulting versions, source maps or sidecars.
+pub async fn whole_otel_file(bytes: Vec<u8>) -> RecordBatch {
+    use futures::TryStreamExt;
+    let url = crate::Url::parse("oteljson:///reference.json").expect("reference URL");
+    let (schema, stream) = crate::FormatRegistry::get_provider(url.scheme())
+        .expect("OTLP format")
+        .open_stream(Box::pin(std::io::Cursor::new(bytes)), &url)
+        .await
+        .expect("decode original file");
+    let batches = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("reference rows");
+    arrow::compute::concat_batches(&schema, &batches).expect("reference batch")
+}
+
+/// Compare the declared schema and every Arrow value, independent of how the
+/// physical plan split the result into batches. Callers order multirow results.
+pub async fn query_batch(frame: datafusion::dataframe::DataFrame) -> RecordBatch {
+    let schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await.expect("execute differential query");
+    arrow::compute::concat_batches(&schema, &batches).expect("collect differential query")
+}
+
+pub async fn warm_series_rows(ctx: &tinyfs::ProviderContext, url: &str) -> RecordBatch {
+    assert!(ctx.cache_dir().is_some(), "warm arm requires a cache");
+    let reader = crate::Provider::with_context(Arc::new(ctx.filesystem()), Arc::new(ctx.clone()));
+    let table = reader
+        .create_provider_for_url(url, &ctx.datafusion_session)
+        .await
+        .expect("open warm source");
+    let frame = ctx
+        .datafusion_session
+        .read_table(table)
+        .expect("warm frame")
+        .sort(vec![
+            datafusion::prelude::col("timestamp").sort(true, false),
+        ])
+        .expect("order warm rows");
+    query_batch(frame).await
+}
+
 fn timestamp_batch(timestamps: Vec<i64>) -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
@@ -204,12 +247,9 @@ pub async fn assert_materialization_append(root: &tinyfs::WD, context: &tinyfs::
         .expect("materialized versions");
     assert_eq!(versions.len(), 1);
     let attributes = versions[0]
-        .extended_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("extended_attributes"))
-        .expect("materialization attributes");
-    let attributes: serde_json::Value =
-        serde_json::from_str(attributes).expect("materialization attributes JSON");
+        .attributes()
+        .expect("materialization attributes")
+        .as_value();
     assert_eq!(
         attributes["watertown.materialization.recipe_id"],
         "contract-recipe-0001"

@@ -267,7 +267,7 @@ type TemporalMetadata = (i64, i64, String);
 #[derive(Default)]
 struct WriterMetadata {
     temporal: Option<TemporalMetadata>,
-    exact_attributes: Option<Vec<u8>>,
+    exact_attributes: Option<crate::LogicalAttributes>,
     logical_leaf: Option<(String, u64, String)>,
 }
 
@@ -309,7 +309,8 @@ impl MetadataWriterProxy {
             self.inner
                 .as_mut()
                 .get_mut()
-                .set_exact_logical_attributes(attributes);
+                .set_logical_attributes(attributes)
+                .map_err(std::io::Error::other)?;
         }
         if let Some((hash, count, fingerprint)) = metadata.logical_leaf.clone() {
             self.inner
@@ -458,7 +459,7 @@ impl StreamingSeriesWriter {
     }
 
     /// Attach canonical logical attributes before finalization.
-    pub fn set_exact_logical_attributes(&mut self, attributes: Vec<u8>) -> Result<()> {
+    pub fn set_logical_attributes(&mut self, attributes: crate::LogicalAttributes) -> Result<()> {
         self.metadata
             .lock()
             .map_err(|_| crate::Error::Other("stream writer metadata lock poisoned".to_string()))?

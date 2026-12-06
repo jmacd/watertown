@@ -58,12 +58,12 @@ async fn main() -> Result<()> {
     // Capture the path/args of the `Run` subcommand (if any) so we can
     // emit a structured "Run summary" log line at process exit naming
     // the factory and elapsed time.  See commands::run_summary.
-    let run_meta: Option<(String, Vec<String>)> = if let Commands::Run { path, args } = &cli.command
-    {
-        Some((path.clone(), args.clone()))
-    } else {
-        None
-    };
+    let run_meta: Option<(String, Vec<String>)> =
+        if let Commands::Run { path, args, .. } = &cli.command {
+            Some((path.clone(), args.clone()))
+        } else {
+            None
+        };
     let started = Instant::now();
 
     let result = match cli.command {
@@ -338,7 +338,11 @@ async fn main() -> Result<()> {
         }
         Commands::ListFactories => commands::list_factories_command().await,
         Commands::Apply { files } => commands::apply_command(&ship_context, &files).await,
-        Commands::Run { path, args } => commands::run_command(&ship_context, &path, args).await,
+        Commands::Run {
+            path,
+            args,
+            read_only,
+        } => commands::run_command(&ship_context, &path, args, read_only).await,
         Commands::Export {
             pattern,
             dir,

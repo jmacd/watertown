@@ -962,27 +962,21 @@ impl SqlDerivedFile {
         format!("{}://{}", scheme, node_path.path().display())
     }
 
-    /// Union multiple TableProviders into a single in-memory table via
-    /// `UNION ALL BY NAME`, returning a MemTable provider.
-    async fn union_providers_to_memtable(
+    /// Keep scans in the caller's plan rather than collecting the union while planning.
+    fn union_providers(
+        ctx: &datafusion::prelude::SessionContext,
         providers: &[Arc<dyn TableProvider>],
     ) -> TinyFSResult<Arc<dyn TableProvider>> {
-        let temp_ctx = datafusion::prelude::SessionContext::new();
-        for (i, tp) in providers.iter().enumerate() {
-            _ = temp_ctx
-                .register_table(format!("t{}", i), tp.clone())
+        let (first, rest) = providers
+            .split_first()
+            .ok_or_else(|| tinyfs::Error::Other("sql-derived union has no inputs".into()))?;
+        let mut union = ctx.read_table(first.clone()).map_other()?;
+        for source in rest {
+            union = union
+                .union_by_name(ctx.read_table(source.clone()).map_other()?)
                 .map_other()?;
         }
-        let union_sql = (0..providers.len())
-            .map(|i| format!("SELECT * FROM t{}", i))
-            .collect::<Vec<_>>()
-            .join(" UNION ALL BY NAME ");
-        let df = temp_ctx.sql(&union_sql).await.map_other()?;
-        let schema = Arc::new(df.schema().as_arrow().clone());
-        let batches = df.collect().await.map_other()?;
-        let mem_table =
-            datafusion::datasource::MemTable::try_new(schema, vec![batches]).map_other()?;
-        Ok(Arc::new(mem_table))
+        Ok(union.into_view())
     }
 
     /// Build a source TableProvider for a pattern whose scheme is a format
@@ -1008,7 +1002,7 @@ impl SqlDerivedFile {
         if let Ok(root) = self.context.root().await {
             provider_api = provider_api.with_root(root);
         }
-        let datafusion_ctx = datafusion::prelude::SessionContext::new();
+        let datafusion_ctx = self.context.context.datafusion_session.as_ref();
 
         if queryable_files.len() == 1 {
             // Single file: direct format provider conversion
@@ -1016,7 +1010,7 @@ impl SqlDerivedFile {
             let file_url = Self::node_file_url(scheme, node_path);
 
             match provider_api
-                .create_table_provider_bounded(&file_url, &datafusion_ctx, bounds)
+                .create_table_provider_bounded(&file_url, datafusion_ctx, bounds)
                 .await
             {
                 Ok(table_provider) => {
@@ -1065,7 +1059,9 @@ impl SqlDerivedFile {
                     cache_dir, scheme, &nodes, &bounds,
                 );
                 if !set.requires_series_reader() {
-                    return self.apply_provider_wrapper(set.table_provider().await.map_other()?);
+                    return self.apply_provider_wrapper(
+                        set.table_provider(datafusion_ctx).await.map_other()?,
+                    );
                 }
             }
 
@@ -1073,12 +1069,12 @@ impl SqlDerivedFile {
             for node_path in queryable_files {
                 let file_url = Self::node_file_url(scheme, node_path);
                 let provider = provider_api
-                    .create_table_provider_bounded(&file_url, &datafusion_ctx, bounds)
+                    .create_table_provider_bounded(&file_url, datafusion_ctx, bounds)
                     .await
                     .map_other_context(format!("Format provider failed for '{file_url}'"))?;
                 table_providers.push(provider);
             }
-            self.apply_provider_wrapper(Self::union_providers_to_memtable(&table_providers).await?)
+            self.apply_provider_wrapper(Self::union_providers(datafusion_ctx, &table_providers)?)
         }
     }
 
@@ -1231,9 +1227,7 @@ impl SqlDerivedFile {
                 .next()
                 .expect("providers has exactly one element")
         } else {
-            // Union the sources via SQL into a single MemTable
-            // (mirrors the format-provider multi-file path).
-            Self::union_providers_to_memtable(&providers).await?
+            Self::union_providers(&context.datafusion_session, &providers)?
         };
 
         self.apply_provider_wrapper(combined)
@@ -1986,6 +1980,41 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn mixed_parquet_cast_and_series_scan_in_the_transaction_session() {
+        use arrow::array::Int64Array;
+        let (fs, context) = create_test_environment().await;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = |values: Vec<i64>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap()
+        };
+        for (path, kind, values) in [
+            ("/sensor.parquet", EntryType::TablePhysicalSeries, vec![2]),
+            ("/cast.parquet", EntryType::FilePhysicalVersion, vec![1]),
+            ("/cast.parquet", EntryType::FilePhysicalVersion, vec![2, 3]),
+        ] {
+            _ = create_parquet_from_batch(&fs, path, &batch(values), kind)
+                .await
+                .unwrap();
+        }
+        let file = SqlDerivedFile::new(
+            SqlDerivedConfig::new(
+                test_patterns(&[("src", "series:///*.parquet")]),
+                Some("SELECT value FROM src ORDER BY value".to_owned()),
+            ),
+            test_context(&context, FileID::root()),
+            SqlDerivedMode::Series,
+        )
+        .unwrap();
+        let batches = execute_sql_derived_direct(&file, &context).await.unwrap();
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(actual, batch(vec![2, 2, 3]));
+    }
+
+    #[tokio::test]
     async fn parquet_cast_sources_select_current_snapshots_including_empty() {
         use arrow::array::Int64Array;
 
@@ -2691,7 +2720,6 @@ query: ""
 
     #[tokio::test]
     async fn timestamp_local_otel_lineage_survives_an_empty_rotation() {
-        use crate::format::oteljson::{NO_POINTS_ATTRIBUTES, POINT_TIME_ATTRIBUTES};
         use tokio::io::AsyncWriteExt;
 
         let (fs, ctx) = create_test_environment().await;
@@ -2721,7 +2749,9 @@ query: ""
             .unwrap();
         writer.write_all(br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#).await.unwrap();
         writer.set_temporal_metadata(1, 1, "timeUnixNano".into());
-        writer.set_exact_logical_attributes(POINT_TIME_ATTRIBUTES.as_bytes().to_vec());
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::otlp_points(None))
+            .unwrap();
         writer.shutdown().await.unwrap();
         let before = lineage().await;
         assert!(before.timestamp_local);
@@ -2735,7 +2765,9 @@ query: ""
             .await
             .unwrap();
         writer.write_all(empty).await.unwrap();
-        writer.set_exact_logical_attributes(NO_POINTS_ATTRIBUTES.as_bytes().to_vec());
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())
+            .unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(before, lineage().await);
 

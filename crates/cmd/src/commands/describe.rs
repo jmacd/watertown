@@ -427,6 +427,7 @@ async fn describe_file_series_versions(
     let session_ctx = tx.session_context().await?;
 
     for version_info in versions {
+        let (min_event_time, max_event_time) = version_info.event_times();
         // Create table provider for this specific version
         let options = provider::TableProviderOptions {
             version_selection: provider::VersionSelection::SpecificVersion(version_info.version),
@@ -483,16 +484,8 @@ async fn describe_file_series_versions(
                                     VersionStats {
                                         version: version_info.version,
                                         row_count: 0,
-                                        min_event_time: version_info
-                                            .extended_metadata
-                                            .as_ref()
-                                            .and_then(|m| m.get("min_event_time"))
-                                            .and_then(|s| s.parse::<i64>().ok()),
-                                        max_event_time: version_info
-                                            .extended_metadata
-                                            .as_ref()
-                                            .and_then(|m| m.get("max_event_time"))
-                                            .and_then(|s| s.parse::<i64>().ok()),
+                                        min_event_time,
+                                        max_event_time,
                                         column_null_counts: std::collections::HashMap::new(),
                                     }
                                 } else {
@@ -525,16 +518,8 @@ async fn describe_file_series_versions(
                                     VersionStats {
                                         version: version_info.version,
                                         row_count,
-                                        min_event_time: version_info
-                                            .extended_metadata
-                                            .as_ref()
-                                            .and_then(|m| m.get("min_event_time"))
-                                            .and_then(|s| s.parse::<i64>().ok()),
-                                        max_event_time: version_info
-                                            .extended_metadata
-                                            .as_ref()
-                                            .and_then(|m| m.get("max_event_time"))
-                                            .and_then(|s| s.parse::<i64>().ok()),
+                                        min_event_time,
+                                        max_event_time,
                                         column_null_counts,
                                     }
                                 }

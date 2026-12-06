@@ -947,88 +947,84 @@ mod tests {
     async fn bounded_repair_rebuilds_when_source_time_axis_is_unproven() {
         use tinyfs::QueryableFile;
 
-        for index in [None, Some("ingest_time")] {
-            let (fs, context) = crate::factory::test_support::create_test_environment().await;
-            let cache = tempfile::tempdir().unwrap();
-            let context = context.with_cache_dir(cache.path().to_path_buf());
-            let root = fs.root().await.unwrap();
-            let batch = source_batch();
-            let batch = RecordBatch::try_from_iter([
-                (
-                    "timestamp",
-                    Arc::clone(batch.column_by_name("timestamp").unwrap()),
-                ),
-                (
-                    "well_depth_value.avg",
-                    Arc::clone(batch.column_by_name("well_depth_value.avg").unwrap()),
-                ),
-                (
-                    "ingest_time",
-                    Arc::new(TimestampMicrosecondArray::from(vec![0; batch.num_rows()]))
-                        as ArrayRef,
-                ),
-            ])
+        let (fs, context) = crate::factory::test_support::create_test_environment().await;
+        let cache = tempfile::tempdir().unwrap();
+        let context = context.with_cache_dir(cache.path().to_path_buf());
+        let root = fs.root().await.unwrap();
+        let batch = source_batch();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "timestamp",
+                Arc::clone(batch.column_by_name("timestamp").unwrap()),
+            ),
+            (
+                "well_depth_value.avg",
+                Arc::clone(batch.column_by_name("well_depth_value.avg").unwrap()),
+            ),
+            (
+                "ingest_time",
+                Arc::new(TimestampMicrosecondArray::from(vec![0; batch.num_rows()])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        _ = root
+            // Storage records each series version's timestamp column, so the
+            // source axis is `ingest_time` and differs from the configured
+            // `time_column`.
+            .write_series_from_batch("/depth.series", &batch, Some("ingest_time"))
+            .await
             .unwrap();
-            _ = root
-                .write_series_from_batch("/depth.series", &batch, index)
-                .await
-                .unwrap();
-            let file = PumpStateFile {
-                config: PumpStateConfig {
-                    source: crate::Url::parse("series:///depth.series").unwrap(),
-                    time_column: "timestamp".to_owned(),
-                    depth_column: "well_depth_value.avg".to_owned(),
-                    lookback: "60m".to_owned(),
-                    disturbance_drop: 0.3,
-                    valid_depth_min: 10.0,
-                    valid_depth_max: 60.0,
-                },
-                context: crate::factory::test_support::test_context(&context, FileID::root()),
-            };
-            let cold = file
-                .as_table_provider(FileID::root(), &context)
-                .await
-                .unwrap();
-            let expected = context
-                .datafusion_session
-                .read_table(cold)
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            let identity = file.config.recipe_identity().unwrap();
-            assert!(
-                read_manifest(
-                    &manifest_path(&context, FileID::root(), &identity).unwrap(),
-                    &identity
-                )
-                .await
-                .unwrap()
-                .is_some()
-            );
-            let before = context.plan_visibility_metrics().global_plans;
-            let bounded = file
-                .as_table_provider_bounded(
-                    FileID::root(),
-                    &context,
-                    tinyfs::SeriesReadBounds::from_event_time_lo(66 * 60_000_000),
-                )
-                .await
-                .unwrap();
-            let actual = context
-                .datafusion_session
-                .read_table(bounded)
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            assert_eq!(rows(&actual), rows(&expected), "{index:?}");
-            assert_eq!(
-                context.plan_visibility_metrics().global_plans,
-                before + 1,
-                "{index:?}"
-            );
-        }
+        let file = PumpStateFile {
+            config: PumpStateConfig {
+                source: crate::Url::parse("series:///depth.series").unwrap(),
+                time_column: "timestamp".to_owned(),
+                depth_column: "well_depth_value.avg".to_owned(),
+                lookback: "60m".to_owned(),
+                disturbance_drop: 0.3,
+                valid_depth_min: 10.0,
+                valid_depth_max: 60.0,
+            },
+            context: crate::factory::test_support::test_context(&context, FileID::root()),
+        };
+        let cold = file
+            .as_table_provider(FileID::root(), &context)
+            .await
+            .unwrap();
+        let expected = context
+            .datafusion_session
+            .read_table(cold)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let identity = file.config.recipe_identity().unwrap();
+        assert!(
+            read_manifest(
+                &manifest_path(&context, FileID::root(), &identity).unwrap(),
+                &identity
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        let before = context.plan_visibility_metrics().global_plans;
+        let bounded = file
+            .as_table_provider_bounded(
+                FileID::root(),
+                &context,
+                tinyfs::SeriesReadBounds::from_event_time_lo(66 * 60_000_000),
+            )
+            .await
+            .unwrap();
+        let actual = context
+            .datafusion_session
+            .read_table(bounded)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(rows(&actual), rows(&expected));
+        assert_eq!(context.plan_visibility_metrics().global_plans, before + 1);
     }
 
     #[tokio::test]

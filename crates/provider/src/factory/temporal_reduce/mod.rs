@@ -974,9 +974,8 @@ impl TemporalReduceSqlFile {
         );
 
         let fs = self.context.context.filesystem();
-        let datafusion_ctx = Arc::new(datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new(),
-            Arc::clone(&self.context.context.datafusion_session.runtime_env()),
+        let datafusion_ctx = Arc::new(utilities::query_session::isolated(
+            &self.context.context.datafusion_session,
         ));
         crate::register_datafusion_functions(&datafusion_ctx)
             .map_other_context("register functions for temporal-reduce schema discovery")?;
@@ -2050,7 +2049,7 @@ impl TemporalReduceSqlFile {
                     let source_set =
                         bounded_source_set(cache_dir, scheme, source_nodes, read_lo_us);
                     require_complete_coverage(&source_set)?;
-                    source_set.table_provider().await.map_other()?
+                    source_set.table_provider(ctx).await.map_other()?
                 }
                 // Pond-native Parquet has no sidecars to be missing, so there is no
                 // coverage race to defend against here.

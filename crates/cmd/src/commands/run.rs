@@ -19,6 +19,7 @@ pub async fn run_command(
     ship_context: &ShipContext,
     config_path: &str,
     extra_args: Vec<String>,
+    read_only: bool,
 ) -> Result<()> {
     log::debug!(
         "Running configuration: {} with args: {:?}",
@@ -30,6 +31,7 @@ pub async fn run_command(
     let target = classify_target(config_path)?;
 
     match target {
+        TargetContext::Host(_) if read_only => Err(anyhow!("--read-only requires a pond node")),
         TargetContext::Host(_) => run_host_command(ship_context, config_path, extra_args).await,
         TargetContext::Pond(ref path) => {
             // Short name resolution: bare names (no leading /) resolve
@@ -40,7 +42,8 @@ pub async fn run_command(
                 path.clone()
             };
             let mut phases = RunPhases::new();
-            let result = run_pond_command(ship_context, &resolved, extra_args, &mut phases).await;
+            let result =
+                run_pond_command(ship_context, &resolved, extra_args, read_only, &mut phases).await;
             phases.report(&resolved, result.is_ok());
             result
         }
@@ -187,6 +190,7 @@ async fn run_pond_command(
     ship_context: &ShipContext,
     config_path: &str,
     extra_args: Vec<String>,
+    read_only: bool,
     phases: &mut RunPhases,
 ) -> Result<()> {
     // Open pond
@@ -199,8 +203,12 @@ async fn run_pond_command(
 
     log::debug!("Loaded factory modes: {:?}", all_factory_modes);
 
-    // Start write transaction for the entire operation
-    let mut tx = ship.begin_write(&ship_context.command_metadata()).await?;
+    let meta = ship_context.command_metadata();
+    let mut tx = if read_only {
+        ship.begin_read(&meta).await?
+    } else {
+        ship.begin_write(&meta).await?
+    };
     phases.enter("setup");
 
     match run_pond_command_impl(
@@ -275,6 +283,19 @@ async fn run_pond_command_impl(
         })?;
     super::run_summary::record_factory(&factory_name);
 
+    let snapshot_seq = tx
+        .as_pond()
+        .filter(|guard| guard.is_read_transaction())
+        .map(|guard| guard.txn_meta().txn_seq);
+    if snapshot_seq.is_some()
+        && FactoryRegistry::post_commit_access(&factory_name)
+            != Some(provider::PostCommitAccess::ReadOnly)
+    {
+        return Err(anyhow!(
+            "Factory '{factory_name}' does not support read-only execution"
+        ));
+    }
+
     // Read the configuration.
     // For file-based dynamic nodes, read via async_reader_path.
     // For directory-based dynamic nodes (e.g., git-ingest), retrieve
@@ -327,6 +348,9 @@ async fn run_pond_command_impl(
                 vec![mode.clone()]
             })
             .unwrap_or_else(|| {
+                if snapshot_seq.is_some() {
+                    return vec!["push".to_string()];
+                }
                 log::debug!(
                     "Factory '{}' has no mode set, using empty args (will default to 'push')",
                     factory_name
@@ -351,8 +375,12 @@ async fn run_pond_command_impl(
         factory_context = factory_context.with_effective_root(parent_wd.effective_root().clone());
     }
 
-    // Execute the configuration using the factory registry in write mode
-    let mut execution_context = ExecutionContext::pond_readwriter(args);
+    let mut execution_context = if let Some(seq) = snapshot_seq {
+        factory_context = factory_context.with_txn_seq(seq);
+        ExecutionContext::control_reader(args)
+    } else {
+        ExecutionContext::pond_readwriter(args)
+    };
     if let Some(host_root) = host_root {
         execution_context = execution_context.with_host_root(host_root);
     }

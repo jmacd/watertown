@@ -105,23 +105,25 @@ Elsewhere
 
 ### D4. Decode failures read as absent
 
-Each site below reads a malformed value as absent, so corrupt metadata takes the same branch as legacy metadata.
+At the incident revision each site below treated a malformed value as absent. The
+repair decodes version fields when listing or opening each record; consumers get
+typed values and never have to guess whether a parse failed.
 
 Read path
-- [ ] [`format/oteljson/mod.rs:77`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L77) and [`:467`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L467)
-- [ ] [`format_cache.rs:168`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L167-L169), `metadata_number`, which reads the event-time keys behind `version_max_event_time`
-- [ ] [`provider_api.rs:1272`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1272)
-- [ ] [`format/jsonlogs/legacy_bounds.rs:65`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/jsonlogs/legacy_bounds.rs#L65)
-- [ ] [`tlogfs/src/schema.rs:807`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/schema.rs#L804-L808), `OplogEntry::get_extended_attributes`
-- [ ] [`tlogfs/src/persistence.rs:5551`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L5548-L5572), the timestamp-column conflict check in `apply_exact_logical_attributes`. `ExtendedAttributes::from_json` rejects non-string values, so an existing blob that holds one reads as silent about the column; the check then passes and the new blob replaces the old one.
+- [x] [`format/oteljson/mod.rs:77`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L77) and [`:467`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L467)
+- [x] [`format_cache.rs:168`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L167-L169), `metadata_number`, which read the event-time keys behind `version_max_event_time`
+- [x] [`provider_api.rs:1272`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1272)
+- [x] [`format/jsonlogs/legacy_bounds.rs:65`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/jsonlogs/legacy_bounds.rs#L65)
+- [x] [`tlogfs/src/schema.rs:807`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/schema.rs#L804-L808), `OplogEntry::get_extended_attributes`
+- [x] [`tlogfs/src/persistence.rs:5551`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L5548-L5572), the timestamp-column conflict check in `apply_exact_logical_attributes`. An unrelated array-valued attribute no longer hides a conflicting timestamp column.
 
 Other readers of version metadata
-- [ ] `pond describe`: [`cmd/src/commands/describe.rs:490`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L490), [`:495`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L495), [`:532`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L532), and [`:537`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L537)
-- [ ] [`hydrovu/src/lib.rs:498`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L493-L499), which leaves a version out of the youngest-timestamp scan when its event-time keys fail to parse
+- [x] `pond describe`: [`cmd/src/commands/describe.rs:490`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L490), [`:495`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L495), [`:532`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L532), and [`:537`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L537)
+- [x] [`hydrovu/src/lib.rs:498`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L493-L499), the youngest-timestamp scan
 
 The same pattern in settings
-- [ ] [`steward/src/ship.rs:975`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L975) and [`:995`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L995), the log-retention settings
-- [ ] [`steward/src/control_table.rs:1032`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/control_table.rs#L1032), the birth timestamp, which becomes `0`
+- [x] [`steward/src/ship.rs:975`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L975) and [`:995`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L995), the log-retention settings
+- [x] [`steward/src/control_table.rs:1032`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/control_table.rs#L1032), the birth timestamp
 
 The rule for the repair: **absent** metadata means unknown and selects the conservative full read; **malformed** metadata is an error that names the file, version, and key. **Resolved by:** Step 0b, made structural by Step 2.
 
@@ -145,21 +147,24 @@ A semantic change to a reader or a key depends on someone remembering the bump. 
 
 tlogfs builds the production DataFusion session once ([`persistence.rs:2826–2898`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L2826-L2898)): a `FairSpillPool` sized by `POND_MEMORY_LIMIT_MB`, a cache manager, Parquet filter pushdown and reordering, file groups split by statistics, and a 64 KiB metadata size hint. [`complete_session_setup`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L2931-L2941) registers the TinyFS object store on it; that is the only production registration.
 
-Provider code builds its own sessions:
+At the incident revision provider code built its own sessions. Step 1 removed
+the throwaway contexts and made schema discovery inherit the transaction's
+runtime and query options:
 
-- [ ] five bare `SessionContext::new()` calls: [`format_cache.rs:367`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L367), [`provider_api.rs:426`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L426), [`:441`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L441), [`sql_derived/mod.rs:970`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L970), and [`:1011`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L1011)
-- [ ] [`temporal_reduce/mod.rs:977`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L977), which shares the production runtime and starts from a default `SessionConfig`
+- [x] five bare `SessionContext::new()` calls: [`format_cache.rs:367`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L367), [`provider_api.rs:426`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L426), [`:441`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L441), [`sql_derived/mod.rs:970`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L970), and [`:1011`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L1011)
+- [x] [`temporal_reduce/mod.rs:977`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L977), which shared the production runtime but started from a default `SessionConfig`
 
 A bare session uses DataFusion's default runtime and configuration: an unlimited memory pool, so operators run entirely in memory; default Parquet options; and an object store registry that lacks `tinyfs://`.
 
-Eighteen more production constructions live in other crates; Step 1 sorts them:
+Other production scans now use `utilities::query_session` or their caller's
+session. The three exceptions are schema-only validation and test helpers:
 
-- [ ] steward: `content_tree.rs` [1885](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L1885), [2147](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2147), [2276](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2276), [2325](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2325), and [2809](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2809); host-mode transactions in `host.rs` [89](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L89), [124](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L124), and [235](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L235); [`fsck.rs:158`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/fsck.rs#L158); [`inner_control/table.rs:877`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/inner_control/table.rs#L877); and [`reclaim.rs:120`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/reclaim.rs#L120)
-- [ ] sync-store: [`store.rs:1043`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/sync-store/src/store.rs#L1043) and [`publication.rs:444`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/sync-store/src/publication.rs#L444)
-- [ ] tlogfs: [`persistence.rs:1281`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L1281), in `query_oplog_by_txn_seq`
-- [ ] hydrovu: [`lib.rs:609`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L609), in `find_archive_youngest_micros`
-- [ ] query-foundation: SQL validation at [`sql.rs:279`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/query-foundation/src/sql.rs#L279), and the test kit at [`testkit.rs:155`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/query-foundation/src/testkit.rs#L155), which compiles into production
-- [ ] tinyfs: [`ProviderContext::new_for_testing`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tinyfs/src/context.rs#L490-L492), which compiles into production
+- [x] steward: `content_tree.rs` [1885](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L1885), [2147](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2147), [2276](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2276), [2325](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2325), and [2809](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/content_tree.rs#L2809); host-mode transactions in `host.rs` [89](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L89), [124](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L124), and [235](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/host.rs#L235); [`fsck.rs:158`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/fsck.rs#L158); [`inner_control/table.rs:877`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/inner_control/table.rs#L877); and [`reclaim.rs:120`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/reclaim.rs#L120)
+- [x] sync-store: [`store.rs:1043`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/sync-store/src/store.rs#L1043) and [`publication.rs:444`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/sync-store/src/publication.rs#L444)
+- [x] tlogfs: [`persistence.rs:1281`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L1281), in `query_oplog_by_txn_seq`
+- [x] hydrovu: [`lib.rs:609`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L609), in `find_archive_youngest_micros`
+- [x] query-foundation: SQL validation at [`sql.rs:279`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/query-foundation/src/sql.rs#L279), and the test kit at [`testkit.rs:155`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/query-foundation/src/testkit.rs#L155), which compiles into production
+- [x] tinyfs: [`ProviderContext::new_for_testing`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tinyfs/src/context.rs#L490-L492), which compiles into production
 
 **Cost in #232:** CI failure 1. [`build_multi_file_provider`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L1151) puts queryable files in one `tinyfs://` `ListingTable` and data-cast files in `MemTable`s, then [`union_providers_to_memtable`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L967-L986) collects their union in a bare session. `6a81a0c5` routed captured rollups through the production session (`read_source`). `sql-derived` still reaches the same union when one pattern matches both a queryable series or table file and a `FilePhysicalVersion` file; that path predates #232 (its current form dates from [`6c5a48e0`](https://github.com/jmacd/watertown/commit/6c5a48e0)) and fails with the same error. The existing tests exercise all-data-cast unions ([`sql_derived/mod.rs:1989`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L1989)). The union also holds every row in memory. **Resolved by:** Step 1.
 
@@ -192,7 +197,7 @@ These comments mark seams where two code paths must agree. Each repair step dele
 
 ## Part 3: Repair plan
 
-Each step is its own PR. A step changes behavior only to fix a defect listed above, and the Step 0a harness decides when it is done.
+Keep the steps separately reviewable on the development branch. A step changes behavior only to fix a defect listed above, and the Step 0a harness decides when it is done.
 
 | Step | Work | Resolves | Depends on |
 |---|---|---|---|
@@ -230,6 +235,19 @@ Seeds:
 
 **Done when:** scenarios 1–6 run in the required CI check.
 
+The required workspace test suite exercises the following pairs. The OTLP
+reference decodes the original bytes as a single file, with no version listing,
+sidecars, lineage or source map. The warm arm opens the normal pond provider.
+
+| Scenarios | Regression test |
+|---|---|
+| 1, 2, 5 | `cmd/tests/otlp_differential.rs`: run the actual ingester, compare the archive, pivot and hourly sum after each append, and check the version count and aggregate file modification times on an idle retry. `cached_otel_reads_skip_zero_point_versions_before_io` also exercises a reordered proof. |
+| 3 | `warm_captured_count_includes_each_derived_file_with_shared_inputs`: compare a warm count with a SQL count over explicit membership, including an alias and a separate dangling capture. |
+| 4 | `bounded_otel_reads_each_record_of_a_repeated_version`: compare the warm pivot with the complete original byte stream before checking the version watermark. |
+| 6 | `imports_every_node_kind_and_verifies_the_logical_contract`: compare OTLP results in the source and restored ponds with the same original stream, alongside the byte and attribute checks. |
+| 7 | `mixed_parquet_cast_and_series_scan_in_the_transaction_session`: a `sql-derived` union reads a TinyFS series and the current data-file revision, preserving duplicate rows. |
+| 8 | `otel_interleaved_chunks_scan_at_constant_width`: check the rows and maximum stage width for 320 chunks with the production memory pool and Parquet settings. |
+
 ### Step 0b: Loud metadata decoding
 
 Make the metadata accessors return `Result` and follow the compiler to every caller; the D4 checklist, which came from a pattern search, is the starting point. A malformed version value becomes an error that names the file, version, and key, and a malformed setting names its key. Absence keeps its "unknown" meaning. **Done when:** the D4 checklist is empty and every metadata accessor reports a parse failure as an error.
@@ -243,6 +261,15 @@ Move the `temporal_reduce/mod.rs` tests (L4504–9589) to `temporal_reduce/tests
 One constructor derives every provider session from the production session: the same `RuntimeEnv` (memory pool, object store registry, cache manager) and the same `SessionConfig`. Replace the six provider constructions in D7, and prefer returning `DataFrame::into_view()` from the union over collecting into a `MemTable`, so the caller's memory pool governs execution. Then ban `SessionContext::new` and its variants with Clippy's `disallowed-methods` in `clippy.toml`, with an `#[allow]` on the builder. CI's [Clippy run](https://github.com/jmacd/watertown/blob/ad9f75e3/.github/workflows/rust-ci.yml#L77) lints non-test targets, so tests keep their own sessions and the ban reaches the eighteen other production constructions in D7: the ones that scan pond data or serve queries move to the builder, and the rest carry an `#[allow]` that states the reason. **Done when:** Clippy rejects a new bare session in production code, each existing construction uses the builder or states its reason, and harness scenarios 7 and 8 pass.
 
 ### Step 2: Typed version metadata
+
+`tinyfs::LogicalAttributes` now carries a checked JSON object, typed timestamp
+and OTLP accessors, and the canonical bytes used in leaf identity. The
+in-memory and TLogFS writers accept the same type. Capsule import applies
+attributes to the version writer before shutdown for both series and ordinary
+files; the round-trip scenario includes nested arrays on an ordinary file.
+Plain host files cannot store pond attributes and report that limitation.
+The existing canonical encoder and its golden hash tests still define the wire
+format. No stored leaves are migrated or rehashed.
 
 One module owns every metadata key and attribute: the event-time range, logical attributes, OTLP proofs, `gauge_columns`, and the timestamp column. Attribute values are JSON values. One writer replaces the raw-bytes `set_exact_logical_attributes`, and one reader replaces `ExtendedAttributes::from_json` and the by-name lookups. "Verified empty", "validated point-time range", and "unknown" become enum variants. Legacy forms decode in this module only, so removing older formats after migration touches one file. **Done when:** the eleven files in D3 use the typed API, series and non-series capsule entries restore through one path, and the string `"extended_attributes"` appears only in this module and the storage schema.
 

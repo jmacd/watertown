@@ -289,12 +289,9 @@ async fn appends_output_and_progress_in_one_tinyfs_version() -> Result<()> {
         .expect("materialized versions");
     assert_eq!(versions.len(), 1);
     let attributes = versions[0]
-        .extended_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("extended_attributes"))
-        .expect("materialization progress attributes");
-    let attributes: serde_json::Value =
-        serde_json::from_str(attributes).expect("valid progress JSON");
+        .attributes()
+        .expect("materialization progress attributes")
+        .as_value();
     assert_eq!(
         attributes["watertown.materialization.recipe_id"],
         "recipe-0001"

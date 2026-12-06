@@ -152,6 +152,12 @@ struct HostFileWriter {
 
 #[async_trait]
 impl crate::file::FileMetadataWriter for HostFileWriter {
+    fn set_logical_attributes(&mut self, _attrs: crate::LogicalAttributes) -> error::Result<()> {
+        Err(crate::Error::Other(
+            "host files do not persist pond logical attributes".into(),
+        ))
+    }
+
     fn set_temporal_metadata(&mut self, _min: i64, _max: i64, _timestamp_column: String) {
         // No-op: host files don't track temporal metadata
     }

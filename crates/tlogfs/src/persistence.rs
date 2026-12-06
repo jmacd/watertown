@@ -14,7 +14,7 @@ use arrow::datatypes::UInt16Type;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::execution::context::SessionContext;
 use deltalake::DeltaTable;
 use deltalake::kernel::CommitInfo;
 use deltalake::protocol::SaveMode;
@@ -342,35 +342,50 @@ fn file_version_info_from_metadata(
         })?;
     let extended_metadata =
         if record.file_type.is_series_file() || record.file_type == EntryType::FilePhysicalSeries {
-            let mut metadata = HashMap::new();
-            if let (Some(minimum), Some(maximum)) = (record.min_event_time, record.max_event_time) {
-                _ = metadata.insert("min_event_time".to_string(), minimum.to_string());
-                _ = metadata.insert("max_event_time".to_string(), maximum.to_string());
-            }
-            if let Some(attributes) = &record.extended_attributes {
-                _ = metadata.insert("extended_attributes".to_string(), attributes.clone());
-            }
-            if let Some(through) = record.collapsed_through {
-                // A merged row has a fresh physical version but contributes bytes
-                // at the original range position, including for format-cache reads.
-                _ = metadata.insert(
-                    "collapsed_from".to_string(),
-                    record.collapsed_from.unwrap_or(0).to_string(),
-                );
-                _ = metadata.insert("collapsed_through".to_string(), through.to_string());
-            }
-            if let Some(fingerprint) = &record.series_schema_fingerprint {
-                _ = metadata.insert("series_schema_fingerprint".to_string(), fingerprint.clone());
-            }
-            if let Some(hash) = &record.logical_leaf_hash {
-                _ = metadata.insert("logical_leaf_hash".to_string(), hash.clone());
-            }
-            if let Some(count) = record.logical_count {
-                _ = metadata.insert("logical_count".to_string(), count.to_string());
-            }
-            Some(metadata)
+            let (min_event_time, max_event_time) =
+                record.min_event_time.zip(record.max_event_time).unzip();
+            Some(
+                tinyfs::VersionMetadata {
+                    min_event_time,
+                    max_event_time,
+                    collapsed_from: record
+                        .collapsed_through
+                        .map(|_| record.collapsed_from.unwrap_or(0)),
+                    collapsed_through: record.collapsed_through,
+                    attributes: record
+                        .extended_attributes
+                        .as_deref()
+                        .map(|s| tinyfs::version_metadata::decode_attributes(id, record.version, s))
+                        .transpose()?,
+                    logical_leaf_hash: record.logical_leaf_hash,
+                    logical_count: record
+                        .logical_count
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|e| {
+                            tinyfs::Error::Other(format!(
+                                "file {id} version {}: invalid logical_count: {e}",
+                                record.version
+                            ))
+                        })?,
+                    series_schema_fingerprint: record.series_schema_fingerprint,
+                    ..Default::default()
+                }
+                .checked(id, record.version)?,
+            )
         } else {
-            None
+            record
+                .extended_attributes
+                .as_deref()
+                .map(|s| {
+                    tinyfs::version_metadata::decode_attributes(id, record.version, s).map(
+                        |attrs| tinyfs::VersionMetadata {
+                            attributes: Some(attrs),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .transpose()?
         };
     Ok(FileVersionInfo {
         version: record.version as u64,
@@ -1278,7 +1293,7 @@ impl OpLogPersistence {
         txn_seq: Option<i64>,
     ) -> Result<Vec<(String, String, i64)>, TLogFSError> {
         // Create SessionContext and register the oplog table
-        let ctx = SessionContext::new();
+        let ctx = utilities::query_session::pond_session()?;
         let provider = self.table.table_provider().await?;
         _ = ctx.register_table("oplog", provider).map_err(|e| {
             TLogFSError::ArrowMessage(format!("Failed to register oplog table: {}", e))
@@ -1565,8 +1580,8 @@ impl State {
 
             let newest = window.last().expect("window is non-empty");
             let timestamp_column = newest
-                .get_extended_attributes()
-                .map(|a| a.timestamp_column().to_string())
+                .get_extended_attributes()?
+                .and_then(|a| a.timestamp_column().map(str::to_owned))
                 .filter(|s| !s.is_empty());
             let min_event = window.iter().filter_map(|r| r.min_event_time).min();
             let max_event = window.iter().filter_map(|r| r.max_event_time).max();
@@ -1664,16 +1679,14 @@ impl State {
 
             let mut entry = match (content_ref, &temporal) {
                 (crate::file_writer::ContentRef::Small(content), Some((min, max, col))) => {
-                    let mut ea = crate::schema::ExtendedAttributes::default();
-                    _ = ea.set_timestamp_column(col);
+                    let ea = crate::schema::ExtendedAttributes::for_timestamp(col, None);
                     OplogEntry::new_file_series(id, now, version, content, *min, *max, ea, txn_seq)
                 }
                 (crate::file_writer::ContentRef::Small(content), None) => {
                     OplogEntry::new_small_file(id, now, version, content, txn_seq)
                 }
                 (crate::file_writer::ContentRef::Large(b3, size), Some((min, max, col))) => {
-                    let mut ea = crate::schema::ExtendedAttributes::default();
-                    _ = ea.set_timestamp_column(col);
+                    let ea = crate::schema::ExtendedAttributes::for_timestamp(col, None);
                     OplogEntry::new_large_file_series(
                         id,
                         now,
@@ -2404,7 +2417,7 @@ impl PersistenceLayer for State {
     async fn set_extended_attributes(
         &self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: tinyfs::LogicalAttributes,
     ) -> TinyFSResult<()> {
         let _mutation = self.coherence.begin_mutation()?;
         self.inner
@@ -2641,7 +2654,7 @@ impl State {
         bao_outboard: Option<Vec<u8>>,
         collapsed_through: Option<i64>,
         mtime: Option<i64>,
-        exact_logical_attributes: Option<Vec<u8>>,
+        exact_logical_attributes: Option<tinyfs::LogicalAttributes>,
     ) -> Result<(), TLogFSError> {
         let _mutation = self.begin_mutation()?;
         self.inner
@@ -2810,8 +2823,7 @@ fn extract_series_temporal_metadata(
         global_max = global_max.max(batch_max);
     }
 
-    let mut extended_attrs = ExtendedAttributes::default();
-    _ = extended_attrs.set_timestamp_column(&time_col);
+    let extended_attrs = ExtendedAttributes::for_timestamp(&time_col, None);
 
     Ok((extended_attrs, global_min, global_max))
 }
@@ -2823,80 +2835,7 @@ impl InnerState {
         txn_seq: i64,
         large_file_options: crate::large_files::LargeFileOptions,
     ) -> Result<Self, TLogFSError> {
-        // Create the SessionContext with caching enabled (64MiB limit)
-        use datafusion::execution::{
-            cache::cache_manager::CacheManagerConfig, memory_pool::FairSpillPool,
-            runtime_env::RuntimeEnvBuilder,
-        };
-
-        // Enable DataFusion file statistics and list files caching (64MiB total)
-        let cache_config = CacheManagerConfig::default()
-            .with_file_statistics_cache_limit(32 * 1024 * 1024)
-            .with_list_files_cache_limit(32 * 1024 * 1024);
-
-        // Use FairSpillPool instead of GreedyMemoryPool: divides memory fairly
-        // among all spillable consumers, triggering spill-to-disk instead of OOM
-        // when any consumer exceeds its fair share.  POND_MEMORY_LIMIT_MB lets an
-        // operator raise the cap on roomy hosts or lower it on small boards like
-        // the 2GB BeaglePlay; unset or unparseable falls back to 512 MiB.
-        let pool_mb = std::env::var("POND_MEMORY_LIMIT_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|m| *m >= 64)
-            .unwrap_or(512);
-        let pool = Arc::new(FairSpillPool::new(pool_mb * 1024 * 1024));
-
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .with_memory_pool(pool)
-            .build_arc()
-            .map_err(|e| {
-                TLogFSError::ArrowMessage(format!("Failed to create runtime environment: {}", e))
-            })?;
-
-        let mut session_config = SessionConfig::default()
-            .with_target_partitions(2) // Limit parallelism to reduce memory pressure
-            .with_information_schema(true);
-
-        // Enable late-materialization filter pushdown in Parquet reader.
-        // Filters are evaluated during decode: timestamp column decoded first,
-        // non-matching rows skipped before decoding remaining columns.
-        // Critical for time-scoped queries (WHERE timestamp >= cutoff).
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .pushdown_filters = true;
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .reorder_filters = true;
-
-        // Per-version cache files have non-overlapping time ranges.
-        // This enables bin-packing that groups files with non-overlapping
-        // statistics into ordered streams, eliminating merge-sort.
-        session_config
-            .options_mut()
-            .execution
-            .split_file_groups_by_statistics = true;
-
-        // Read Parquet footer in a single I/O (last 64KB) instead of two
-        // separate reads (8-byte footer length, then metadata).
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .metadata_size_hint = Some(64 * 1024);
-
-        let ctx = Arc::new(SessionContext::new_with_config_rt(
-            session_config,
-            runtime_env,
-        ));
-
-        debug!(
-            "[LIST] ENABLED DataFusion: FairSpillPool {pool_mb} MiB, pushdown_filters, reorder_filters, split_file_groups_by_statistics, metadata_size_hint=64KB, parallelism=2"
-        );
+        let ctx = Arc::new(utilities::query_session::pond_session()?);
 
         // Register the fundamental delta_table for direct DeltaTable queries
         debug!(
@@ -3928,7 +3867,7 @@ impl InnerState {
         bao_outboard: Option<Vec<u8>>,
         collapsed_through: Option<i64>,
         mtime: Option<i64>,
-        exact_logical_attributes: Option<Vec<u8>>,
+        exact_logical_attributes: Option<tinyfs::LogicalAttributes>,
     ) -> Result<(), TLogFSError> {
         debug!("store_file_content_ref_transactional called for node_id={id}");
         if collapsed_through.is_some() && !id.node_id().is_index() {
@@ -3969,8 +3908,8 @@ impl InnerState {
                                 timestamp_column,
                             } => {
                                 use crate::schema::ExtendedAttributes;
-                                let mut extended_attrs = ExtendedAttributes::default();
-                                _ = extended_attrs.set_timestamp_column(&timestamp_column);
+                                let extended_attrs =
+                                    ExtendedAttributes::for_timestamp(&timestamp_column, None);
 
                                 OplogEntry::new_file_series(
                                     id,
@@ -4000,8 +3939,8 @@ impl InnerState {
                                 timestamp_column,
                             } => {
                                 use crate::schema::ExtendedAttributes;
-                                let mut extended_attrs = ExtendedAttributes::default();
-                                _ = extended_attrs.set_timestamp_column(&timestamp_column);
+                                let extended_attrs =
+                                    ExtendedAttributes::for_timestamp(&timestamp_column, None);
 
                                 OplogEntry::new_file_series(
                                     id,
@@ -4038,8 +3977,8 @@ impl InnerState {
                                 timestamp_column,
                             } => {
                                 use crate::schema::ExtendedAttributes;
-                                let mut extended_attrs = ExtendedAttributes::default();
-                                _ = extended_attrs.set_timestamp_column(&timestamp_column);
+                                let extended_attrs =
+                                    ExtendedAttributes::for_timestamp(&timestamp_column, None);
 
                                 OplogEntry::new_large_file_series(
                                     id,
@@ -4071,8 +4010,8 @@ impl InnerState {
                                 timestamp_column,
                             } => {
                                 use crate::schema::ExtendedAttributes;
-                                let mut extended_attrs = ExtendedAttributes::default();
-                                _ = extended_attrs.set_timestamp_column(&timestamp_column);
+                                let extended_attrs =
+                                    ExtendedAttributes::for_timestamp(&timestamp_column, None);
 
                                 OplogEntry::new_large_file_series(
                                     id,
@@ -5406,7 +5345,7 @@ impl InnerState {
     async fn set_extended_attributes(
         &mut self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: tinyfs::LogicalAttributes,
     ) -> TinyFSResult<()> {
         debug!("set_extended_attributes searching for node_id={id}");
         let records_count = self.records.len();
@@ -5442,136 +5381,51 @@ impl InnerState {
             ))
         })?;
 
-        let attrs_count = attributes.len();
-        info!(
-            "set_extended_attributes processing attributes for node {id} at index {index}, attrs_count: {attrs_count}"
-        );
-
-        // Store remaining attributes as JSON (if any)
-        if !attributes.is_empty() {
-            let attributes_json = serde_json::to_string(&attributes)
-                .map_other_context("Failed to serialize extended attributes")?;
-            self.records[index].extended_attributes = Some(attributes_json);
-
-            // BLOCKER item 2 (`docs/logical-series-identity-design.md`): a
-            // nonempty `FilePhysicalSeries`/`TablePhysicalSeries` row's
-            // `logical_leaf_hash` commits to its `extended_attributes`
-            // (`crate::series_identity::hash_file_series_content`/
-            // `stamp_logical_leaf`'s table branch). Mutating the attributes
-            // in place above without recomputing that hash would leave the
-            // still-pending row internally inconsistent -- its persisted
-            // `logical_leaf_hash` would no longer match what a reader (or
-            // this pond's own later fold) independently recomputes from the
-            // row's own persisted fields. Re-stamp here, before this
-            // transaction can commit, so the invariant holds; a no-op for
-            // every non-series `EntryType` and for a leafless row (content
-            // is unchanged, so re-stamping the same leafless row that was
-            // already empty stays leafless).
-            let pond_path = self.path.clone();
-            crate::series_identity::stamp_logical_leaf(&pond_path, &mut self.records[index])
-                .await
-                .map_other_context(
-                    "Failed to re-stamp logical leaf identity after extended attribute change",
-                )?;
-        }
-
+        // Attributes participate in the hash; publish the changed pending row
+        // only after its replacement hash has also been computed.
+        let mut row = self.records[index].clone();
+        apply_exact_logical_attributes(&mut row, Some(attributes)).map_other()?;
+        crate::series_identity::stamp_logical_leaf(&self.path, &mut row)
+            .await
+            .map_other_context(
+                "Failed to re-stamp logical leaf identity after extended attribute change",
+            )?;
+        self.records[index] = row;
         Ok(())
     }
 }
 
-/// Adopt `exact_attributes` (already-canonical logical-attributes bytes, as
-/// [`sync_store::content::encode_canonical_attributes`] would produce them)
-/// onto `entry`'s `extended_attributes` field verbatim, in place of whatever
-/// [`FileMetadata::Series`]'s `timestamp_column`-only reconstruction already
-/// wrote there -- release blocker item 2
-/// (`docs/logical-series-identity-design.md`): a writer that only calls
-/// [`tinyfs::FileMetadataWriter::set_temporal_metadata`] can round-trip
-/// exactly one attribute key (the timestamp column); any other key a source
-/// leaf carried via a raw attribute setter would otherwise be silently
-/// dropped when reconstructing a replicated version's attributes.
-///
-/// A no-op when `exact_attributes` is `None` (the ordinary write path, which
-/// never sets it).
-///
-/// [`FileMetadata::Series`]: crate::file_writer::FileMetadata::Series
-///
-/// # Errors
-///
-/// Returns an error if `exact_attributes` is `Some` but `entry.file_type` is
-/// not `FilePhysicalSeries`/`TablePhysicalSeries` (only these carry v2
-/// logical-series identity, so this parameter is caller-internal misuse for
-/// any other kind), if the bytes are not valid UTF-8 or not exactly
-/// canonical logical-attributes JSON (byte-identical to what
-/// `encode_canonical_attributes` would produce for the same content), or if
-/// they name a `watertown.timestamp_column` that disagrees with whatever
-/// `metadata` already established for this write -- an ambiguous conflict
-/// between two sources of truth for the same column, rejected rather than
-/// silently preferring one.
+/// A pending version's explicit attributes must agree with the temporal writer
+/// when both name the timestamp column.
 fn apply_exact_logical_attributes(
     entry: &mut OplogEntry,
-    exact_attributes: Option<Vec<u8>>,
+    exact_attributes: Option<tinyfs::LogicalAttributes>,
 ) -> Result<(), TLogFSError> {
-    let Some(bytes) = exact_attributes else {
+    let Some(new) = exact_attributes else {
         return Ok(());
     };
-    if !matches!(
-        entry.file_type,
-        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries
-    ) {
-        return Err(TLogFSError::Internal(format!(
-            "exact logical attributes were supplied for node {} but its entry type is {:?}, not \
-             a v2 logical series -- caller error",
-            entry.node_id, entry.file_type
+    let existing = entry.get_extended_attributes()?;
+    let key = tinyfs::version_metadata::TIMESTAMP_COLUMN;
+    if let (Some(old), Some(new)) = (
+        existing
+            .as_ref()
+            .and_then(tinyfs::LogicalAttributes::timestamp_column),
+        new.timestamp_column(),
+    ) && old != new
+    {
+        return Err(TLogFSError::ArrowMessage(format!(
+            "file {} version {}: exact logical attributes name timestamp column {new} but this write \
+             already established column {old}; ambiguous conflict for {key}",
+            entry.node_id, entry.version
         )));
     }
-    let json = String::from_utf8(bytes).map_err(|e| {
-        TLogFSError::ArrowMessage(format!("exact logical attributes are not valid utf-8: {e}"))
-    })?;
-    let canonical = sync_store::content::encode_canonical_attributes(&json).map_err(|e| {
-        TLogFSError::ArrowMessage(format!("exact logical attributes are not valid JSON: {e}"))
-    })?;
-    if canonical.as_slice() != json.as_bytes() {
-        return Err(TLogFSError::ArrowMessage(
-            "exact logical attributes bytes are not already canonical (sorted keys, no \
-             insignificant whitespace)"
-                .to_string(),
-        ));
-    }
-    // A conflict check against whatever `timestamp_column` the ordinary
-    // metadata path already wrote: both name the same well-known key, and
-    // disagreeing would mean the writer told two different code paths two
-    // different truths about which column is authoritative. Read the raw
-    // key rather than `ExtendedAttributes::timestamp_column()`'s
-    // default-fallback accessor, so an existing attributes blob that simply
-    // never mentioned the column (e.g. a synthesized empty-content stamp)
-    // is not mistaken for an explicit, conflicting claim.
-    if let Some(existing_json) = &entry.extended_attributes {
-        let existing_column: Option<String> =
-            crate::schema::ExtendedAttributes::from_json(existing_json)
-                .ok()
-                .and_then(|attrs| {
-                    attrs
-                        .attributes
-                        .get(crate::schema::watertown::TIMESTAMP_COLUMN)
-                        .cloned()
-                });
-        let new_column: Option<String> = serde_json::from_str::<serde_json::Value>(&json)
-            .ok()
-            .and_then(|v| {
-                v.get(crate::schema::watertown::TIMESTAMP_COLUMN)
-                    .and_then(|c| c.as_str())
-                    .map(str::to_string)
-            });
-        if let (Some(existing_column), Some(new_column)) = (&existing_column, &new_column)
-            && existing_column != new_column
-        {
-            return Err(TLogFSError::ArrowMessage(format!(
-                "exact logical attributes name timestamp column {new_column:?} but this write \
-                 already established column {existing_column:?}; ambiguous conflict"
-            )));
+    entry.extended_attributes = Some(
+        match entry.file_type {
+            EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries => new.as_json(),
+            _ => new.as_tree_json(),
         }
-    }
-    entry.extended_attributes = Some(json);
+        .to_owned(),
+    );
     Ok(())
 }
 

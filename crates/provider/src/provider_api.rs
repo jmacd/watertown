@@ -124,6 +124,14 @@ impl Provider {
         _ctx: &SessionContext,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        self.table_for_file(url_str, bounds).await
+    }
+
+    async fn table_for_file(
+        &self,
+        url_str: &str,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let url = Url::parse(url_str)?;
 
         // Check for wildcards - caller should expand patterns
@@ -423,25 +431,19 @@ impl Provider {
                 return Err(Error::NoFilesMatched(url_str.to_string()));
             }
 
-            let ctx = SessionContext::new();
             for (node_path, _captures) in &matches {
                 let file_path = node_path.path();
                 let file_url = url.with_path(&file_path.to_string_lossy());
                 let file_url_str = file_url.to_string();
 
-                let table_provider = self
-                    .create_table_provider_bounded(&file_url_str, &ctx, bounds)
-                    .await?;
+                let table_provider = self.table_for_file(&file_url_str, bounds).await?;
                 callback(table_provider, file_path.display().to_string()).await?;
             }
 
             Ok(matches.len())
         } else {
             // Single file
-            let ctx = SessionContext::new();
-            let table_provider = self
-                .create_table_provider_bounded(url_str, &ctx, bounds)
-                .await?;
+            let table_provider = self.table_for_file(url_str, bounds).await?;
             callback(table_provider, path.to_string()).await?;
             Ok(1)
         }
@@ -921,7 +923,7 @@ impl Provider {
                     files.len(),
                     url,
                 );
-                return set.table_provider().await;
+                return set.table_provider(ctx).await;
             }
         }
 
@@ -1046,27 +1048,12 @@ impl Provider {
                         // Unindexed legacy versions cannot be pruned anyway.
                         continue;
                     }
-                    let attributes: Option<serde_json::Value> = version
-                        .extended_metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("extended_attributes"))
-                        .map(|raw| serde_json::from_str(raw))
-                        .transpose()
-                        .map_err(|error| {
-                            Error::InvalidUrl(format!(
-                                "Invalid event-time attributes for {id} version {}: {error}",
-                                version.version
-                            ))
-                        })?;
+                    let attributes = version.attributes();
                     let recorded = if let Some(format) = &format {
-                        attributes
-                            .as_ref()
-                            .and_then(|attrs| format.event_time_axis(attrs))
+                        attributes.and_then(|attrs| format.event_time_axis(attrs))
                     } else {
                         attributes
-                            .as_ref()
-                            .and_then(|attrs| attrs.get("watertown.timestamp_column"))
-                            .and_then(serde_json::Value::as_str)
+                            .and_then(tinyfs::LogicalAttributes::timestamp_column)
                             .map(|column| crate::format::EventTimeAxis {
                                 column: column.to_owned(),
                                 encoding: None,
@@ -1076,9 +1063,7 @@ impl Provider {
                         if url.full_scheme() == "jsonlogs"
                             && id.entry_type() == tinyfs::EntryType::FilePhysicalSeries
                             && let Some(hint) =
-                                crate::format::jsonlogs::legacy_bounds::candidate_column(
-                                    attributes.as_ref(),
-                                )
+                                crate::format::jsonlogs::legacy_bounds::candidate_column(attributes)
                         {
                             legacy.push((hint.map(str::to_owned), version));
                             continue;
@@ -1265,16 +1250,10 @@ impl Provider {
                 if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
                     continue;
                 }
-                let metadata = version.extended_metadata.as_ref();
-                let parse = |name: &str| {
-                    metadata
-                        .and_then(|values| values.get(name))
-                        .and_then(|value| value.parse::<i64>().ok())
-                };
                 let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
                     crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
                 } else {
-                    (parse("min_event_time"), parse("max_event_time"))
+                    version.event_times()
                 };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
                     identity: source_version_key(&node_id, &version),
@@ -1562,11 +1541,13 @@ mod tests {
                 .write_all(b"{\"resourceMetrics\":[]}\n")
                 .await
                 .unwrap();
-            writer.set_exact_logical_attributes(
-                crate::format::oteljson::NO_POINTS_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec(),
-            );
+            writer.set_logical_attributes(
+                if path == "/two.json" {
+                    tinyfs::LogicalAttributes::parse(br#"{ "watertown.oteljson.point_time":"v2", "watertown.oteljson.metric_points":"0" }"#).unwrap()
+                } else {
+                    tinyfs::LogicalAttributes::otlp_empty()
+                },
+            ).unwrap();
             writer.shutdown().await.unwrap();
         }
         // A previous build may already have written a sidecar for this version.

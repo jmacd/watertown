@@ -119,8 +119,9 @@ register_executable_factory!(
 ```
 
 Existing executable factories default to `ReadWrite`. Steward invokes
-read-only factories with `ExecutionMode::ControlReader`; manual `pond run`
-continues to use `PondReadWriter`.
+read-only factories with `ExecutionMode::ControlReader`. Manual `pond run`
+uses `PondReadWriter` by default; `pond run --read-only` opens a committed
+read snapshot and accepts only factories registered for read-only execution.
 
 ## 4. Monitor configuration
 
@@ -397,8 +398,8 @@ listener at:
 Resetting an instance removes and recreates its monitor directory so an old
 status report cannot survive a pond reset.
 
-Each staging or production site build copies the exact four environment-local
-reports into its atomic build:
+Each site build retains environment-local snapshots. The same-origin public
+URLs are:
 
 ```text
 /pond-status/water/status.json
@@ -407,11 +408,19 @@ reports into its atomic build:
 /pond-status/site/status.json
 ```
 
-The public browser reads these same-origin copies and never connects to
-Watershop. The operations page renders all four ponds; the water monitoring
-page renders the water checks and their graph links. Because reports are
-published with the site, public freshness follows the site build cadence and
-the client marks reports older than six hours as stale.
+The three producer URLs serve live reports independently of site builds:
+directly on staging, and from a five-minute status sync on the production
+cloud host. The site URL stays with the published build and includes the
+`Site build` check. The operations page also reads a separate `run.json` per
+pond: systemd records its terminal outcome even when ingest or build fails.
+A failed run alarms until the next success. Sensor reports keep their own
+generation time; the browser marks them stale after six hours.
+
+Water, septic and Noyo publish after each commit, and a five-minute host timer
+also runs `pond run --read-only /system/run/00-monitor push` independently of
+producer ticks. This advances the evaluation clock without inventing a commit
+or advancing the observation time. Publishers lock the output directory, and a
+report from a newer transaction is kept when an older evaluation finishes last.
 
 ## 9. Failure and audit policy
 
@@ -440,7 +449,7 @@ report success after a failed status publication.
 
 The first slice intentionally does not provide:
 
-- missing-data, freshness, or maximum-gap alarms;
+- a general maximum-gap policy across all check types;
 - a requirement for observations to cover the full three-hour window;
 - hysteresis or a sustained healthy period before recovery;
 - durable monitor evaluation and transition series in the pond;
@@ -448,13 +457,7 @@ The first slice intentionally does not provide:
 - a long-running status service;
 - authentication beyond Watershop's existing local-network Caddy exposure;
 - per-check deadlines, result-row limits, or memory budgets beyond existing
-  DataFusion and process limits; or
-- periodic reevaluation when a producer run makes no data commit.
+  DataFusion and process limits.
 
-The last point matters for dead-man monitoring: a stopped source can also stop
-new commits, leaving the last static page in place. The generated timestamp
-makes that visible to a human, but automatic stale-data alerting requires a
-separate periodic evaluator or a freshness-aware self-monitor. Alert push
-should be added only after freshness and recovery semantics are chosen; it
-should consume the already-published status rather than evaluate a different
-rule.
+Push notifications should consume the published status rather than evaluate a
+different rule.

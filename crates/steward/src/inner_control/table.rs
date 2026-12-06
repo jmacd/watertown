@@ -874,7 +874,7 @@ fn url_from_path(path: &Path) -> Result<Url> {
 }
 
 async fn build_session_ctx(table: &DeltaTable) -> Result<Arc<SessionContext>> {
-    let mut ctx = SessionContext::new();
+    let mut ctx = utilities::query_session::pond_session()?;
     datafusion_functions_json::register_all(&mut ctx)?;
     _ = ctx.register_table(TABLE_NAME, table.table_provider().await?)?;
     Ok(Arc::new(ctx))

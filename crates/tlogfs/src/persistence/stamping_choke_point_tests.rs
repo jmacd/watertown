@@ -3,6 +3,25 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow_array::{Int64Array, RecordBatch};
 use tempfile::TempDir;
 
+#[tokio::test]
+async fn exact_attributes_cannot_replace_a_conflicting_column_beside_an_array() {
+    let (_dir, persistence) = new_test_persistence().await;
+    let id = series_id(&persistence, EntryType::FilePhysicalSeries);
+    let mut entry = crate::schema::OplogEntry::new_small_file(id, 1, 7, b"data".to_vec(), 1);
+    let existing =
+        r#"{"watertown.oteljson.gauge_columns":["flow"],"watertown.timestamp_column":"source"}"#;
+    entry.extended_attributes = Some(existing.to_owned());
+    let error = super::apply_exact_logical_attributes(
+        &mut entry,
+        Some(tinyfs::LogicalAttributes::for_timestamp("other", None)),
+    )
+    .expect_err("unrelated array-valued attributes cannot hide a conflict");
+    for detail in ["version 7", "watertown.timestamp_column", "source", "other"] {
+        assert!(error.to_string().contains(detail), "{error}");
+    }
+    assert_eq!(entry.extended_attributes.as_deref(), Some(existing));
+}
+
 fn parquet_bytes(values: &[i64]) -> Vec<u8> {
     let schema = std::sync::Arc::new(Schema::new(vec![
         Field::new("timestamp", DataType::Int64, false),

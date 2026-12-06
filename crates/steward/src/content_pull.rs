@@ -3875,12 +3875,12 @@ async fn apply_ops(
                         let writer = pwd
                             .create_file_with_id(name, parse_node_id(node_id)?)
                             .await?;
-                        write_version(pwd, name, writer, first, *entry_type, remote).await?;
+                        write_version(name, writer, first, *entry_type, remote).await?;
                     }
                 }
                 for version in remaining {
                     let writer = pwd.async_writer_path_with_type(name, *entry_type).await?;
-                    write_version(pwd, name, writer, version, *entry_type, remote).await?;
+                    write_version(name, writer, version, *entry_type, remote).await?;
                 }
             }
             ApplyOp::Symlink {
@@ -4128,7 +4128,6 @@ async fn prepare_pack_objects(
 /// blob store in bounded chunks, re-hashing to enforce content addressing so a
 /// large blob never lands in a single buffer (D7).
 async fn write_version(
-    parent_wd: &WD,
     name: &str,
     mut writer: std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
     version: &PlannedVersion,
@@ -4143,7 +4142,7 @@ async fn write_version(
             stream_external_blob(&mut writer, *hash, remote).await?;
         }
     }
-    finalize_writer(parent_wd, name, writer, entry_type, &version.meta).await
+    finalize_writer(name, writer, entry_type, &version.meta).await
 }
 
 /// Stream a large external blob from the remote blob store into `writer` in
@@ -4199,7 +4198,6 @@ async fn stream_external_blob(
 /// from the parquet footer it just wrote (which also shuts the writer down);
 /// every other kind just closes, leaving the bounds NULL as before.
 pub(crate) async fn finalize_writer(
-    parent_wd: &WD,
     name: &str,
     mut writer: std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
     entry_type: EntryType,
@@ -4208,35 +4206,42 @@ pub(crate) async fn finalize_writer(
     if let Some(mtime) = meta.timestamp {
         writer.set_mtime(mtime);
     }
-    let series = matches!(
-        entry_type,
-        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries
-    );
-    if series && let Some(json) = &meta.extended_attributes {
-        let attrs = sync_store::content::encode_canonical_attributes(json).map_err(|error| {
-            StewardError::Content(format!("logical attributes for {name:?}: {error}"))
-        })?;
-        writer.set_exact_logical_attributes(attrs);
+    let apply = (|| -> Result<(), StewardError> {
+        let attrs = meta
+            .extended_attributes
+            .as_deref()
+            .map(|s| tinyfs::LogicalAttributes::parse(s.as_bytes()))
+            .transpose()?;
+        match (meta.min_event_time, meta.max_event_time) {
+            (Some(min), Some(max)) if min <= max => {
+                writer.set_temporal_metadata(min, max, timestamp_column(attrs.as_ref()))
+            }
+            (None, None) => {}
+            (lo, hi) => {
+                return Err(StewardError::Content(format!(
+                    "invalid event-time range min_event_time={lo:?}, max_event_time={hi:?}"
+                )));
+            }
+        }
+        if let Some(attrs) = attrs {
+            writer.set_logical_attributes(attrs)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = apply {
+        let close = writer.shutdown().await;
+        return Err(StewardError::Content(format!(
+            "apply metadata for {name:?}: {e}{}",
+            close
+                .err()
+                .map(|e| format!("; closing writer: {e}"))
+                .unwrap_or_default()
+        )));
     }
-    if let Some((min, max)) = meta.bounds() {
-        writer.set_temporal_metadata(
-            min,
-            max,
-            logical_timestamp_column(meta.extended_attributes.as_deref().map(str::as_bytes))?,
-        );
-        writer.shutdown().await?;
-    } else if entry_type == EntryType::TablePhysicalSeries {
+    if meta.bounds().is_none() && entry_type == EntryType::TablePhysicalSeries {
         let _ = writer.infer_temporal_bounds().await?;
     } else {
         writer.shutdown().await?;
-    }
-    if !series && let Some(json) = &meta.extended_attributes {
-        let attributes = tlogfs::schema::ExtendedAttributes::from_json(json).map_err(|error| {
-            StewardError::Content(format!("decode extended attributes for {name:?}: {error}"))
-        })?;
-        parent_wd
-            .set_extended_attributes(name, attributes.attributes)
-            .await?;
     }
     Ok(())
 }
@@ -4393,7 +4398,7 @@ async fn materialize_series_v2(
 /// attribute, and any other canonical logical attributes on `writer`,
 /// reproducing byte-identical logical-attributes JSON to what the source
 /// wrote -- exact bytes via
-/// [`tinyfs::FileMetadataWriter::set_exact_logical_attributes`], not just
+/// [`tinyfs::FileMetadataWriter::set_logical_attributes`], not just
 /// the single `timestamp_column` key `set_temporal_metadata` alone can
 /// carry (release blocker item 2, `docs/logical-series-identity-design.md`)
 /// -- so the destination's own `stamp_logical_leaf` recomputes the
@@ -4410,13 +4415,13 @@ fn apply_descriptor_bounds(
     writer: &mut std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
     descriptor: &PackLeafDescriptor,
 ) -> Result<(), StewardError> {
+    let attrs = descriptor
+        .logical_attributes()
+        .map(tinyfs::LogicalAttributes::from_canonical)
+        .transpose()?;
     match (descriptor.min_event_time(), descriptor.max_event_time()) {
         (Some(min), Some(max)) => {
-            writer.set_temporal_metadata(
-                min,
-                max,
-                logical_timestamp_column(descriptor.logical_attributes())?,
-            );
+            writer.set_temporal_metadata(min, max, timestamp_column(attrs.as_ref()));
         }
         (None, None) => {}
         _ => {
@@ -4427,41 +4432,17 @@ fn apply_descriptor_bounds(
             ));
         }
     }
-    apply_descriptor_exact_attributes(writer, descriptor);
+    if let Some(attrs) = attrs {
+        writer.set_logical_attributes(attrs)?;
+    }
     Ok(())
 }
 
-/// Pass a v2 leaf descriptor's canonical logical-attributes bytes through
-/// verbatim to the destination writer (release blocker item 2,
-/// `docs/logical-series-identity-design.md`), so keys beyond the single
-/// well-known `timestamp_column` -- anything a source leaf set via a raw
-/// attribute setter -- round-trip exactly rather than being silently
-/// dropped by `set_temporal_metadata`'s single-string reconstruction. A
-/// no-op when the descriptor carries no logical attributes at all.
-fn apply_descriptor_exact_attributes(
-    writer: &mut std::pin::Pin<Box<dyn tinyfs::FileMetadataWriter>>,
-    descriptor: &PackLeafDescriptor,
-) {
-    if let Some(bytes) = descriptor.logical_attributes() {
-        writer.set_exact_logical_attributes(bytes.to_vec());
-    }
-}
-
-/// Only the timestamp column must be a string; sibling logical attributes
-/// (for example the OTLP gauge column index) may have other JSON types.
-fn logical_timestamp_column(attributes: Option<&[u8]>) -> Result<String, StewardError> {
-    let value = attributes
-        .map(serde_json::from_slice::<serde_json::Value>)
-        .transpose()
-        .map_err(|error| StewardError::Content(format!("invalid logical attributes: {error}")))?;
-    let key = tlogfs::schema::watertown::TIMESTAMP_COLUMN;
-    match value.as_ref().and_then(|object| object.get(key)) {
-        None => Ok("Timestamp".to_string()),
-        Some(serde_json::Value::String(column)) => Ok(column.clone()),
-        Some(other) => Err(StewardError::Content(format!(
-            "logical attribute '{key}' is not a string: {other}"
-        ))),
-    }
+fn timestamp_column(attrs: Option<&tinyfs::LogicalAttributes>) -> String {
+    attrs
+        .and_then(tinyfs::LogicalAttributes::timestamp_column)
+        .unwrap_or("Timestamp")
+        .to_owned()
 }
 
 /// Materialize a `watertown.series.v3` `FilePhysicalSeries` whose manifest declares
@@ -5130,19 +5111,11 @@ async fn feed_table_batch(
                 // (release blocker item 2,
                 // `docs/logical-series-identity-design.md`).
                 match (d.min_event_time(), d.max_event_time()) {
-                    (Some(min), Some(max)) => {
-                        let column = logical_timestamp_column(d.logical_attributes());
-                        match column {
-                            Ok(column) => {
-                                writer.set_temporal_metadata(min, max, column);
-                                apply_descriptor_exact_attributes(&mut writer, d);
-                                writer.shutdown().await?;
-                            }
-                            Err(e) => {
-                                writer.shutdown().await?;
-                                return Err(e);
-                            }
-                        }
+                    (Some(_), Some(_)) => {
+                        let metadata = apply_descriptor_bounds(&mut writer, d);
+                        let close = writer.shutdown().await;
+                        metadata?;
+                        close?;
                     }
                     (None, None) => {
                         writer.shutdown().await?;

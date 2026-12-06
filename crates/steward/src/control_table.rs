@@ -1029,7 +1029,14 @@ async fn load_pond_metadata(inner: &InnerControlTable) -> Result<PondMetadata, S
     })?;
     let birth_timestamp = bootstrap
         .get(KEY_BIRTH_TIMESTAMP)
-        .and_then(|s| s.parse::<i64>().ok())
+        .map(|s| {
+            s.parse::<i64>().map_err(|e| {
+                StewardError::ControlTable(format!(
+                    "invalid {KEY_BIRTH_TIMESTAMP} setting {s:?}: {e}"
+                ))
+            })
+        })
+        .transpose()?
         .unwrap_or(0);
     let birthplace = bootstrap.get(KEY_BIRTHPLACE).cloned().unwrap_or_default();
     let birth_username = bootstrap

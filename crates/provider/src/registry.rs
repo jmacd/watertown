@@ -31,7 +31,7 @@ use tokio::sync::Mutex;
 pub enum ExecutionMode {
     /// Factory operates as a pond read-writer (normal mode)
     PondReadWriter,
-    /// Factory reads a committed pond snapshot during automatic post-commit work
+    /// Factory reads a committed pond snapshot (post-commit or explicit read-only run)
     ControlReader,
     /// Factory operates as a control writer (special mode for system operations)
     ControlWriter,
@@ -57,7 +57,7 @@ pub enum PostCommitAccess {
 }
 
 impl ExecutionContext {
-    /// Create a read-only post-commit execution context
+    /// Create an execution context for a committed read snapshot
     #[must_use]
     pub fn control_reader(args: Vec<String>) -> Self {
         Self {

@@ -441,7 +441,7 @@ fn state_batch(state: &PublicationState) -> Result<RecordBatch> {
 }
 
 async fn build_context(table: &DeltaTable) -> Result<Arc<SessionContext>> {
-    let context = SessionContext::new();
+    let context = utilities::query_session::pond_session()?;
     let _ = context.register_table(TABLE_NAME, table.table_provider().await?)?;
     Ok(Arc::new(context))
 }

@@ -144,7 +144,10 @@ async fn staged_writer_stays_hidden_until_finish_and_persists_metadata() {
     );
 
     writer
-        .set_exact_logical_attributes(br#"{"progress":"frontier-23"}"#.to_vec())
+        .set_logical_attributes(
+            tinyfs::LogicalAttributes::from_value(serde_json::json!({"progress":"frontier-23"}))
+                .unwrap(),
+        )
         .expect("set exact attributes");
     assert_eq!(writer.finish().await.expect("finish"), (20, 22, 3));
 
@@ -157,17 +160,14 @@ async fn staged_writer_stays_hidden_until_finish_and_persists_metadata() {
         .extended_metadata
         .as_ref()
         .expect("extended metadata");
+    assert_eq!(metadata.min_event_time, Some(20));
+    assert_eq!(metadata.max_event_time, Some(22));
     assert_eq!(
-        metadata.get("min_event_time").map(String::as_str),
-        Some("20")
-    );
-    assert_eq!(
-        metadata.get("max_event_time").map(String::as_str),
-        Some("22")
-    );
-    assert_eq!(
-        metadata.get("extended_attributes").map(String::as_str),
-        Some(r#"{"progress":"frontier-23"}"#)
+        metadata
+            .attributes
+            .as_ref()
+            .map(tinyfs::LogicalAttributes::as_value),
+        Some(&serde_json::json!({"progress":"frontier-23"}))
     );
 }
 

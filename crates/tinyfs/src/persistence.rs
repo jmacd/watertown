@@ -8,7 +8,6 @@ use crate::node::{FileID, Node};
 use crate::transaction_guard::TransactionState;
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::pin::Pin;
@@ -28,7 +27,21 @@ pub struct FileVersionInfo {
     /// Entry type for this version
     pub entry_type: EntryType,
     /// Extended metadata for this version
-    pub extended_metadata: Option<HashMap<String, String>>,
+    pub extended_metadata: Option<crate::VersionMetadata>,
+}
+
+impl FileVersionInfo {
+    #[must_use]
+    pub fn event_times(&self) -> (Option<i64>, Option<i64>) {
+        self.extended_metadata
+            .as_ref()
+            .map_or((None, None), |m| (m.min_event_time, m.max_event_time))
+    }
+
+    #[must_use]
+    pub fn attributes(&self) -> Option<&crate::LogicalAttributes> {
+        self.extended_metadata.as_ref()?.attributes.as_ref()
+    }
 }
 
 /// One request's resolved immutable file version.
@@ -269,7 +282,7 @@ pub trait PersistenceLayer: Send + Sync {
     async fn set_extended_attributes(
         &self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()>;
 }
 

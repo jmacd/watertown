@@ -870,7 +870,7 @@ async fn execute(
     if execution.mode() == ExecutionMode::ControlReader && execution.args() != ["push".to_string()]
     {
         return Err(tinyfs::Error::Other(format!(
-            "automatic monitor-report execution requires the 'push' mode, got {:?}",
+            "read-only monitor-report execution requires the 'push' mode, got {:?}",
             execution.args()
         )));
     }
@@ -896,13 +896,20 @@ async fn execute(
         state,
         checks,
     };
-    publish(&status, Path::new(&config.output_dir))?;
-    log::info!(
-        "Published {} monitor status for pond '{}' to {}",
-        status.state.as_str(),
-        status.pond,
-        config.output_dir
-    );
+    match publish(&status, Path::new(&config.output_dir))? {
+        PublishOutcome::Published => log::info!(
+            "Published {} monitor status for pond '{}' to {}",
+            status.state.as_str(),
+            status.pond,
+            config.output_dir
+        ),
+        PublishOutcome::Superseded { published_sequence } => log::warn!(
+            "Kept monitor status for pond '{}' in {}: it reports transaction {published_sequence}, newer than this evaluation's transaction {}",
+            status.pond,
+            config.output_dir,
+            status.transaction_sequence
+        ),
+    }
     Ok(())
 }
 
@@ -2338,13 +2345,47 @@ fn overall_state(checks: &[CheckStatus]) -> CheckState {
     }
 }
 
-fn publish(status: &MonitorStatus, output_dir: &Path) -> tinyfs::Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum PublishOutcome {
+    Published,
+    Superseded { published_sequence: i64 },
+}
+
+#[derive(Deserialize)]
+struct PublishedSequence {
+    transaction_sequence: i64,
+}
+
+/// Read-only runs evaluate without the pond write lock, so a slow run can
+/// finish after a post-commit run that evaluated a newer transaction. The
+/// directory lock orders publishers, and the sequence check keeps the report
+/// from moving back to older data. Equal sequences republish so idle refreshes
+/// advance `generated_at`.
+fn publish(status: &MonitorStatus, output_dir: &Path) -> tinyfs::Result<PublishOutcome> {
     std::fs::create_dir_all(output_dir).map_err(|error| {
         tinyfs::Error::Other(format!(
             "failed to create monitor output directory '{}': {error}",
             output_dir.display()
         ))
     })?;
+    let lock_path = output_dir.join(".status.json.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .and_then(|file| file.lock().map(|()| file))
+        .map_err(|error| {
+            tinyfs::Error::Other(format!(
+                "failed to lock monitor output '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+    if let Some(published_sequence) = published_sequence(output_dir)?
+        && published_sequence > status.transaction_sequence
+    {
+        return Ok(PublishOutcome::Superseded { published_sequence });
+    }
     let mut json = serde_json::to_vec_pretty(status)
         .map_other_context("Failed to serialize monitor status")?;
     json.push(b'\n');
@@ -2365,7 +2406,30 @@ fn publish(status: &MonitorStatus, output_dir: &Path) -> tinyfs::Result<()> {
                 "failed to sync monitor output directory '{}': {error}",
                 output_dir.display()
             ))
-        })
+        })?;
+    drop(lock);
+    Ok(PublishOutcome::Published)
+}
+
+fn published_sequence(output_dir: &Path) -> tinyfs::Result<Option<i64>> {
+    let path = output_dir.join("status.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(tinyfs::Error::Other(format!(
+                "failed to read published monitor status '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    let published: PublishedSequence = serde_json::from_slice(&bytes).map_err(|error| {
+        tinyfs::Error::Other(format!(
+            "published monitor status '{}' has no readable transaction_sequence: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(published.transaction_sequence))
 }
 
 fn write_atomic(output_dir: &Path, filename: &str, bytes: &[u8]) -> tinyfs::Result<()> {
@@ -3060,13 +3124,46 @@ checks:
             )],
         };
 
-        publish(&status, output.path()).expect("publish");
+        assert_eq!(
+            publish(&status, output.path()).expect("publish"),
+            PublishOutcome::Published
+        );
 
         let json = std::fs::read_to_string(output.path().join("status.json")).expect("json");
         assert!(!output.path().join("index.html").exists());
         assert!(json.contains("\"transaction_sequence\": 42"));
         assert!(json.contains("\"state\": \"alarm\""));
         assert!(json.contains("\"href\": \"/data/well-depth.html\""));
+    }
+
+    #[test]
+    fn publish_keeps_a_report_from_a_newer_transaction() {
+        let output = tempfile::tempdir().expect("tempdir");
+        let status = |transaction_sequence, generated_at: &str| MonitorStatus {
+            schema_version: 4,
+            pond: "water-staging".to_string(),
+            title: "Water status".to_string(),
+            generated_at: generated_at.to_string(),
+            transaction_sequence,
+            state: CheckState::Unknown,
+            checks: vec![],
+        };
+        let read = || std::fs::read_to_string(output.path().join("status.json")).expect("json");
+
+        publish(&status(42, "2026-09-01T00:00:00Z"), output.path()).expect("publish");
+        assert_eq!(
+            publish(&status(41, "2026-09-01T00:05:00Z"), output.path()).expect("stale publish"),
+            PublishOutcome::Superseded {
+                published_sequence: 42
+            }
+        );
+        assert!(read().contains("\"generated_at\": \"2026-09-01T00:00:00Z\""));
+
+        assert_eq!(
+            publish(&status(42, "2026-09-01T00:10:00Z"), output.path()).expect("refresh"),
+            PublishOutcome::Published
+        );
+        assert!(read().contains("\"generated_at\": \"2026-09-01T00:10:00Z\""));
     }
 
     #[test]

@@ -339,10 +339,8 @@ async fn query_leaf_descriptors(
                 .event_time_bounds()
                 .map(|bounds| (bounds.min(), bounds.max()));
             let attributes = version
-                .extended_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("extended_attributes"))
-                .map(|attributes| attributes.as_bytes().to_vec());
+                .attributes()
+                .map(|attrs| attrs.as_json().as_bytes().to_vec());
             (
                 ContentHash::from_hex(chunk.chunk_id()).expect("chunk ID is a logical leaf hash"),
                 chunk.logical_count(),

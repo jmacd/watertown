@@ -3,7 +3,6 @@
 //! Coverage for [`steward::import_capsule`], the generic staged importer
 //! (`docs/recovery-capsule-design.md`, "Generic staged import").
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -23,6 +22,11 @@ use tokio::io::AsyncWriteExt;
 fn meta(label: &str) -> PondUserMetadata {
     PondUserMetadata::new(vec!["capsule-import-test".into(), label.into()])
 }
+
+const OTLP_LEAVES: [&[u8]; 2] = [
+    b"{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"flow\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"10000\",\"asDouble\":7},{\"timeUnixNano\":\"20000\",\"asDouble\":3}]}}]}]}]}\n",
+    b"{\"resourceMetrics\":[]}\n",
+];
 
 fn table_batch(timestamp: i64, value: &str, note: Option<&str>) -> RecordBatch {
     let mut fields = vec![
@@ -116,22 +120,23 @@ async fn build_source_capsule(
             let _ = create_file_path(&root, "/data/plain.txt", b"plain bytes").await?;
             root.set_extended_attributes(
                 "/data/plain.txt",
-                HashMap::from([("capsule.test".to_string(), "plain".to_string())]),
+                tinyfs::LogicalAttributes::from_value(
+                    serde_json::json!({"capsule.test":["plain", {"revision":1}, null]}),
+                )?,
             )
             .await?;
 
-            for (index, bytes) in [b"first-".as_slice(), b"second-leaf".as_slice()]
-                .into_iter()
-                .enumerate()
-            {
+            for (index, bytes) in OTLP_LEAVES.into_iter().enumerate() {
                 let mut writer = root
                     .async_writer_path_with_type("/data/log.series", EntryType::FilePhysicalSeries)
                     .await?;
                 if index == 0 {
                     writer.set_temporal_metadata(10, 20, "timeUnixNano".into());
-                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.gauge_columns":["flow"],"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#.to_vec());
+                    writer.set_logical_attributes(tinyfs::LogicalAttributes::otlp_points(Some(
+                        &["flow".to_owned()].into(),
+                    )))?;
                 } else {
-                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#.to_vec());
+                    writer.set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())?;
                 }
                 writer.write_all(bytes).await?;
                 writer.shutdown().await?;
@@ -227,7 +232,8 @@ async fn construct_unjournaled_staging(
 #[tokio::test]
 async fn imports_every_node_kind_and_verifies_the_logical_contract() {
     let temporary = tempdir().expect("tempdir");
-    let (capsule_dir, _source_ship, source_manifest) = build_source_capsule(temporary.path()).await;
+    let (capsule_dir, mut source_ship, source_manifest) =
+        build_source_capsule(temporary.path()).await;
 
     let target = temporary.path().join("restored");
     let source_table = source_manifest
@@ -292,6 +298,30 @@ async fn imports_every_node_kind_and_verifies_the_logical_contract() {
         .await
         .expect("rebuild capsule from restored pond");
     assert_logical_projection(&source_manifest, &rebuilt.manifest);
+    let reference = provider::testing::whole_otel_file(OTLP_LEAVES.concat()).await;
+    for ship in [&mut source_ship, &mut restored] {
+        let tx = ship
+            .begin_read(&meta("query-capsule"))
+            .await
+            .expect("begin read");
+        let ctx = tx.provider_context().expect("query context");
+        let plain = tx
+            .root()
+            .await
+            .unwrap()
+            .list_file_versions("/data/plain.txt")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.last().unwrap().attributes().unwrap().as_value()["capsule.test"],
+            serde_json::json!(["plain", {"revision":1}, null])
+        );
+        assert_eq!(
+            provider::testing::warm_series_rows(&ctx, "oteljson:///data/log.series").await,
+            reference,
+        );
+        _ = tx.commit().await.expect("finish read");
+    }
     let paths: Vec<&str> = rebuilt
         .manifest
         .entries
@@ -320,7 +350,7 @@ async fn imports_every_node_kind_and_verifies_the_logical_contract() {
             assert_eq!(bytes, b"plain bytes");
 
             let series_bytes = root.read_file_path_to_vec("/data/log.series").await?;
-            assert_eq!(series_bytes, b"first-second-leaf");
+            assert_eq!(series_bytes, OTLP_LEAVES.concat());
 
             // WD path resolution transparently follows symlinks (POSIX-style),
             // so reading through the recreated symlink must land on the same

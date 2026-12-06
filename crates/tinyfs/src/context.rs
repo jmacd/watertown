@@ -488,7 +488,10 @@ impl ProviderContext {
     /// let context = ProviderContext::new_for_testing(persistence);
     /// ```
     pub fn new_for_testing(persistence: Arc<dyn PersistenceLayer>) -> Self {
-        // Create default DataFusion session
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "explicitly a test context, without a production pond"
+        )]
         let datafusion_session = Arc::new(SessionContext::new());
 
         Self::new(datafusion_session, persistence)

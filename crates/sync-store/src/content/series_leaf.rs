@@ -567,77 +567,6 @@ fn encode_canonical_batch_rows_at(
     Ok(rows)
 }
 
-/// Emit one JSON string with a project-owned, stable escape policy.
-fn encode_json_string(value: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{09}' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '\u{00}'..='\u{1f}' => {
-                let byte = ch as u8;
-                out.push_str("\\u00");
-                out.push(HEX[usize::from(byte >> 4)] as char);
-                out.push(HEX[usize::from(byte & 0x0f)] as char);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-}
-
-/// Canonicalize a JSON value: recursively sort object keys by UTF-8 bytes and
-/// emit no insignificant whitespace.
-fn canonicalize_json(value: &serde_json::Value, out: &mut String) -> Result<(), String> {
-    match value {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => {
-            if let Some(value) = n.as_i64() {
-                out.push_str(&value.to_string());
-            } else if let Some(value) = n.as_u64() {
-                out.push_str(&value.to_string());
-            } else {
-                return Err(format!(
-                    "logical attribute number {n} is not an i64 or u64 integer"
-                ));
-            }
-        }
-        serde_json::Value::String(s) => encode_json_string(s, out),
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonicalize_json(item, out)?;
-            }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            for (i, key) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                encode_json_string(key, out);
-                out.push(':');
-                canonicalize_json(&map[*key], out)?;
-            }
-            out.push('}');
-        }
-    }
-    Ok(())
-}
-
 /// Encode logical attributes as canonical JSON bytes: recursively sorted
 /// object keys, no insignificant whitespace, project-owned string escaping,
 /// and numbers restricted to signed or unsigned 64-bit integers.
@@ -648,18 +577,7 @@ fn canonicalize_json(value: &serde_json::Value, out: &mut String) -> Result<(), 
 /// not a JSON object (an array, string, number, boolean, or `null` at the top
 /// level is rejected, matching the tree-entry `extended_attributes`
 /// convention of always being an object).
-pub fn encode_canonical_attributes(json: &str) -> Result<Vec<u8>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("invalid logical attributes JSON: {e}"))?;
-    if !value.is_object() {
-        return Err(format!(
-            "logical attributes must be a JSON object, got {value}"
-        ));
-    }
-    let mut out = String::new();
-    canonicalize_json(&value, &mut out)?;
-    Ok(out.into_bytes())
-}
+pub use tinyfs::version_metadata::encode_canonical_attributes;
 
 /// Verify that `bytes` are already exactly what [`encode_canonical_attributes`]
 /// would produce for some logical-attributes JSON object: valid UTF-8, a

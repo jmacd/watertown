@@ -256,14 +256,20 @@ async fn version_metadata_excludes_payload_and_preserves_live_membership() {
         .expect("superseded exact version")
         .unwrap();
     let metadata = exact.extended_metadata.expect("extended metadata");
-    assert_eq!(metadata["min_event_time"], "40");
-    assert_eq!(metadata["max_event_time"], "41");
-    assert_eq!(metadata["logical_leaf_hash"], "leaf-4");
-    assert_eq!(metadata["logical_count"], "4096");
-    assert_eq!(metadata["series_schema_fingerprint"], "schema");
+    assert_eq!(metadata.min_event_time, Some(40));
+    assert_eq!(metadata.max_event_time, Some(41));
+    assert_eq!(metadata.logical_leaf_hash.as_deref(), Some("leaf-4"));
+    assert_eq!(metadata.logical_count, Some(4096));
     assert_eq!(
-        metadata["extended_attributes"],
-        r#"{"timestamp_column":"ts"}"#
+        metadata.series_schema_fingerprint.as_deref(),
+        Some("schema")
+    );
+    assert_eq!(
+        metadata
+            .attributes
+            .as_ref()
+            .map(tinyfs::LogicalAttributes::as_value),
+        Some(&serde_json::json!({"timestamp_column":"ts"}))
     );
     assert!(
         state
@@ -740,15 +746,16 @@ async fn materialization_selfmon_format_axes_prune_before_execution() {
                 // The pre-unit journal writer stored bounds but not the
                 // complete time-axis attributes. A later version is labeled.
                 if unit != "microseconds" || second != 2 {
-                    writer.set_exact_logical_attributes(
-                        serde_json::to_vec(&serde_json::json!({
-                            "watertown.timestamp_column": field,
-                            "watertown.timestamp_unit": unit,
-                        }))
-                        .unwrap(),
-                    );
+                    writer
+                        .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
+                            field,
+                            Some(unit),
+                        ))
+                        .unwrap();
                 } else {
-                    writer.set_exact_logical_attributes(b"{}".to_vec());
+                    writer
+                        .set_logical_attributes(tinyfs::LogicalAttributes::default())
+                        .unwrap();
                 }
             }
             writer.shutdown().await.unwrap();
@@ -902,13 +909,12 @@ async fn materialization_selfmon_format_axes_prune_before_execution() {
                     second * 1_000_000,
                     field.to_owned(),
                 );
-                writer.set_exact_logical_attributes(
-                    serde_json::to_vec(&serde_json::json!({
-                        "watertown.timestamp_column": field,
-                        "watertown.timestamp_unit": unit,
-                    }))
-                    .unwrap(),
-                );
+                writer
+                    .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
+                        field,
+                        Some(unit),
+                    ))
+                    .unwrap();
                 writer.shutdown().await.unwrap();
                 tx.commit_test().await.unwrap();
             }
@@ -957,13 +963,9 @@ async fn materialization_selfmon_format_axes_prune_before_execution() {
             .await
             .unwrap();
         writer.set_temporal_metadata(3_000_000, 3_000_000, field.to_owned());
-        writer.set_exact_logical_attributes(
-            serde_json::to_vec(&serde_json::json!({
-                "watertown.timestamp_column": field,
-                "watertown.timestamp_unit": unit,
-            }))
-            .unwrap(),
-        );
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(field, Some(unit)))
+            .unwrap();
         writer.shutdown().await.unwrap();
         let context = tx.state().unwrap().as_provider_context();
         let error = provider::factory::materialize_series::execute(
@@ -2272,7 +2274,11 @@ async fn consecutive_series_writers_preserve_runs_without_history_scans() {
         if let Some(t) = time {
             writer.set_temporal_metadata(t, t, "ts".to_string());
         }
-        writer.set_exact_logical_attributes(attrs.as_bytes().to_vec());
+        writer
+            .set_logical_attributes(
+                tinyfs::LogicalAttributes::from_canonical(attrs.as_bytes()).unwrap(),
+            )
+            .unwrap();
         writer.shutdown().await.expect("shutdown");
         stream.extend_from_slice(bytes);
 
@@ -2435,12 +2441,7 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
         versions
             .iter()
             .map(|info| {
-                let extended = info.extended_metadata.as_ref().map(|metadata| {
-                    metadata
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                });
+                let extended = &info.extended_metadata;
                 format!(
                     "{} {} {} {:?} {:?} {extended:?}",
                     info.version, info.timestamp, info.size, info.blake3, info.entry_type

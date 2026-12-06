@@ -13,4 +13,5 @@ pub mod env_substitution;
 pub mod glob;
 pub mod parquet_policy;
 pub mod perf_trace;
+pub mod query_session;
 pub mod test_helpers;

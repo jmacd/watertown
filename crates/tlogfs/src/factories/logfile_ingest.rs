@@ -324,7 +324,7 @@ mod integration_tests {
             before[0]
                 .extended_metadata
                 .as_ref()
-                .is_none_or(|m| !m.contains_key("max_event_time"))
+                .is_none_or(|m| m.max_event_time.is_none())
         );
 
         config.timestamp_field = Some("ts".to_owned());
@@ -341,11 +341,10 @@ mod integration_tests {
         assert_eq!(versions[0].extended_metadata, before[0].extended_metadata);
         assert_eq!(versions[0].blake3, before[0].blake3);
         let metadata = versions[1].extended_metadata.as_ref().unwrap();
-        assert_eq!(metadata["min_event_time"], "2000000");
-        assert_eq!(metadata["max_event_time"], "2000001");
-        let attributes: serde_json::Value =
-            serde_json::from_str(&metadata["extended_attributes"]).unwrap();
-        assert_eq!(attributes["watertown.timestamp_column"], "ts");
+        assert_eq!(metadata.min_event_time, Some(2_000_000));
+        assert_eq!(metadata.max_event_time, Some(2_000_001));
+        let attributes = metadata.attributes.as_ref().unwrap();
+        assert_eq!(attributes.timestamp_column(), Some("ts"));
 
         pond.execute_factory(&config).await.unwrap();
         assert_eq!(
@@ -360,8 +359,8 @@ mod integration_tests {
         assert_eq!(stored, content);
         assert_eq!(versions.len(), 3);
         let metadata = versions[2].extended_metadata.as_ref().unwrap();
-        assert_eq!(metadata["min_event_time"], "3000000");
-        assert_eq!(metadata["max_event_time"], "3000001");
+        assert_eq!(metadata.min_event_time, Some(3_000_000));
+        assert_eq!(metadata.max_event_time, Some(3_000_001));
 
         let good_tail = b"{\"ts\":\"1970-01-01T00:00:04Z\",\"read.seconds\":4}\n";
         for suspect in [
@@ -420,8 +419,8 @@ mod integration_tests {
         );
         assert_eq!(versions.len(), 4);
         let metadata = versions[3].extended_metadata.as_ref().unwrap();
-        assert_eq!(metadata["min_event_time"], "4000000");
-        assert_eq!(metadata["max_event_time"], "10000000");
+        assert_eq!(metadata.min_event_time, Some(4_000_000));
+        assert_eq!(metadata.max_event_time, Some(10_000_000));
         pond.execute_factory(&config).await.unwrap();
         assert_eq!(
             inspect(&pond).await.0.len(),

@@ -36,7 +36,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
 
-use datafusion::execution::context::{SessionConfig, SessionContext};
+#[cfg(test)]
+use datafusion::execution::context::SessionConfig;
+use datafusion::execution::context::SessionContext;
 use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -799,12 +801,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
                 let hash = row_blob_hash(&row.blake3, row.content.as_deref());
                 (
                     hash,
-                    vec![version_meta(
-                        row.timestamp,
-                        row.min_event_time,
-                        row.max_event_time,
-                        row.extended_attributes.as_ref(),
-                    )],
+                    vec![row_version_meta(row)?],
                     row.content
                         .clone()
                         .map(|bytes| (ContentObjectKind::RawBlob, bytes)),
@@ -814,12 +811,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
                 let bytes = row.content.clone().unwrap_or_default();
                 (
                     ObjectHash::of_bytes(&bytes),
-                    vec![version_meta(
-                        row.timestamp,
-                        row.min_event_time,
-                        row.max_event_time,
-                        row.extended_attributes.as_ref(),
-                    )],
+                    vec![row_version_meta(row)?],
                     Some((ContentObjectKind::RawBlob, bytes)),
                 )
             }
@@ -832,12 +824,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
                 let bytes = encode_recipe(factory, row.content.as_deref().unwrap_or(&[]));
                 (
                     ObjectHash::of_bytes(&bytes),
-                    vec![version_meta(
-                        row.timestamp,
-                        row.min_event_time,
-                        row.max_event_time,
-                        row.extended_attributes.as_ref(),
-                    )],
+                    vec![row_version_meta(row)?],
                     Some((ContentObjectKind::Recipe, bytes)),
                 )
             }
@@ -1524,15 +1511,7 @@ pub(crate) async fn incremental_spine_inputs(
             }
         };
         let _ = child_hash.insert(node.clone(), hash);
-        let _ = child_versions.insert(
-            node.clone(),
-            vec![version_meta(
-                row.timestamp,
-                row.min_event_time,
-                row.max_event_time,
-                row.extended_attributes.as_ref(),
-            )],
-        );
+        let _ = child_versions.insert(node.clone(), vec![row_version_meta(row)?]);
     }
 
     // New content hash of every touched series: its committed version blobs
@@ -1871,18 +1850,7 @@ pub(crate) async fn spool_series_inline_content(
         .map(|(_, version)| *version)
         .max()
         .expect("nonempty request has a maximum version");
-    let mut session_config = SessionConfig::new().with_batch_size(1);
-    session_config
-        .options_mut()
-        .execution
-        .parquet
-        .pushdown_filters = true;
-    session_config
-        .options_mut()
-        .execution
-        .parquet
-        .reorder_filters = true;
-    let ctx = SessionContext::new_with_config(session_config);
+    let ctx = utilities::query_session::pond_session_with_batch_size(1)?;
     let provider = table
         .table_provider()
         .await
@@ -2144,7 +2112,7 @@ async fn read_log_suffix(
     pond_id: &str,
     exported: u64,
 ) -> Result<Vec<Vec<u8>>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2273,7 +2241,7 @@ pub(crate) async fn index_root_pointer_bytes(
     table: deltalake::DeltaTable,
     pond_id: &str,
 ) -> Result<Option<Vec<u8>>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2322,7 +2290,7 @@ pub(crate) async fn log_tip_commit_hash(
     data_path: &std::path::Path,
     pond_id: &str,
 ) -> Result<Option<ObjectHash>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2806,7 +2774,7 @@ async fn scan_live_rows(
     table: deltalake::DeltaTable,
     want_content: bool,
 ) -> Result<Vec<OplogEntry>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2957,12 +2925,7 @@ fn fold_rows(
         let _ = latest.insert(
             key,
             NodeFacts {
-                meta: version_meta(
-                    row.timestamp,
-                    row.min_event_time,
-                    row.max_event_time,
-                    row.extended_attributes.as_ref(),
-                ),
+                meta: row_version_meta(&row)?,
                 content: row.content,
                 blake3: row.blake3,
                 factory: row.factory,
@@ -3058,41 +3021,35 @@ fn row_blob_hash(blake3: &Option<String>, content: Option<&[u8]>) -> ObjectHash 
     ObjectHash::of_bytes(content.unwrap_or(&[]))
 }
 
-/// Canonicalize an extended-attributes JSON object so two ponds holding the
-/// same attributes serialize them identically.
-///
-/// The stored form comes from `serde_json` over a `HashMap`, whose key order is
-/// nondeterministic. That is harmless while the string is only ever read back
-/// locally, but a directory entry *hashes* it: if a source and its mirror
-/// emitted different key orders for equal attributes, their `tree_hash` would
-/// never converge and every pull would rewrite the series forever. Re-encoding
-/// through a `BTreeMap` sorts the keys and makes the encoding canonical.
-///
-/// Anything that does not parse as a flat JSON object is passed through
-/// verbatim -- an unrecognized shape is still node state and must not be lost.
-fn canonical_attributes(attrs: Option<&String>) -> Option<String> {
-    let raw = attrs?;
-    match serde_json::from_str::<BTreeMap<String, String>>(raw) {
-        Ok(sorted) => serde_json::to_string(&sorted)
-            .ok()
-            .or_else(|| Some(raw.clone())),
-        Err(_) => Some(raw.clone()),
-    }
+fn row_version_meta(row: &OplogEntry) -> Result<VersionMeta, StewardError> {
+    version_meta(
+        row.node_id,
+        row.version,
+        row.timestamp,
+        row.min_event_time,
+        row.max_event_time,
+        row.extended_attributes.as_ref(),
+    )
 }
 
 /// Extract the node metadata a replica cannot recompute from content bytes.
 fn version_meta(
+    file: impl std::fmt::Display,
+    version: i64,
     timestamp: i64,
     min_event_time: Option<i64>,
     max_event_time: Option<i64>,
     extended_attributes: Option<&String>,
-) -> VersionMeta {
-    VersionMeta {
+) -> Result<VersionMeta, StewardError> {
+    Ok(VersionMeta {
         timestamp: Some(timestamp),
         min_event_time,
         max_event_time,
-        extended_attributes: canonical_attributes(extended_attributes),
-    }
+        extended_attributes: extended_attributes
+            .map(|raw| tinyfs::version_metadata::decode_attributes(file, version, raw))
+            .transpose()?
+            .map(|attrs| attrs.as_tree_json().to_owned()),
+    })
 }
 
 /// Parse a persisted hex `ObjectHash` column, erroring loudly on malformed
@@ -3162,11 +3119,13 @@ fn series_version_data(
         version,
         blob_hash,
         meta: version_meta(
+            node_desc,
+            version,
             timestamp,
             min_event_time,
             max_event_time,
             extended_attributes,
-        ),
+        )?,
         raw_extended_attributes: extended_attributes.cloned(),
         logical_leaf_hash,
         logical_count,
@@ -4082,8 +4041,7 @@ mod tests {
         .expect("encode directory");
         let dir_row = OplogEntry::new_inline(dir_id, 1, 1, dir_content, 1);
 
-        let mut attrs_v1 = ExtendedAttributes::default();
-        _ = attrs_v1.set_timestamp_column("ts");
+        let attrs_v1 = ExtendedAttributes::for_timestamp("ts", None);
         let mut v1 =
             OplogEntry::new_file_series(series_id, 100, 1, b"aaaa".to_vec(), 10, 20, attrs_v1, 1);
         tlogfs::series_identity::stamp_logical_leaf(std::path::Path::new("/unused"), &mut v1)
@@ -4126,8 +4084,7 @@ mod tests {
         assert_eq!(one_series_child.versions[0].timestamp, Some(100));
 
         // Now append a second version and fold again.
-        let mut attrs_v2 = ExtendedAttributes::default();
-        _ = attrs_v2.set_timestamp_column("ts");
+        let attrs_v2 = ExtendedAttributes::for_timestamp("ts", None);
         let mut v2 =
             OplogEntry::new_file_series(series_id, 200, 2, b"bbbbbb".to_vec(), 30, 40, attrs_v2, 2);
         tlogfs::series_identity::stamp_logical_leaf(std::path::Path::new("/unused"), &mut v2)

@@ -546,6 +546,9 @@ pub enum Commands {
     ListFactories,
     /// Execute a run configuration (e.g., hydrovu collector)
     Run {
+        /// Execute a read-only factory against the latest committed pond snapshot
+        #[arg(long)]
+        read_only: bool,
         /// Path to the configuration file to execute
         path: String,
         /// Additional arguments to pass to the factory (e.g., subcommands like 'replicate', 'list-bundles')

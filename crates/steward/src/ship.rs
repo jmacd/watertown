@@ -945,6 +945,14 @@ impl Ship {
     ) -> Result<MaintenanceReport, StewardError> {
         let mut report = MaintenanceReport::default();
 
+        let retention =
+            |key| maintenance::retention_setting(key, self.control_table.get_setting(key));
+        let data_retention = retention(maintenance::KEY_DATA_LOG_RETENTION_MINUTES)?;
+        let control_retention = retention(maintenance::KEY_CONTROL_LOG_RETENTION_MINUTES)?
+            .unwrap_or_else(|| {
+                chrono::Duration::minutes(maintenance::CONTROL_LOG_RETENTION_MINUTES)
+            });
+
         // Data table compaction goes through the recorded transaction path
         // so it is replicated (Begin/DataCommitted(Compact)).  The
         // checkpoint/vacuum that follow are best-effort and unrecorded.
@@ -969,12 +977,6 @@ impl Ship {
         // safe for replicated ponds whose commit log feeds remote diffing.
         // High-churn, fully-pushed instances (selfmon) can bound the data
         // _delta_log by setting maintenance.data_log_retention_minutes.
-        let data_retention = self
-            .control_table
-            .get_setting(maintenance::KEY_DATA_LOG_RETENTION_MINUTES)
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|m| *m >= 0)
-            .map(chrono::Duration::minutes);
         let data_table = self.data_persistence.table().clone();
         let (new_data_table, mut data_result) =
             maintenance::maintain_table(data_table, "data", force, false, data_retention).await?;
@@ -989,19 +991,13 @@ impl Ship {
         // Maintain control table (best-effort optimize allowed; never pushed).
         // It is never replicated, so its delta log is cleaned aggressively to a
         // short retention rather than the 30-day table default.
-        let control_minutes = self
-            .control_table
-            .get_setting(maintenance::KEY_CONTROL_LOG_RETENTION_MINUTES)
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|m| *m >= 0)
-            .unwrap_or(maintenance::CONTROL_LOG_RETENTION_MINUTES);
         let control_table = self.control_table.table().clone();
         let (new_control_table, control_result) = maintenance::maintain_table(
             control_table,
             "control",
             force,
             compact,
-            Some(chrono::Duration::minutes(control_minutes)),
+            Some(control_retention),
         )
         .await?;
         self.control_table.set_table(new_control_table).await;
@@ -1592,6 +1588,31 @@ fn assert_compaction_invariant(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn malformed_retention_stops_maintenance_before_compaction() {
+        let dir = tempdir().unwrap();
+        let mut ship = Ship::create_pond(dir.path().join("pond"), "test")
+            .await
+            .unwrap();
+        for (key, bad) in [
+            (maintenance::KEY_CONTROL_LOG_RETENTION_MINUTES, "unexpected"),
+            (maintenance::KEY_DATA_LOG_RETENTION_MINUTES, "-1"),
+        ] {
+            ship.control_table_mut()
+                .set_setting(key, bad)
+                .await
+                .unwrap();
+            let seq = ship.last_write_seq();
+            let err = ship.maintain(true, true).await.unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains(bad), "{err}");
+            assert_eq!(ship.last_write_seq(), seq);
+            ship.control_table_mut()
+                .set_setting(key, "5")
+                .await
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn test_ship_creation() {

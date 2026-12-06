@@ -189,6 +189,12 @@ impl From<tinyfs::Error> for StewardError {
     }
 }
 
+impl From<datafusion::error::DataFusionError> for StewardError {
+    fn from(error: datafusion::error::DataFusionError) -> Self {
+        Self::DataInit(error.into())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PondLocked display helpers
 // ---------------------------------------------------------------------------

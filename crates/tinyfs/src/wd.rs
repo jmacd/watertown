@@ -12,7 +12,6 @@ use crate::symlink::*;
 use async_trait::async_trait;
 use futures::stream::Stream;
 use log::debug;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Component;
@@ -1400,7 +1399,7 @@ impl WD {
     pub async fn set_extended_attributes<P: AsRef<Path>>(
         &self,
         path: P,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()> {
         // Resolve the path to get both the file's NodeID and its parent directory
         let (wd, lookup) = self.resolve_path(path).await?;

@@ -71,11 +71,13 @@ impl HostSteward {
     ) -> Result<HostTransaction, StewardError> {
         let hostmount = tinyfs::hostmount::HostmountPersistence::new(self.root_path.clone())?;
 
+        let session = Arc::new(utilities::query_session::pond_session()?);
         let persistence_arc: Arc<dyn PersistenceLayer> = if self.mount_specs.is_empty() {
             Arc::new(hostmount)
         } else {
             // Process mount specs into overlay entries
-            let root_overlays = Self::process_mount_specs(&hostmount, &self.mount_specs).await?;
+            let root_overlays =
+                Self::process_mount_specs(&hostmount, &self.mount_specs, &session).await?;
 
             log::debug!("[HOST] Created {} overlay mounts", root_overlays.len());
 
@@ -86,7 +88,6 @@ impl HostSteward {
         };
 
         let fs = FS::from_arc(persistence_arc.clone());
-        let session = Arc::new(SessionContext::new());
 
         log::debug!(
             "[HOST] Begin transaction: root={:?}, mounts={}, meta={:?}",
@@ -115,13 +116,14 @@ impl HostSteward {
     async fn process_mount_specs(
         hostmount: &tinyfs::hostmount::HostmountPersistence,
         specs: &[MountSpec],
+        session: &SessionContext,
     ) -> Result<HashMap<String, tinyfs::Node>, StewardError> {
         // We need a temporary FS + ProviderContext to read config files.
         let temp_persistence: Arc<dyn PersistenceLayer> = Arc::new(
             tinyfs::hostmount::HostmountPersistence::new(hostmount.root_path().to_path_buf())?,
         );
         let temp_fs = FS::from_arc(temp_persistence.clone());
-        let temp_session = Arc::new(SessionContext::new());
+        let temp_session = Arc::new(utilities::query_session::isolated(session));
         let temp_provider_context = ProviderContext::new(temp_session, temp_persistence);
 
         // Read all config files from host filesystem (only needs temp context)
@@ -232,7 +234,7 @@ impl HostSteward {
         let overlay_persistence: Arc<dyn PersistenceLayer> = Arc::new(
             tinyfs::hostmount::OverlayPersistence::new(overlay_hostmount, phase1_overlays),
         );
-        let overlay_session = Arc::new(SessionContext::new());
+        let overlay_session = Arc::new(utilities::query_session::isolated(session));
         let overlay_provider_context = ProviderContext::new(overlay_session, overlay_persistence);
 
         // Phase 2: Recreate factory nodes with the full overlay context.

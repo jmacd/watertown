@@ -2421,7 +2421,7 @@ async fn write_empty_version(
             ))
         })?;
     }
-    finalize_writer(root, path, writer, entry_type, &VersionMeta::default()).await
+    finalize_writer(path, writer, entry_type, &VersionMeta::default()).await
 }
 
 /// Recreate exactly one file-series logical leaf from the prevalidated
@@ -2509,7 +2509,7 @@ async fn write_file_leaf(
             leaf.logical_count
         )));
     }
-    finalize_writer(root, path, writer, entry_type, &leaf_meta(leaf)).await
+    finalize_writer(path, writer, entry_type, &leaf_meta(leaf)).await
 }
 
 /// Recreate exactly one table-series logical leaf from the prevalidated
@@ -2737,7 +2737,7 @@ async fn write_table_leaf(
         .map_err(|error| {
             StewardError::Content(format!("write Parquet bytes for {name:?} leaf: {error}"))
         })?;
-    finalize_writer(parent_wd, name, writer, entry_type, &leaf_meta(leaf)).await
+    finalize_writer(name, writer, entry_type, &leaf_meta(leaf)).await
 }
 
 /// Compare a capsule manifest rebuilt from the staged pond against the

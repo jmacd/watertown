@@ -98,7 +98,7 @@ const VACUUM_INTERVAL: u64 = 10;
 pub const CONTROL_LOG_RETENTION_MINUTES: i64 = 5;
 
 /// Setting key (under the `"setting:"` prefix) for the control-table `_delta_log`
-/// retention, in minutes. Unset/unparseable falls back to
+/// retention, in minutes. An absent setting selects
 /// [`CONTROL_LOG_RETENTION_MINUTES`].
 pub const KEY_CONTROL_LOG_RETENTION_MINUTES: &str = "maintenance.control_log_retention_minutes";
 
@@ -107,6 +107,25 @@ pub const KEY_CONTROL_LOG_RETENTION_MINUTES: &str = "maintenance.control_log_ret
 /// is safe for replicated ponds. Set it on high-churn, fully-pushed instances
 /// (e.g. selfmon) to bound the data commit log instead of letting it grow.
 pub const KEY_DATA_LOG_RETENTION_MINUTES: &str = "maintenance.data_log_retention_minutes";
+
+pub(crate) fn retention_setting(
+    key: &str,
+    value: Option<String>,
+) -> Result<Option<Duration>, crate::StewardError> {
+    value
+        .map(|raw| {
+            raw.parse::<i64>()
+                .ok()
+                .filter(|minutes| *minutes >= 0)
+                .and_then(Duration::try_minutes)
+                .ok_or_else(|| {
+                    crate::StewardError::ControlTable(format!(
+                        "invalid {key} value {raw:?}: expected a nonnegative duration in minutes"
+                    ))
+                })
+        })
+        .transpose()
+}
 
 /// Default target size for compaction (128 MB).
 const COMPACT_TARGET_SIZE: NonZeroU64 = NonZeroU64::new(128 * 1024 * 1024).unwrap();

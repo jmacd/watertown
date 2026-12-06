@@ -151,5 +151,26 @@ async fn rate_while_monitor_reads_committed_snapshot_after_commit() -> Result<()
     assert_eq!(status["checks"][0]["unaligned_interval_count"], 0);
     assert_eq!(status["checks"][0]["href"], "/data/chlorine-level.html");
     assert!(!output_path.join("index.html").exists());
+
+    // An idle producer can replace a missing report from the same committed
+    // data, even while a writer holds the exclusive write lock.
+    let writer = ship
+        .begin_write(&PondUserMetadata::new(vec!["idle".into()]))
+        .await?;
+    std::fs::remove_file(output_path.join("status.json"))?;
+    let refresh = std::process::Command::new(env!("CARGO_BIN_EXE_pond"))
+        .env("POND", &pond_path)
+        .args(["run", "--read-only", "/system/run/00-monitor", "push"])
+        .output()?;
+    let _ = writer.abort("release test lock").await;
+    assert!(
+        refresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+    let refreshed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output_path.join("status.json"))?)?;
+    assert_eq!(refreshed["transaction_sequence"], committed_sequence);
+    assert_eq!(refreshed["checks"][0]["rule"], "rate-while");
     Ok(())
 }

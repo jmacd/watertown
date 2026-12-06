@@ -325,6 +325,16 @@ aggregations:
     let tx = store.begin_test().await.unwrap();
     let ctx = tx.state().unwrap().as_provider_context();
     assert!(ctx.cache_dir().is_some());
+    let original = [
+        point("historical", 1000, 1.),
+        point("flow", 2000, 2.),
+        point("flow", 3000, 3.),
+    ]
+    .concat();
+    assert_eq!(
+        provider::testing::warm_series_rows(&ctx, "oteljson:///sensor.log").await,
+        provider::testing::whole_otel_file(original).await,
+    );
     let fs = Arc::new(ctx.filesystem());
     for reader in [
         provider::Provider::new(fs.clone()),
@@ -421,7 +431,12 @@ aggregations:
                 .unwrap();
             let line = if timed {
                 writer.set_temporal_metadata(1_000_000, 1_000_000, "timestamp".into());
-                writer.set_exact_logical_attributes(br#"{"watertown.timestamp_column":"timestamp","watertown.timestamp_unit":"rfc3339"}"#.to_vec());
+                writer
+                    .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
+                        "timestamp",
+                        Some("rfc3339"),
+                    ))
+                    .unwrap();
                 r#"{"timestamp":"1970-01-01T00:00:01Z","value":7}"#
             } else {
                 r#"{"resourceMetrics":[]}"#
@@ -508,30 +523,67 @@ aggregations:
         Some("SELECT timestamp, value FROM raw".into()),
     )
     .with_timestamp_local("timestamp");
-    for (name, expected) in [("first", 1), ("second", 2)] {
+    for (name, copies) in [("first", 1), ("second", 2), ("alias", 2)] {
         let tx = store.begin_test().await.unwrap();
-        _ = tx
-            .root()
-            .await
-            .unwrap()
-            .create_dynamic_path(
-                format!("/views/weather/{name}"),
-                tinyfs::EntryType::TableDynamic,
-                "sql-derived-series",
-                yaml(&projected),
+        let root = tx.root().await.unwrap();
+        if name == "alias" {
+            _ = root
+                .create_symlink_path("/views/weather/alias", "/views/weather/first")
+                .await
+                .unwrap();
+            _ = root.create_dir_all("/views/broken").await.unwrap();
+            _ = root
+                .create_symlink_path("/views/broken/missing", "/deleted")
+                .await
+                .unwrap();
+        } else {
+            _ = root
+                .create_dynamic_path(
+                    format!("/views/weather/{name}"),
+                    tinyfs::EntryType::TableDynamic,
+                    "sql-derived-series",
+                    yaml(&projected),
+                )
+                .await
+                .unwrap();
+        }
+        tx.commit_test().await.unwrap();
+        let tx = store.begin_test().await.unwrap();
+        let ctx = tx.state().unwrap().as_provider_context();
+        if name == "alias" {
+            let err = tx
+                .root()
+                .await
+                .unwrap()
+                .get_node_path("/counts/broken/res=1h.series")
+                .await
+                .err()
+                .expect("dangling capture must fail");
+            assert!(err.to_string().contains("/views/broken/missing"), "{err}");
+        }
+        // The reference membership is explicit: two distinct views, no rows
+        // for the alias. It does not consult the warm source map or lineage.
+        let originals = vec![source_batch(1_000_000, 7.0); copies];
+        let original = arrow::compute::concat_batches(&originals[0].schema(), &originals).unwrap();
+        let _ = ctx
+            .datafusion_session
+            .register_batch("original_views", original)
+            .unwrap();
+        let reference = ctx
+            .datafusion_session
+            .sql(
+                r#"SELECT coalesce(arrow_cast(date_bin(INTERVAL '1 hour', timestamp, TIMESTAMP '1970-01-01'), 'Timestamp(Microsecond, None)'),
+                               arrow_cast(0, 'Timestamp(Microsecond, None)')) AS timestamp,
+                      count(value) AS "value.count" FROM original_views GROUP BY 1 ORDER BY 1"#,
             )
             .await
             .unwrap();
-        tx.commit_test().await.unwrap();
         assert_eq!(
-            read_counts(
-                &mut store,
-                "series:///counts/weather/res=1h.series",
-                "value.count"
-            )
-            .await,
-            [Some(expected)]
+            provider::testing::warm_series_rows(&ctx, "series:///counts/weather/res=1h.series")
+                .await,
+            provider::testing::query_batch(reference).await,
         );
+        tx.commit_test().await.unwrap();
     }
 }
 

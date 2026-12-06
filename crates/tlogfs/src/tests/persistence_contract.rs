@@ -37,14 +37,9 @@ async fn active_transaction_matches_tinyfs_persistence_contract() {
         .extended_metadata
         .as_ref()
         .expect("materialized extended metadata");
-    assert!(materialized_metadata.contains_key("logical_leaf_hash"));
-    assert_eq!(
-        materialized_metadata
-            .get("logical_count")
-            .map(String::as_str),
-        Some("3")
-    );
-    assert!(materialized_metadata.contains_key("series_schema_fingerprint"));
+    assert!(materialized_metadata.logical_leaf_hash.is_some());
+    assert_eq!(materialized_metadata.logical_count, Some(3));
+    assert!(materialized_metadata.series_schema_fingerprint.is_some());
     tx.commit_test().await.expect("commit contract writes");
 
     provider::testing::assert_registered_provider_closed(&context).await;

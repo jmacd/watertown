@@ -122,10 +122,13 @@ impl FormatProvider for JsonLogsProvider {
         "jsonlogs"
     }
 
-    fn event_time_axis(&self, attributes: &Value) -> Option<crate::format::EventTimeAxis> {
+    fn event_time_axis(
+        &self,
+        attributes: &tinyfs::LogicalAttributes,
+    ) -> Option<crate::format::EventTimeAxis> {
         use query_foundation::sql::EventTimeEncoding;
-        let column = attributes.get("watertown.timestamp_column")?.as_str()?;
-        let encoding = match attributes.get("watertown.timestamp_unit")?.as_str()? {
+        let column = attributes.timestamp_column()?;
+        let encoding = match attributes.timestamp_unit()? {
             "rfc3339" => EventTimeEncoding::Rfc3339,
             "microseconds" => EventTimeEncoding::Microseconds,
             _ => return None,
