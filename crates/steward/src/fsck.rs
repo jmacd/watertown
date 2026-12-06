@@ -48,7 +48,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use bytes::Bytes;
-use datafusion::execution::context::SessionContext;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use sync_store::{ObjectHash, TreeEntry, tree_hash};
@@ -155,7 +154,7 @@ pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardE
     let table = ship.data_persistence().table().clone();
     let data_dir = get_data_path(ship.pond_path());
 
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await

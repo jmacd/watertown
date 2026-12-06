@@ -206,21 +206,16 @@ async fn execute_collect(
             )))
         })?;
 
-    // Extract State from provider context
-    let state = tlogfs::extract_state(&context)?;
-
-    // Create filesystem from state
-    let fs = tinyfs::FS::new(state.clone())
-        .await
-        .map_err(TLogFSError::TinyFS)?;
-
     // Run collection within the existing transaction
-    let result = collector.collect_data(&fs).await.map_err(|e| {
-        TLogFSError::TinyFS(tinyfs::Error::Other(format!(
-            "HydroVu data collection failed: {}",
-            e
-        )))
-    })?;
+    let result = collector
+        .collect_data(&context.context)
+        .await
+        .map_err(|e| {
+            TLogFSError::TinyFS(tinyfs::Error::Other(format!(
+                "HydroVu data collection failed: {}",
+                e
+            )))
+        })?;
 
     // Print summary for each device
     for summary in &result.device_summaries {

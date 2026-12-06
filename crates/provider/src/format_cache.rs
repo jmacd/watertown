@@ -226,11 +226,11 @@ pub async fn listing_table_from_cache_bounded(
     node_id: &tinyfs::NodeID,
     versions: &[FileVersionInfo],
     bounds: &tinyfs::SeriesReadBounds,
-    _ctx: &SessionContext,
+    ctx: &SessionContext,
 ) -> Result<Arc<dyn TableProvider>> {
     let mut set = FormatCachedSet::new(scheme);
     set.add_node(cache_dir, scheme, node_id, versions, bounds);
-    set.table_provider().await
+    set.table_provider(ctx).await
 }
 
 /// A format scan over explicit sidecars. Rows concatenate, except that the
@@ -318,7 +318,7 @@ impl FormatCachedSet {
         self.ambiguous_node.is_some()
     }
 
-    pub async fn table_provider(&self) -> Result<Arc<dyn TableProvider>> {
+    pub async fn table_provider(&self, ctx: &SessionContext) -> Result<Arc<dyn TableProvider>> {
         use datafusion::prelude::{col, lit};
         use datafusion::scalar::ScalarValue;
 
@@ -354,7 +354,6 @@ impl FormatCachedSet {
         // spillable one receives an equal share of the memory pool, so the
         // width of this plan must stay constant as chunks accumulate.
         let merged = self.merge_shared(&schema, &metrics, &shared).await?;
-        let ctx = SessionContext::new();
         let times = shared
             .times
             .iter()
@@ -889,10 +888,8 @@ mod tests {
 
     /// The widest stage of the scan, and its `(timestamp, x, y)` rows.
     async fn read_otel(set: &FormatCachedSet) -> (usize, Vec<OtelRow>) {
-        let ctx = SessionContext::new_with_config(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-        );
-        let table = set.table_provider().await.unwrap();
+        let ctx = utilities::query_session::pond_session().unwrap();
+        let table = set.table_provider(&ctx).await.unwrap();
         let plan = ctx
             .read_table(table)
             .unwrap()
@@ -941,11 +938,12 @@ mod tests {
     async fn otel_interleaved_chunks_scan_at_constant_width() {
         let cache = tempfile::tempdir().unwrap();
         let node = test_node_id();
-        let versions = interleaved_chunks(cache.path(), &node, 40).await;
+        const CHUNKS: i64 = 320;
+        let versions = interleaved_chunks(cache.path(), &node, CHUNKS).await;
         let set = glob_cached_set(cache.path(), "oteljson", &[(node, versions)]);
         let (width, rows) = read_otel(&set).await;
-        assert!(width <= 2, "40 chunks scan {width} partitions wide");
-        assert_eq!(rows, sorted(interleaved_rows(40).collect()));
+        assert!(width <= 2, "{CHUNKS} chunks scan {width} partitions wide");
+        assert_eq!(rows, sorted(interleaved_rows(CHUNKS).collect()));
     }
 
     /// Chunks of one file at a shared timestamp merge into one row holding
@@ -1380,7 +1378,7 @@ mod tests {
                         &[(node, versions.clone())],
                         &bounds,
                     )
-                    .table_provider()
+                    .table_provider(&ctx)
                     .await
                     .unwrap()
                 } else {
@@ -1547,7 +1545,7 @@ mod tests {
         let nodes = vec![(node1, vec![v1.clone()]), (node2, vec![v2.clone()])];
         let ctx = SessionContext::new();
         let table = glob_cached_set(cache_dir, "csv", &nodes)
-            .table_provider()
+            .table_provider(&ctx)
             .await
             .unwrap();
 
@@ -1637,7 +1635,7 @@ mod tests {
         let nodes = vec![(node1, vec![v1.clone()]), (node2, vec![v2.clone()])];
         let ctx = SessionContext::new();
         let table = glob_cached_set(cache_dir, "csv", &nodes)
-            .table_provider()
+            .table_provider(&ctx)
             .await
             .unwrap();
 
@@ -1695,7 +1693,7 @@ mod tests {
             &nodes,
             &tinyfs::SeriesReadBounds::from_event_time_lo(9999),
         )
-        .table_provider()
+        .table_provider(&ctx)
         .await
         .unwrap();
         assert_eq!(empty.schema().fields().len(), 3);

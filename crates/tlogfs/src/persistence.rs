@@ -14,7 +14,7 @@ use arrow::datatypes::UInt16Type;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::execution::context::SessionContext;
 use deltalake::DeltaTable;
 use deltalake::kernel::CommitInfo;
 use deltalake::protocol::SaveMode;
@@ -1282,7 +1282,7 @@ impl OpLogPersistence {
         txn_seq: Option<i64>,
     ) -> Result<Vec<(String, String, i64)>, TLogFSError> {
         // Create SessionContext and register the oplog table
-        let ctx = SessionContext::new();
+        let ctx = utilities::query_session::pond_session()?;
         let provider = self.table.table_provider().await?;
         _ = ctx.register_table("oplog", provider).map_err(|e| {
             TLogFSError::ArrowMessage(format!("Failed to register oplog table: {}", e))
@@ -2831,80 +2831,7 @@ impl InnerState {
         txn_seq: i64,
         large_file_options: crate::large_files::LargeFileOptions,
     ) -> Result<Self, TLogFSError> {
-        // Create the SessionContext with caching enabled (64MiB limit)
-        use datafusion::execution::{
-            cache::cache_manager::CacheManagerConfig, memory_pool::FairSpillPool,
-            runtime_env::RuntimeEnvBuilder,
-        };
-
-        // Enable DataFusion file statistics and list files caching (64MiB total)
-        let cache_config = CacheManagerConfig::default()
-            .with_file_statistics_cache_limit(32 * 1024 * 1024)
-            .with_list_files_cache_limit(32 * 1024 * 1024);
-
-        // Use FairSpillPool instead of GreedyMemoryPool: divides memory fairly
-        // among all spillable consumers, triggering spill-to-disk instead of OOM
-        // when any consumer exceeds its fair share.  POND_MEMORY_LIMIT_MB lets an
-        // operator raise the cap on roomy hosts or lower it on small boards like
-        // the 2GB BeaglePlay; unset or unparseable falls back to 512 MiB.
-        let pool_mb = std::env::var("POND_MEMORY_LIMIT_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|m| *m >= 64)
-            .unwrap_or(512);
-        let pool = Arc::new(FairSpillPool::new(pool_mb * 1024 * 1024));
-
-        let runtime_env = RuntimeEnvBuilder::new()
-            .with_cache_manager(cache_config)
-            .with_memory_pool(pool)
-            .build_arc()
-            .map_err(|e| {
-                TLogFSError::ArrowMessage(format!("Failed to create runtime environment: {}", e))
-            })?;
-
-        let mut session_config = SessionConfig::default()
-            .with_target_partitions(2) // Limit parallelism to reduce memory pressure
-            .with_information_schema(true);
-
-        // Enable late-materialization filter pushdown in Parquet reader.
-        // Filters are evaluated during decode: timestamp column decoded first,
-        // non-matching rows skipped before decoding remaining columns.
-        // Critical for time-scoped queries (WHERE timestamp >= cutoff).
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .pushdown_filters = true;
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .reorder_filters = true;
-
-        // Per-version cache files have non-overlapping time ranges.
-        // This enables bin-packing that groups files with non-overlapping
-        // statistics into ordered streams, eliminating merge-sort.
-        session_config
-            .options_mut()
-            .execution
-            .split_file_groups_by_statistics = true;
-
-        // Read Parquet footer in a single I/O (last 64KB) instead of two
-        // separate reads (8-byte footer length, then metadata).
-        session_config
-            .options_mut()
-            .execution
-            .parquet
-            .metadata_size_hint = Some(64 * 1024);
-
-        let ctx = Arc::new(SessionContext::new_with_config_rt(
-            session_config,
-            runtime_env,
-        ));
-
-        debug!(
-            "[LIST] ENABLED DataFusion: FairSpillPool {pool_mb} MiB, pushdown_filters, reorder_filters, split_file_groups_by_statistics, metadata_size_hint=64KB, parallelism=2"
-        );
+        let ctx = Arc::new(utilities::query_session::pond_session()?);
 
         // Register the fundamental delta_table for direct DeltaTable queries
         debug!(

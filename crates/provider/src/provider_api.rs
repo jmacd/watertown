@@ -124,6 +124,14 @@ impl Provider {
         _ctx: &SessionContext,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        self.table_for_file(url_str, bounds).await
+    }
+
+    async fn table_for_file(
+        &self,
+        url_str: &str,
+        bounds: tinyfs::SeriesReadBounds,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let url = Url::parse(url_str)?;
 
         // Check for wildcards - caller should expand patterns
@@ -423,25 +431,19 @@ impl Provider {
                 return Err(Error::NoFilesMatched(url_str.to_string()));
             }
 
-            let ctx = SessionContext::new();
             for (node_path, _captures) in &matches {
                 let file_path = node_path.path();
                 let file_url = url.with_path(&file_path.to_string_lossy());
                 let file_url_str = file_url.to_string();
 
-                let table_provider = self
-                    .create_table_provider_bounded(&file_url_str, &ctx, bounds)
-                    .await?;
+                let table_provider = self.table_for_file(&file_url_str, bounds).await?;
                 callback(table_provider, file_path.display().to_string()).await?;
             }
 
             Ok(matches.len())
         } else {
             // Single file
-            let ctx = SessionContext::new();
-            let table_provider = self
-                .create_table_provider_bounded(url_str, &ctx, bounds)
-                .await?;
+            let table_provider = self.table_for_file(url_str, bounds).await?;
             callback(table_provider, path.to_string()).await?;
             Ok(1)
         }
@@ -921,7 +923,7 @@ impl Provider {
                     files.len(),
                     url,
                 );
-                return set.table_provider().await;
+                return set.table_provider(ctx).await;
             }
         }
 

@@ -18,7 +18,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use datafusion::prelude::SessionContext;
 use deltalake::DeltaTable;
 use deltalake::kernel::transaction::CommitProperties;
 use log::debug;
@@ -117,7 +116,7 @@ async fn query_rows<T: serde::de::DeserializeOwned>(
     table: &DeltaTable,
     sql: &str,
 ) -> Result<Vec<T>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await

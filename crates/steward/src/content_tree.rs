@@ -36,7 +36,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
 
-use datafusion::execution::context::{SessionConfig, SessionContext};
+#[cfg(test)]
+use datafusion::execution::context::SessionConfig;
+use datafusion::execution::context::SessionContext;
 use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -1871,18 +1873,7 @@ pub(crate) async fn spool_series_inline_content(
         .map(|(_, version)| *version)
         .max()
         .expect("nonempty request has a maximum version");
-    let mut session_config = SessionConfig::new().with_batch_size(1);
-    session_config
-        .options_mut()
-        .execution
-        .parquet
-        .pushdown_filters = true;
-    session_config
-        .options_mut()
-        .execution
-        .parquet
-        .reorder_filters = true;
-    let ctx = SessionContext::new_with_config(session_config);
+    let ctx = utilities::query_session::pond_session_with_batch_size(1)?;
     let provider = table
         .table_provider()
         .await
@@ -2144,7 +2135,7 @@ async fn read_log_suffix(
     pond_id: &str,
     exported: u64,
 ) -> Result<Vec<Vec<u8>>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2273,7 +2264,7 @@ pub(crate) async fn index_root_pointer_bytes(
     table: deltalake::DeltaTable,
     pond_id: &str,
 ) -> Result<Option<Vec<u8>>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2322,7 +2313,7 @@ pub(crate) async fn log_tip_commit_hash(
     data_path: &std::path::Path,
     pond_id: &str,
 ) -> Result<Option<ObjectHash>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
@@ -2806,7 +2797,7 @@ async fn scan_live_rows(
     table: deltalake::DeltaTable,
     want_content: bool,
 ) -> Result<Vec<OplogEntry>, StewardError> {
-    let ctx = SessionContext::new();
+    let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await

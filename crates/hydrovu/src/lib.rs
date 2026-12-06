@@ -317,7 +317,10 @@ impl HydroVuCollector {
 
     /// Core data collection function
     /// Works within a single transaction - caller manages transaction lifecycle
-    pub async fn collect_data(&mut self, fs: &FS) -> Result<CollectionResult> {
+    pub async fn collect_data(
+        &mut self,
+        context: &tinyfs::ProviderContext,
+    ) -> Result<CollectionResult> {
         let device_count = self.config.devices.len();
         debug!("Starting HydroVu data collection for {device_count} devices");
 
@@ -337,7 +340,7 @@ impl HydroVuCollector {
                 );
                 continue;
             }
-            let result = self.collect_device(&device, fs).await?;
+            let result = self.collect_device(&device, context).await?;
             total_records += result.records_collected;
 
             if let Some(final_ts) = result.final_timestamp
@@ -369,7 +372,7 @@ impl HydroVuCollector {
     async fn collect_device(
         &mut self,
         device: &HydroVuDevice,
-        fs: &FS,
+        context: &tinyfs::ProviderContext,
     ) -> Result<DeviceCollectionResult> {
         let device_id = device.id;
         let device_name = device.name.clone();
@@ -386,7 +389,7 @@ impl HydroVuCollector {
         // We're already running within the caller's single transaction
         // Only one fetch per run (max_points_per_run enforced per run)
         let result = Self::collect_device_data_internal(
-            fs,
+            context,
             hydrovu_path,
             archive_path,
             client,
@@ -445,7 +448,7 @@ impl HydroVuCollector {
     /// This lets live collection resume from the archive's youngest point instead
     /// of crawling from epoch, without copying the archives into the oplog.
     async fn find_youngest_timestamp(
-        fs: &FS,
+        context: &tinyfs::ProviderContext,
         hydrovu_path: &str,
         archive_path: Option<&str>,
         device_id: i64,
@@ -453,7 +456,8 @@ impl HydroVuCollector {
     ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
         let device_dir_path = format!("{}/devices/{}", hydrovu_path, device_id);
 
-        let root_wd = fs
+        let root_wd = context
+            .filesystem()
             .root()
             .await
             .map_err(|e| steward::StewardError::DataInit(tlogfs::TLogFSError::TinyFS(e)))?;
@@ -517,7 +521,7 @@ impl HydroVuCollector {
         // Writeable directory empty: fall back to the read-only seed archives.
         if let Some(archive_path) = archive_path {
             if let Some(archive_micros) =
-                Self::find_archive_youngest_micros(fs, archive_path, device_id).await?
+                Self::find_archive_youngest_micros(context, archive_path, device_id).await?
             {
                 let next_timestamp = archive_micros + 1_000_000;
                 debug!(
@@ -558,15 +562,15 @@ impl HydroVuCollector {
     ///
     /// Returns `Ok(None)` when no archive files exist for the device.
     async fn find_archive_youngest_micros(
-        fs: &FS,
+        context: &tinyfs::ProviderContext,
         archive_path: &str,
         device_id: i64,
     ) -> Result<Option<i64>, Box<dyn std::error::Error + Send + Sync>> {
-        use datafusion::prelude::SessionContext;
         use futures::StreamExt;
 
         let archive_dir_path = format!("{}/devices/{}", archive_path, device_id);
 
+        let fs = context.filesystem();
         let root_wd = fs
             .root()
             .await
@@ -598,40 +602,34 @@ impl HydroVuCollector {
             return Ok(None);
         }
 
-        let provider = provider::Provider::new(Arc::new(fs.clone()));
-        let ctx = SessionContext::new();
+        let provider = provider::Provider::with_context(Arc::new(fs), Arc::new(context.clone()));
+        let ctx = context.datafusion_session.as_ref();
         let mut max_micros: Option<i64> = None;
 
-        for (i, file_path) in archive_files.iter().enumerate() {
+        for file_path in &archive_files {
             // Reuse the canonical builtin `+series` cast: same Provider entry
             // point used by `timeseries-join` for git-ingested archives.  No
             // separate file-access path lives in this crate.
             let url = format!("series://{}", file_path);
             let table = provider
-                .create_table_provider(&url, &ctx)
+                .create_table_provider(&url, ctx)
                 .await
                 .map_err(|e| {
                     steward::StewardError::Dyn(
                         format!("Failed to open archive '{}' as series: {}", file_path, e).into(),
                     )
                 })?;
-            let table_name = format!("_archive_{}", i);
-            let _ = ctx.register_table(&table_name, table).map_err(|e| {
-                steward::StewardError::Dyn(
-                    format!(
-                        "Failed to register archive table for '{}': {}",
-                        file_path, e
-                    )
-                    .into(),
-                )
-            })?;
-
             let batches = ctx
-                .sql(&format!(
-                    "SELECT max(timestamp) AS m FROM \"{}\"",
-                    table_name
-                ))
-                .await
+                .read_table(table)?
+                .aggregate(
+                    vec![],
+                    vec![
+                        datafusion::functions_aggregate::expr_fn::max(datafusion::prelude::col(
+                            "timestamp",
+                        ))
+                        .alias("m"),
+                    ],
+                )
                 .map_err(|e| {
                     steward::StewardError::Dyn(
                         format!("Failed to query max(timestamp) for '{}': {}", file_path, e).into(),
@@ -648,7 +646,6 @@ impl HydroVuCollector {
                         .into(),
                     )
                 })?;
-            let _ = ctx.deregister_table(&table_name);
 
             if let Some(micros) = Self::scalar_timestamp_to_micros(&batches)? {
                 debug!(
@@ -767,7 +764,7 @@ impl HydroVuCollector {
     /// Works within caller's transaction - no sub-transactions
     /// Returns (records_collected, start_timestamp, final_timestamp)
     async fn collect_device_data_internal(
-        fs: &FS,
+        context: &tinyfs::ProviderContext,
         hydrovu_path: String,
         archive_path: Option<String>,
         client: Client,
@@ -780,7 +777,7 @@ impl HydroVuCollector {
 
         // Step 1: Find the youngest timestamp using TinyFS metadata API
         let youngest_timestamp = Self::find_youngest_timestamp(
-            fs,
+            context,
             &hydrovu_path,
             archive_path.as_deref(),
             device_id,
@@ -795,7 +792,8 @@ impl HydroVuCollector {
         );
 
         // Get root working directory for file operations
-        let root_wd = fs
+        let root_wd = context
+            .filesystem()
             .root()
             .await
             .map_err(|e| steward::StewardError::DataInit(tlogfs::TLogFSError::TinyFS(e)))?;
@@ -1224,11 +1222,12 @@ mod tests {
         let tx = persistence.begin_write(&txn_meta).await?;
 
         let device_id = 1234567890i64;
+        let context = tx.state()?.as_provider_context();
 
         // archive_path configured but no writeable data and no seed archive
         // present: must hard-fail instead of crawling from epoch.
         let err = HydroVuCollector::find_youngest_timestamp(
-            &tx,
+            &context,
             "/hydrovu",
             Some("/hydrovu-archive"),
             device_id,
@@ -1244,7 +1243,7 @@ mod tests {
 
         // No archive_path configured: epoch is the legitimate first start.
         let start = HydroVuCollector::find_youngest_timestamp(
-            &tx,
+            &context,
             "/hydrovu",
             None,
             device_id,

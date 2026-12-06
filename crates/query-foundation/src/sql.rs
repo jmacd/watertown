@@ -276,6 +276,10 @@ async fn validate_timestamp_local_sql(
     grouped: bool,
     input_encoding: Option<EventTimeEncoding>,
 ) -> Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "schema-only validation against EmptyTables, never executes a pond scan"
+    )]
     let validation = SessionContext::new();
     for source in sources {
         let schema = context

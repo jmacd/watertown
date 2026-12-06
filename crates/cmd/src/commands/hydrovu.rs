@@ -239,7 +239,7 @@ async fn run_command(ship_context: &ShipContext, config_path: &str) -> Result<()
         vec!["hydrovu".to_string(), "collect".to_string()],
         async |tx| {
             collector
-                .collect_data(&**tx)
+                .collect_data(&tx.provider_context()?)
                 .await
                 .with_context(|| "Failed to collect data from HydroVu")
         },

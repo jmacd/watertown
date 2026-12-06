@@ -151,6 +151,10 @@ impl FoundationFixture {
 
     /// Create a DataFusion context registered with this fixture's store.
     pub fn context(&self) -> Result<SessionContext> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test fixture owns its instrumented object store and explicitly controls partitions"
+        )]
         let context =
             SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         let url =
