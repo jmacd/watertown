@@ -1563,9 +1563,11 @@ mod tests {
                 .await
                 .unwrap();
             writer.set_exact_logical_attributes(
-                crate::format::oteljson::NO_POINTS_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec(),
+                if path == "/two.json" {
+                    br#"{ "watertown.oteljson.point_time":"v2", "watertown.oteljson.metric_points":"0" }"#.to_vec()
+                } else {
+                    crate::format::oteljson::NO_POINTS_ATTRIBUTES.as_bytes().to_vec()
+                },
             );
             writer.shutdown().await.unwrap();
         }

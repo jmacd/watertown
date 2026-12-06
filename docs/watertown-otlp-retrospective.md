@@ -192,7 +192,7 @@ These comments mark seams where two code paths must agree. Each repair step dele
 
 ## Part 3: Repair plan
 
-Each step is its own PR. A step changes behavior only to fix a defect listed above, and the Step 0a harness decides when it is done.
+Keep the steps separately reviewable on the development branch. A step changes behavior only to fix a defect listed above, and the Step 0a harness decides when it is done.
 
 | Step | Work | Resolves | Depends on |
 |---|---|---|---|
@@ -229,6 +229,17 @@ Seeds:
 - [`zero_point_proof_requires_the_exact_object_regardless_of_key_order`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L614), [`cached_otel_reads_skip_zero_point_versions_before_io`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1543), the capsule round trip [`imports_every_node_kind_and_verifies_the_logical_contract`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/tests/capsule_import_test.rs#L228), and testsuite scripts [`054`](https://github.com/jmacd/watertown/blob/ad9f75e3/testsuite/tests/054-logfile-ingest-event-time-bounds.sh) and [`056`](https://github.com/jmacd/watertown/blob/ad9f75e3/testsuite/tests/056-logfile-ingest-record-alignment.sh)
 
 **Done when:** scenarios 1–6 run in the required CI check.
+
+The required workspace test suite exercises the following pairs. The OTLP
+reference decodes the original bytes as a single file, with no version listing,
+sidecars, lineage or source map. The warm arm opens the normal pond provider.
+
+| Scenarios | Regression test |
+|---|---|
+| 1, 2, 5 | `cmd/tests/otlp_differential.rs`: run the actual ingester, compare the archive, pivot and hourly sum after each append, and check the version count and aggregate file modification times on an idle retry. `cached_otel_reads_skip_zero_point_versions_before_io` also exercises a reordered proof. |
+| 3 | `warm_captured_count_includes_each_derived_file_with_shared_inputs`: compare a warm count with a SQL count over explicit membership, including an alias and a separate dangling capture. |
+| 4 | `bounded_otel_reads_each_record_of_a_repeated_version`: compare the warm pivot with the complete original byte stream before checking the version watermark. |
+| 6 | `imports_every_node_kind_and_verifies_the_logical_contract`: compare OTLP results in the source and restored ponds with the same original stream, alongside the byte and attribute checks. |
 
 ### Step 0b: Loud metadata decoding
 
