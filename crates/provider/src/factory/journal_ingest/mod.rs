@@ -417,10 +417,10 @@ async fn write_entries(
                 bounds.max_timestamp,
                 config.timestamp_field.clone(),
             );
-            writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
+            writer.set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
                 &config.timestamp_field,
-                "microseconds",
-            ));
+                Some("microseconds"),
+            ))?;
         }
 
         writer.shutdown().await.map_other()?;

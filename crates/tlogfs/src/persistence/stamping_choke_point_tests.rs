@@ -13,7 +13,7 @@ async fn exact_attributes_cannot_replace_a_conflicting_column_beside_an_array() 
     entry.extended_attributes = Some(existing.to_owned());
     let error = super::apply_exact_logical_attributes(
         &mut entry,
-        Some(br#"{"watertown.timestamp_column":"other"}"#.to_vec()),
+        Some(tinyfs::LogicalAttributes::for_timestamp("other", None)),
     )
     .expect_err("unrelated array-valued attributes cannot hide a conflict");
     for detail in ["version 7", "watertown.timestamp_column", "source", "other"] {

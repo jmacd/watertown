@@ -27,26 +27,22 @@ struct MemoryFileVersion {
     timestamp: i64,
     content: Vec<u8>,
     entry_type: EntryType,
-    extended_metadata: Option<HashMap<String, String>>,
+    extended_metadata: Option<crate::VersionMetadata>,
     /// Bao-tree outboard data for verified streaming (optional)
     bao_outboard: Option<Vec<u8>>,
     /// Blake3 hash computed at write time (for integrity verification)
     blake3: String,
 }
 
-fn memory_version_info(id: FileID, version: &MemoryFileVersion) -> Result<FileVersionInfo> {
-    Ok(FileVersionInfo {
+fn memory_version_info(version: &MemoryFileVersion) -> FileVersionInfo {
+    FileVersionInfo {
         version: version.version,
         timestamp: version.timestamp,
         size: version.content.len() as u64,
         blake3: Some(version.blake3.clone()),
         entry_type: version.entry_type,
-        extended_metadata: version
-            .extended_metadata
-            .clone()
-            .map(|fields| crate::VersionMetadata::from_fields(id, version.version, fields))
-            .transpose()?,
-    })
+        extended_metadata: version.extended_metadata.clone(),
+    }
 }
 
 /// In-memory persistence layer for testing and derived file computation
@@ -370,7 +366,7 @@ impl PersistenceLayer for MemoryPersistence {
     async fn set_extended_attributes(
         &self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()> {
         let _mutation = self.coherence.begin_mutation()?;
         self.state
@@ -475,7 +471,7 @@ impl MemoryPersistence {
         version: u64,
         content: Vec<u8>,
         entry_type: EntryType,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
     ) -> Result<()> {
         #[cfg(test)]
         self.take_store_failure()?;
@@ -516,7 +512,7 @@ impl MemoryPersistence {
         version: u64,
         content: Vec<u8>,
         bao_outboard: Vec<u8>,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
     ) -> Result<()> {
         #[cfg(test)]
         self.take_store_failure()?;
@@ -631,7 +627,7 @@ impl State {
         version: u64,
         content: Vec<u8>,
         entry_type: EntryType,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
     ) -> Result<()> {
         self.store_file_version_full(id, version, content, entry_type, extended_metadata, None)
             .await
@@ -654,7 +650,7 @@ impl State {
         version: u64,
         content: Vec<u8>,
         bao_outboard: Vec<u8>,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
     ) -> Result<()> {
         // For series types, extract cumulative_blake3 from SeriesOutboard
         // For version types, extract root hash from VersionOutboard
@@ -709,7 +705,7 @@ impl State {
         version: u64,
         content: Vec<u8>,
         entry_type: EntryType,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
         bao_outboard: Option<Vec<u8>>,
     ) -> Result<()> {
         self.store_file_version_full_with_blake3(
@@ -730,7 +726,7 @@ impl State {
         version: u64,
         content: Vec<u8>,
         entry_type: EntryType,
-        extended_metadata: Option<HashMap<String, String>>,
+        extended_metadata: Option<crate::VersionMetadata>,
         bao_outboard: Option<Vec<u8>>,
         precomputed_blake3: Option<String>,
     ) -> Result<()> {
@@ -744,7 +740,9 @@ impl State {
             timestamp: chrono::Utc::now().timestamp_micros(),
             content,
             entry_type,
-            extended_metadata,
+            extended_metadata: extended_metadata
+                .map(|m| m.checked(id, version))
+                .transpose()?,
             bao_outboard,
             blake3,
         };
@@ -756,10 +754,7 @@ impl State {
 
     async fn list_file_versions(&self, id: FileID) -> Result<Vec<FileVersionInfo>> {
         if let Some(versions) = self.file_versions.get(&id) {
-            versions
-                .iter()
-                .map(|v| memory_version_info(id, v))
-                .collect()
+            Ok(versions.iter().map(memory_version_info).collect())
         } else {
             Ok(Vec::new())
         }
@@ -780,7 +775,7 @@ impl State {
                     .ok()
                     .and_then(|index| versions.get(index))
             });
-        candidate.map(|v| memory_version_info(id, v)).transpose()
+        Ok(candidate.map(memory_version_info))
     }
 
     fn read_file_tail_before(
@@ -867,11 +862,19 @@ impl State {
     async fn set_extended_attributes(
         &mut self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()> {
         if let Some(versions) = self.file_versions.get_mut(&id) {
             if let Some(latest_version) = versions.last_mut() {
-                latest_version.extended_metadata = Some(attributes);
+                let fields = latest_version.extended_metadata.get_or_insert_default();
+                if fields.logical_leaf_hash.is_some()
+                    && fields.attributes.as_ref() != Some(&attributes)
+                {
+                    return Err(Error::Other(format!(
+                        "cannot change attributes after storing the logical leaf identity for {id}"
+                    )));
+                }
+                fields.attributes = Some(attributes);
                 Ok(())
             } else {
                 Err(Error::NotFound(std::path::PathBuf::from(format!(
@@ -894,8 +897,10 @@ impl State {
     ) -> Result<()> {
         // Dynamic nodes are stored like files with config as content
         // Factory type goes in extended_metadata["factory"]
-        let mut extended_metadata = HashMap::new();
-        _ = extended_metadata.insert("factory".to_string(), factory_type.to_string());
+        let mut extended_metadata = crate::VersionMetadata::default();
+        _ = extended_metadata
+            .other
+            .insert("factory".to_string(), factory_type.to_string());
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -924,7 +929,7 @@ impl State {
         if let Some(versions) = self.file_versions.get(&id)
             && let Some(latest) = versions.last()
             && let Some(ref metadata) = latest.extended_metadata
-            && let Some(factory_type) = metadata.get("factory")
+            && let Some(factory_type) = metadata.other.get("factory")
         {
             return Ok(Some((factory_type.clone(), latest.content.clone())));
         }
@@ -937,8 +942,10 @@ impl State {
         factory_type: &str,
         config_content: Vec<u8>,
     ) -> Result<()> {
-        let mut extended_metadata = HashMap::new();
-        _ = extended_metadata.insert("factory".to_string(), factory_type.to_string());
+        let mut extended_metadata = crate::VersionMetadata::default();
+        _ = extended_metadata
+            .other
+            .insert("factory".to_string(), factory_type.to_string());
 
         let new_version = if let Some(versions) = self.file_versions.get(&id) {
             let next_version = versions.last().map(|v| v.version + 1).unwrap_or(1);

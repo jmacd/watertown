@@ -173,7 +173,7 @@ impl PersistenceLayer for OverlayPersistence {
     async fn set_extended_attributes(
         &self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()> {
         self.inner.set_extended_attributes(id, attributes).await
     }

@@ -290,7 +290,8 @@ async fn appends_output_and_progress_in_one_tinyfs_version() -> Result<()> {
     assert_eq!(versions.len(), 1);
     let attributes = versions[0]
         .attributes()
-        .expect("materialization progress attributes");
+        .expect("materialization progress attributes")
+        .as_value();
     assert_eq!(
         attributes["watertown.materialization.recipe_id"],
         "recipe-0001"

@@ -455,11 +455,9 @@ async fn empty_otel_rotation_preserves_partition_rows_schema_and_cache() {
                 "dataPoints":[{"timeUnixNano":"1000000000","asDouble":value}]
             }}]}]}]})
         } else {
-            writer.set_exact_logical_attributes(
-                crate::format::oteljson::NO_POINTS_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec(),
-            );
+            writer
+                .set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())
+                .unwrap();
             serde_json::json!({"resourceMetrics":[]})
         };
         writer
@@ -3404,6 +3402,10 @@ async fn test_merged_cache_coarse_resolution_reflects_sibling_append() {
 // ---- Phase 2 segment / allowed_lateness tests ---------------------
 
 async fn append_day_series(fs: &tinyfs::FS, path: &str, day: u32) {
+    write_day_series(fs, path, day, false).await;
+}
+
+async fn write_day_series(fs: &tinyfs::FS, path: &str, day: u32, indexed: bool) {
     use tokio::io::AsyncWriteExt;
     let root = fs.root().await.unwrap();
     let mut csv = String::from("timestamp,temperature\n");
@@ -3418,35 +3420,15 @@ async fn append_day_series(fs: &tinyfs::FS, path: &str, day: u32) {
         .unwrap();
     w.write_all(csv.as_bytes()).await.unwrap();
     w.flush().await.unwrap();
+    if indexed {
+        let start = i64::from(day - 1) * 86_400;
+        w.set_temporal_metadata(
+            start * 1_000_000,
+            (start + 23 * 3600) * 1_000_000,
+            "timestamp".into(),
+        );
+    }
     w.shutdown().await.unwrap();
-}
-
-/// Give the version just appended by [`append_day_series`] the event-time
-/// bounds tlogfs records on a real series version.
-///
-/// `MemoryPersistence` records none, so `source_range` returns `UNKNOWN` for
-/// every version and `dirty_lo_us` is therefore always `None` -- "the dirty
-/// range reaches the beginning of time". That is safe (it degrades to
-/// reading everything) but it makes an append unseal the ENTIRE history, so
-/// a test built on the bare helper never accumulates more than one segment
-/// and can never reach compaction. Setting the bounds restores the partial
-/// unsealing the branch exists to provide.
-///
-/// Only the latest version is touched, which is the one the append just
-/// created; earlier versions keep the bounds they were given.
-async fn set_day_bounds(fs: &tinyfs::FS, path: &str, day: u32) {
-    let day_start_secs = i64::from(day - 1) * 86_400;
-    let mut attrs = HashMap::new();
-    _ = attrs.insert(
-        "min_event_time".to_string(),
-        (day_start_secs * 1_000_000).to_string(),
-    );
-    _ = attrs.insert(
-        "max_event_time".to_string(),
-        ((day_start_secs + 23 * 3600) * 1_000_000).to_string(),
-    );
-    let root = fs.root().await.unwrap();
-    root.set_extended_attributes(path, attrs).await.unwrap();
 }
 
 fn lateness_config(lateness: Option<&str>) -> TemporalReduceConfig {
@@ -3616,11 +3598,9 @@ async fn otel_backfill_pivots_within_each_file_before_reducing() {
             .await
             .unwrap();
         let line = if observations.is_empty() {
-            writer.set_exact_logical_attributes(
-                crate::format::oteljson::NO_POINTS_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec(),
-            );
+            writer
+                .set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())
+                .unwrap();
             serde_json::json!({"resourceMetrics":[]})
         } else {
             let us = day * 86_400_000_000;
@@ -3629,13 +3609,13 @@ async fn otel_backfill_pivots_within_each_file_before_reducing() {
                 None => ("timeUnixNano", "nanoseconds", us),
             };
             writer.set_temporal_metadata(indexed_us, indexed_us, field.to_owned());
-            writer.set_exact_logical_attributes(if received_day.is_none() {
-                crate::format::oteljson::POINT_TIME_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec()
-            } else {
-                crate::format::temporal_log_attributes(field, unit)
-            });
+            writer
+                .set_logical_attributes(if received_day.is_none() {
+                    tinyfs::LogicalAttributes::otlp_points(None)
+                } else {
+                    tinyfs::LogicalAttributes::for_timestamp(field, Some(unit))
+                })
+                .unwrap();
             let metrics: Vec<_> = observations
                 .iter()
                 .map(|(name, value)| {
@@ -4248,8 +4228,7 @@ async fn compaction_bounds_segment_count_without_changing_answers() {
     };
 
     for day in 1..=DAYS {
-        append_day_series(&fs, "/ingest/weather.csv", day).await;
-        set_day_bounds(&fs, "/ingest/weather.csv", day).await;
+        write_day_series(&fs, "/ingest/weather.csv", day, true).await;
         let rows = daily_max(&reduce_ctx(&persistence, &cache_dir), compacting())
             .await
             .expect("append within lateness window must succeed");
@@ -4360,8 +4339,7 @@ async fn sparse_data_seals_daily_and_preserves_late_correction() {
     };
 
     for day in 1..=4u32 {
-        append_day_series(&fs, "/ingest/weather.csv", day).await;
-        set_day_bounds(&fs, "/ingest/weather.csv", day).await;
+        write_day_series(&fs, "/ingest/weather.csv", day, true).await;
         let rows = daily_max(&reduce_ctx(&persistence, &cache_dir), default_target())
             .await
             .expect("append within lateness window must succeed");
@@ -4457,16 +4435,8 @@ async fn sparse_data_seals_daily_and_preserves_late_correction() {
             .write_all(b"timestamp,temperature\n1970-01-01T12:30:00,999.0\n")
             .await
             .unwrap();
+        writer.set_temporal_metadata(45_000_000_000, 45_000_000_000, "timestamp".into());
         writer.shutdown().await.unwrap();
-        root.set_extended_attributes(
-            "/ingest/weather.csv",
-            HashMap::from([
-                ("min_event_time".to_owned(), "45000000000".to_owned()),
-                ("max_event_time".to_owned(), "45000000000".to_owned()),
-            ]),
-        )
-        .await
-        .unwrap();
     }
     let corrected = daily_max(&reduce_ctx(&persistence, &cache_dir), default_target())
         .await
@@ -4721,18 +4691,10 @@ async fn crossed_seal_frontiers_case(hourly_first: bool) {
             .await
             .unwrap();
         w.write_all(csv.as_bytes()).await.unwrap();
-        w.shutdown().await.unwrap();
         let lo = rows.iter().map(|r| r.0).min().unwrap() * 1_000_000;
         let hi = rows.iter().map(|r| r.0).max().unwrap() * 1_000_000;
-        root.set_extended_attributes(
-            "/ingest/weather.csv",
-            HashMap::from([
-                ("min_event_time".to_owned(), lo.to_string()),
-                ("max_event_time".to_owned(), hi.to_string()),
-            ]),
-        )
-        .await
-        .unwrap();
+        w.set_temporal_metadata(lo, hi, "timestamp".into());
+        w.shutdown().await.unwrap();
     }
 
     async fn bucket_sums(

@@ -239,13 +239,13 @@ pub struct OpLogFileWriter {
     previous_outboard: Option<SeriesOutboard>,
     opening_record_count: usize,
     /// Exact canonical logical-attributes bytes to persist verbatim, set by
-    /// [`FileMetadataWriter::set_exact_logical_attributes`] (release blocker
+    /// [`FileMetadataWriter::set_logical_attributes`] (release blocker
     /// item 2, `docs/logical-series-identity-design.md`). Independent of
     /// `precomputed_metadata`'s `timestamp_column`-only reconstruction and
     /// applied on top of it in `store_file_content_ref`, so it round-trips
     /// arbitrary attribute keys a source leaf carried, not just the single
     /// well-known timestamp column.
-    precomputed_exact_attributes: Option<Vec<u8>>,
+    precomputed_exact_attributes: Option<tinyfs::LogicalAttributes>,
 }
 
 // OpLogFileWriter is Unpin because all its fields are Unpin
@@ -299,8 +299,12 @@ impl FileMetadataWriter for OpLogFileWriter {
         self.precomputed_mtime = Some(timestamp);
     }
 
-    fn set_exact_logical_attributes(&mut self, canonical_attrs: Vec<u8>) {
+    fn set_logical_attributes(
+        &mut self,
+        canonical_attrs: tinyfs::LogicalAttributes,
+    ) -> tinyfs::Result<()> {
         self.precomputed_exact_attributes = Some(canonical_attrs);
+        Ok(())
     }
 
     fn require_temporal_metadata(&mut self, timestamp_column: String) {

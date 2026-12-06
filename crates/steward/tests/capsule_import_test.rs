@@ -3,7 +3,6 @@
 //! Coverage for [`steward::import_capsule`], the generic staged importer
 //! (`docs/recovery-capsule-design.md`, "Generic staged import").
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -121,7 +120,9 @@ async fn build_source_capsule(
             let _ = create_file_path(&root, "/data/plain.txt", b"plain bytes").await?;
             root.set_extended_attributes(
                 "/data/plain.txt",
-                HashMap::from([("capsule.test".to_string(), "plain".to_string())]),
+                tinyfs::LogicalAttributes::from_value(
+                    serde_json::json!({"capsule.test":["plain", {"revision":1}, null]}),
+                )?,
             )
             .await?;
 
@@ -131,9 +132,11 @@ async fn build_source_capsule(
                     .await?;
                 if index == 0 {
                     writer.set_temporal_metadata(10, 20, "timeUnixNano".into());
-                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.gauge_columns":["flow"],"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#.to_vec());
+                    writer.set_logical_attributes(tinyfs::LogicalAttributes::otlp_points(Some(
+                        &["flow".to_owned()].into(),
+                    )))?;
                 } else {
-                    writer.set_exact_logical_attributes(br#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#.to_vec());
+                    writer.set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())?;
                 }
                 writer.write_all(bytes).await?;
                 writer.shutdown().await?;
@@ -302,6 +305,17 @@ async fn imports_every_node_kind_and_verifies_the_logical_contract() {
             .await
             .expect("begin read");
         let ctx = tx.provider_context().expect("query context");
+        let plain = tx
+            .root()
+            .await
+            .unwrap()
+            .list_file_versions("/data/plain.txt")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.last().unwrap().attributes().unwrap().as_value()["capsule.test"],
+            serde_json::json!(["plain", {"revision":1}, null])
+        );
         assert_eq!(
             provider::testing::warm_series_rows(&ctx, "oteljson:///data/log.series").await,
             reference,

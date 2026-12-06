@@ -248,7 +248,8 @@ pub async fn assert_materialization_append(root: &tinyfs::WD, context: &tinyfs::
     assert_eq!(versions.len(), 1);
     let attributes = versions[0]
         .attributes()
-        .expect("materialization attributes");
+        .expect("materialization attributes")
+        .as_value();
     assert_eq!(
         attributes["watertown.materialization.recipe_id"],
         "contract-recipe-0001"

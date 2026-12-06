@@ -35,14 +35,6 @@ pub struct EventTimeAxis {
     pub encoding: Option<query_foundation::sql::EventTimeEncoding>,
 }
 
-pub(crate) fn temporal_log_attributes(column: &str, unit: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "watertown.timestamp_column": column,
-        "watertown.timestamp_unit": unit,
-    }))
-    .expect("string attributes serialize")
-}
-
 /// Format provider trait - converts file data to Arrow RecordBatches
 ///
 /// Providers may decode incrementally or buffer their input for parsing.
@@ -55,7 +47,7 @@ pub trait FormatProvider: Send + Sync {
 
     /// Map an ingested version's temporal contract through format decoding.
     /// Unknown formats must not infer the mapping from column names alone.
-    fn event_time_axis(&self, _attributes: &serde_json::Value) -> Option<EventTimeAxis> {
+    fn event_time_axis(&self, _attributes: &tinyfs::LogicalAttributes) -> Option<EventTimeAxis> {
         None
     }
 

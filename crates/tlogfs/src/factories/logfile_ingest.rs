@@ -344,7 +344,7 @@ mod integration_tests {
         assert_eq!(metadata.min_event_time, Some(2_000_000));
         assert_eq!(metadata.max_event_time, Some(2_000_001));
         let attributes = metadata.attributes.as_ref().unwrap();
-        assert_eq!(attributes["watertown.timestamp_column"], "ts");
+        assert_eq!(attributes.timestamp_column(), Some("ts"));
 
         pond.execute_factory(&config).await.unwrap();
         assert_eq!(

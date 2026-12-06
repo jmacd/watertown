@@ -303,7 +303,7 @@ impl<P: PersistenceLayer + Send + Sync + 'static> PersistenceLayer for CachingPe
     async fn set_extended_attributes(
         &self,
         id: FileID,
-        attributes: HashMap<String, String>,
+        attributes: crate::LogicalAttributes,
     ) -> Result<()> {
         debug!(
             "CachingPersistence: set_extended_attributes({}) - invalidating cache",

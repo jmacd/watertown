@@ -431,7 +431,12 @@ aggregations:
                 .unwrap();
             let line = if timed {
                 writer.set_temporal_metadata(1_000_000, 1_000_000, "timestamp".into());
-                writer.set_exact_logical_attributes(br#"{"watertown.timestamp_column":"timestamp","watertown.timestamp_unit":"rfc3339"}"#.to_vec());
+                writer
+                    .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
+                        "timestamp",
+                        Some("rfc3339"),
+                    ))
+                    .unwrap();
                 r#"{"timestamp":"1970-01-01T00:00:01Z","value":7}"#
             } else {
                 r#"{"resourceMetrics":[]}"#

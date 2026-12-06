@@ -2720,7 +2720,6 @@ query: ""
 
     #[tokio::test]
     async fn timestamp_local_otel_lineage_survives_an_empty_rotation() {
-        use crate::format::oteljson::{NO_POINTS_ATTRIBUTES, POINT_TIME_ATTRIBUTES};
         use tokio::io::AsyncWriteExt;
 
         let (fs, ctx) = create_test_environment().await;
@@ -2750,7 +2749,9 @@ query: ""
             .unwrap();
         writer.write_all(br#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"flow","gauge":{"dataPoints":[{"timeUnixNano":"1000","asDouble":7}]}}]}]}]}"#).await.unwrap();
         writer.set_temporal_metadata(1, 1, "timeUnixNano".into());
-        writer.set_exact_logical_attributes(POINT_TIME_ATTRIBUTES.as_bytes().to_vec());
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::otlp_points(None))
+            .unwrap();
         writer.shutdown().await.unwrap();
         let before = lineage().await;
         assert!(before.timestamp_local);
@@ -2764,7 +2765,9 @@ query: ""
             .await
             .unwrap();
         writer.write_all(empty).await.unwrap();
-        writer.set_exact_logical_attributes(NO_POINTS_ATTRIBUTES.as_bytes().to_vec());
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())
+            .unwrap();
         writer.shutdown().await.unwrap();
         assert_eq!(before, lineage().await);
 

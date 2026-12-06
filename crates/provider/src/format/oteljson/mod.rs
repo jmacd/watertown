@@ -32,65 +32,20 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
 
-/// Canonical logical attributes on a nonempty byte-version proven to contain
-/// zero OTLP metric points. Other formats can still produce rows from it.
-pub(crate) const NO_POINTS_ATTRIBUTES: &str =
-    r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#;
-
-/// A point-time proof without a column index (e.g. an unterminated archive).
-pub(crate) const POINT_TIME_ATTRIBUTES: &str = r#"{"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
-
-const GAUGE_COLUMNS: &str = "watertown.oteljson.gauge_columns";
-
-pub(crate) fn point_time_attributes(columns: &BTreeSet<String>) -> Vec<u8> {
-    let mut attrs: Value =
-        serde_json::from_str(POINT_TIME_ATTRIBUTES).expect("point-time attributes");
-    attrs[GAUGE_COLUMNS] = serde_json::json!(columns);
-    attrs.sort_all_objects();
-    serde_json::to_vec(&attrs).expect("string attributes serialize")
-}
-
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
 pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
 
-fn point_time_axis(attrs: &Value) -> bool {
-    attrs
-        .get("watertown.timestamp_column")
-        .and_then(Value::as_str)
-        == Some("timeUnixNano")
-        && attrs
-            .get("watertown.timestamp_unit")
-            .and_then(Value::as_str)
-            == Some("nanoseconds")
-        && attrs
-            .get("watertown.oteljson.point_time")
-            .and_then(Value::as_str)
-            == Some("v2")
-}
-
 pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
-    version.attributes().is_some_and(point_time_axis)
+    matches!(
+        version.otlp_contribution(),
+        tinyfs::version_metadata::Contribution::Range(..)
+    )
 }
 
 pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
     scheme == "oteljson"
-        && version.entry_type == tinyfs::EntryType::FilePhysicalSeries
-        && version.event_times() == (None, None)
-        && version
-            .attributes()
-            .and_then(Value::as_object)
-            .is_some_and(|obj| {
-                obj.len() == 2
-                    && obj
-                        .get("watertown.oteljson.metric_points")
-                        .and_then(Value::as_str)
-                        == Some("0")
-                    && obj
-                        .get("watertown.oteljson.point_time")
-                        .and_then(Value::as_str)
-                        == Some("v2")
-            })
+        && version.otlp_contribution() == tinyfs::version_metadata::Contribution::Empty
 }
 
 /// A point-read takes only a version number, not an individual record ID.
@@ -452,17 +407,9 @@ pub(crate) async fn bounded_series_batch(
         }
         if let Some(columns) = version
             .attributes()
-            .filter(|attrs| point_time_axis(attrs))
-            .and_then(|attrs| attrs.get(GAUGE_COLUMNS))
+            .and_then(tinyfs::LogicalAttributes::gauge_columns)
         {
-            let columns: Vec<String> = serde_json::from_value(columns.clone()).map_err(|e| {
-                Error::Arrow(format!(
-                    "invalid OTLP column index for {} v{}: {e}",
-                    url.path(),
-                    version.version
-                ))
-            })?;
-            names.extend(columns);
+            names.extend(columns.map(str::to_owned));
         } else {
             unindexed.push((version.version, version.blake3));
             need_legacy_schema |= !keep;
@@ -556,11 +503,16 @@ impl FormatProvider for OtelJsonProvider {
         "oteljson"
     }
 
-    fn event_time_axis(&self, attributes: &Value) -> Option<crate::format::EventTimeAxis> {
-        point_time_axis(attributes).then(|| crate::format::EventTimeAxis {
-            column: "timestamp".to_owned(),
-            encoding: None,
-        })
+    fn event_time_axis(
+        &self,
+        attributes: &tinyfs::LogicalAttributes,
+    ) -> Option<crate::format::EventTimeAxis> {
+        attributes
+            .has_point_time_axis()
+            .then(|| crate::format::EventTimeAxis {
+                column: "timestamp".to_owned(),
+                encoding: None,
+            })
     }
 
     async fn infer_schema(
@@ -618,7 +570,7 @@ mod tests {
                 tinyfs::VersionMetadata::from_fields(
                     "sensor",
                     1,
-                    HashMap::from([("extended_attributes".into(), raw.clone())]),
+                    HashMap::from([(tinyfs::version_metadata::ATTRIBUTES_KEY.into(), raw.clone())]),
                 )
                 .unwrap(),
             );
@@ -637,7 +589,7 @@ mod tests {
                 tinyfs::VersionMetadata::from_fields(
                     "sensor",
                     1,
-                    HashMap::from([("extended_attributes".into(), invalid)])
+                    HashMap::from([(tinyfs::version_metadata::ATTRIBUTES_KEY.into(), invalid)])
                 )
                 .is_err()
             );
@@ -647,7 +599,10 @@ mod tests {
                 "sensor",
                 1,
                 HashMap::from([
-                    ("extended_attributes".into(), reversed.into()),
+                    (
+                        tinyfs::version_metadata::ATTRIBUTES_KEY.into(),
+                        reversed.into(),
+                    ),
                     ("min_event_time".into(), "0".into()),
                 ]),
             )

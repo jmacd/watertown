@@ -14,65 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tinyfs::{EntryType, FileID, NodeID, PartID};
 
-/// Extended attributes - immutable metadata set at file creation
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct ExtendedAttributes {
-    /// Simple key -> String value mapping
-    pub attributes: HashMap<String, String>,
-}
-
-/// Watertown system metadata key constants
-pub mod watertown {
-    pub const TIMESTAMP_COLUMN: &str = "watertown.timestamp_column";
-}
-
-impl ExtendedAttributes {
-    /// Create from JSON string (for reading from OplogEntry)
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let attributes: HashMap<String, String> = serde_json::from_str(json)?;
-        Ok(Self { attributes })
-    }
-
-    /// Serialize to JSON string (for storing in OplogEntry)
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.attributes)
-    }
-
-    /// Set timestamp column name (defaults to "Timestamp" if not set)
-    pub fn set_timestamp_column(&mut self, column_name: &str) -> &mut Self {
-        _ = self.attributes.insert(
-            watertown::TIMESTAMP_COLUMN.to_string(),
-            column_name.to_string(),
-        );
-        self
-    }
-
-    /// Get timestamp column name with default fallback
-    #[must_use]
-    pub fn timestamp_column(&self) -> &str {
-        self.attributes
-            .get(watertown::TIMESTAMP_COLUMN)
-            .map(|s| s.as_str())
-            .unwrap_or("Timestamp") // Default column name
-    }
-
-    /// Set/get raw attributes (for future extensibility)
-    pub fn set_raw(&mut self, key: &str, value: &str) -> &mut Self {
-        _ = self.attributes.insert(key.to_string(), value.to_string());
-        self
-    }
-
-    #[must_use]
-    pub fn get_raw(&self, key: &str) -> Option<&str> {
-        self.attributes.get(key).map(|s| s.as_str())
-    }
-
-    /// Create from a HashMap of arbitrary attributes
-    #[must_use]
-    pub fn from_map(attributes: HashMap<String, String>) -> Self {
-        Self { attributes }
-    }
-}
+pub use tinyfs::LogicalAttributes as ExtendedAttributes;
 
 /// Extract temporal range from Arrow RecordBatch
 /// Returns timestamps normalized to **microseconds** for consistent storage.
@@ -733,7 +675,7 @@ impl OplogEntry {
             // Temporal metadata for efficient DataFusion queries
             min_event_time: Some(min_event_time),
             max_event_time: Some(max_event_time),
-            extended_attributes: Some(extended_attributes.to_json().unwrap_or_default()),
+            extended_attributes: Some(extended_attributes.as_json().to_owned()),
             factory: None,                 // Physical file, no factory
             format: StorageFormat::Inline, // Small FileSeries use inline storage
             txn_seq,
@@ -785,7 +727,7 @@ impl OplogEntry {
             // Temporal metadata for efficient DataFusion queries
             min_event_time: Some(min_event_time),
             max_event_time: Some(max_event_time),
-            extended_attributes: Some(extended_attributes.to_json().unwrap_or_default()),
+            extended_attributes: Some(extended_attributes.as_json().to_owned()),
             factory: None,                 // Physical file, no factory
             format: StorageFormat::Inline, // Large FileSeries use inline format (content is external)
             txn_seq,
@@ -800,7 +742,7 @@ impl OplogEntry {
     }
 
     /// Get extended attributes if present
-    pub fn get_extended_attributes(&self) -> tinyfs::Result<Option<serde_json::Value>> {
+    pub fn get_extended_attributes(&self) -> tinyfs::Result<Option<tinyfs::LogicalAttributes>> {
         self.extended_attributes
             .as_deref()
             .map(|json| {

@@ -15,18 +15,13 @@ use tinyfs::{FileID, FileVersionInfo, PersistenceLayer};
 use crate::{Error, Result};
 
 /// An unknown explicit unit or conflicting column is not a legacy omission.
-pub(crate) fn candidate_column(attributes: Option<&Value>) -> Option<Option<&str>> {
-    let Some(attributes) = attributes else {
-        return Some(None);
-    };
-    let object = attributes.as_object()?;
-    if object.contains_key("watertown.timestamp_unit") {
-        return None;
-    }
-    match object.get("watertown.timestamp_column") {
-        Some(value) => Some(Some(value.as_str()?)),
-        None => Some(None),
-    }
+pub(crate) fn candidate_column(
+    attributes: Option<&tinyfs::LogicalAttributes>,
+) -> Option<Option<&str>> {
+    attributes
+        .and_then(tinyfs::LogicalAttributes::timestamp_unit)
+        .is_none()
+        .then(|| attributes.and_then(tinyfs::LogicalAttributes::timestamp_column))
 }
 
 async fn rows_within(bytes: Vec<u8>, column: &str, lo: i64, hi: i64) -> Result<bool> {
@@ -118,11 +113,18 @@ mod tests {
         }
         assert!(!rows_within(vec![], "t", -2, 3).await.unwrap());
         assert_eq!(
-            candidate_column(Some(&json!({"watertown.timestamp_unit":"unknown"}))),
+            candidate_column(Some(
+                &tinyfs::LogicalAttributes::from_value(
+                    json!({"watertown.timestamp_unit":"unknown"})
+                )
+                .unwrap()
+            )),
             None
         );
         assert_eq!(
-            candidate_column(Some(&json!({"watertown.timestamp_column":"other"}))),
+            candidate_column(Some(&tinyfs::LogicalAttributes::for_timestamp(
+                "other", None
+            ))),
             Some(Some("other"))
         );
     }

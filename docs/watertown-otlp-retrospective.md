@@ -262,6 +262,15 @@ One constructor derives every provider session from the production session: the 
 
 ### Step 2: Typed version metadata
 
+`tinyfs::LogicalAttributes` now carries a checked JSON object, typed timestamp
+and OTLP accessors, and the canonical bytes used in leaf identity. The
+in-memory and TLogFS writers accept the same type. Capsule import applies
+attributes to the version writer before shutdown for both series and ordinary
+files; the round-trip scenario includes nested arrays on an ordinary file.
+Plain host files cannot store pond attributes and report that limitation.
+The existing canonical encoder and its golden hash tests still define the wire
+format. No stored leaves are migrated or rehashed.
+
 One module owns every metadata key and attribute: the event-time range, logical attributes, OTLP proofs, `gauge_columns`, and the timestamp column. Attribute values are JSON values. One writer replaces the raw-bytes `set_exact_logical_attributes`, and one reader replaces `ExtendedAttributes::from_json` and the by-name lookups. "Verified empty", "validated point-time range", and "unknown" become enum variants. Legacy forms decode in this module only, so removing older formats after migration touches one file. **Done when:** the eleven files in D3 use the typed API, series and non-series capsule entries restore through one path, and the string `"extended_attributes"` appears only in this module and the storage schema.
 
 ### Step 3: Contribution hook

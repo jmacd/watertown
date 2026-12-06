@@ -220,7 +220,7 @@ impl TransactionalBatchWriter for TinyFsMaterializationWriter {
                     )));
                 }
                 writer
-                    .set_exact_logical_attributes(materialization_attributes(
+                    .set_logical_attributes(materialization_attributes(
                         &commit.progress,
                         &self.event_time,
                     )?)
@@ -256,7 +256,7 @@ impl TransactionalBatchWriter for TinyFsMaterializationWriter {
 fn materialization_attributes(
     progress: &MaterializationProgress,
     event_time: &str,
-) -> Result<Vec<u8>> {
+) -> Result<tinyfs::LogicalAttributes> {
     let mut attributes = BTreeMap::new();
     _ = attributes.insert(
         "watertown.materialization.observed_through",
@@ -274,8 +274,11 @@ fn materialization_attributes(
         "watertown.materialization.source_state_id",
         serde_json::json!(progress.source_state_id()),
     );
-    _ = attributes.insert("watertown.timestamp_column", serde_json::json!(event_time));
-    serde_json::to_vec(&attributes).map_err(external_error)
+    _ = attributes.insert(
+        tinyfs::version_metadata::TIMESTAMP_COLUMN,
+        serde_json::json!(event_time),
+    );
+    tinyfs::LogicalAttributes::from_value(serde_json::json!(attributes)).map_err(external_error)
 }
 
 /// Capture exact live TinyFS Parquet versions using footer-only metadata

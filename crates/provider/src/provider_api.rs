@@ -1053,8 +1053,7 @@ impl Provider {
                         attributes.and_then(|attrs| format.event_time_axis(attrs))
                     } else {
                         attributes
-                            .and_then(|attrs| attrs.get("watertown.timestamp_column"))
-                            .and_then(serde_json::Value::as_str)
+                            .and_then(tinyfs::LogicalAttributes::timestamp_column)
                             .map(|column| crate::format::EventTimeAxis {
                                 column: column.to_owned(),
                                 encoding: None,
@@ -1542,13 +1541,13 @@ mod tests {
                 .write_all(b"{\"resourceMetrics\":[]}\n")
                 .await
                 .unwrap();
-            writer.set_exact_logical_attributes(
+            writer.set_logical_attributes(
                 if path == "/two.json" {
-                    br#"{ "watertown.oteljson.point_time":"v2", "watertown.oteljson.metric_points":"0" }"#.to_vec()
+                    tinyfs::LogicalAttributes::parse(br#"{ "watertown.oteljson.point_time":"v2", "watertown.oteljson.metric_points":"0" }"#).unwrap()
                 } else {
-                    crate::format::oteljson::NO_POINTS_ATTRIBUTES.as_bytes().to_vec()
+                    tinyfs::LogicalAttributes::otlp_empty()
                 },
-            );
+            ).unwrap();
             writer.shutdown().await.unwrap();
         }
         // A previous build may already have written a sidecar for this version.

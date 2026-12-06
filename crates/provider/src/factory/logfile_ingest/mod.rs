@@ -624,11 +624,9 @@ async fn write_ingest_runs(
             .map_other()?;
         match run.coverage {
             TemporalCoverage::Opaque => {}
-            TemporalCoverage::EmptyOtelMetrics => writer.set_exact_logical_attributes(
-                crate::format::oteljson::NO_POINTS_ATTRIBUTES
-                    .as_bytes()
-                    .to_vec(),
-            ),
+            TemporalCoverage::EmptyOtelMetrics => {
+                writer.set_logical_attributes(tinyfs::LogicalAttributes::otlp_empty())?
+            }
             TemporalCoverage::Bounded(min_us, max_us) => {
                 let field = config
                     .timestamp_field
@@ -637,22 +635,20 @@ async fn write_ingest_runs(
                 writer.require_temporal_metadata(field.to_string());
                 debug!("Temporal bounds for {pond_dest}: [{min_us}, {max_us}] us from '{field}'");
                 writer.set_temporal_metadata(min_us, max_us, field.to_string());
-                writer.set_exact_logical_attributes(
+                writer.set_logical_attributes(
                     if scans_point_times(field, config.timestamp_unit) {
-                        if content[run.start..end].ends_with(b"\n") {
-                            crate::format::oteljson::point_time_attributes(&run.gauge_columns)
-                        } else {
-                            crate::format::oteljson::POINT_TIME_ATTRIBUTES
-                                .as_bytes()
-                                .to_vec()
-                        }
+                        tinyfs::LogicalAttributes::otlp_points(
+                            content[run.start..end]
+                                .ends_with(b"\n")
+                                .then_some(&run.gauge_columns),
+                        )
                     } else {
-                        crate::format::temporal_log_attributes(
+                        tinyfs::LogicalAttributes::for_timestamp(
                             field,
-                            config.timestamp_unit.as_str(),
+                            Some(config.timestamp_unit.as_str()),
                         )
                     },
-                );
+                )?;
             }
         }
         writer.shutdown().await.map_other()?;
@@ -1783,10 +1779,12 @@ mod tests {
             .await
             .unwrap();
         writer.set_temporal_metadata(2, 2, field.into());
-        writer.set_exact_logical_attributes(crate::format::temporal_log_attributes(
-            field,
-            "nanoseconds",
-        ));
+        writer
+            .set_logical_attributes(tinyfs::LogicalAttributes::for_timestamp(
+                field,
+                Some("nanoseconds"),
+            ))
+            .unwrap();
         writer.shutdown().await.unwrap();
         let config = LogfileIngestConfig {
             active_pattern: "active".into(),

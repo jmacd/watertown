@@ -12,7 +12,6 @@ use crate::memory::MemoryPersistence;
 use crate::metadata::{Metadata, NodeMetadata};
 use crate::persistence::PersistenceLayer;
 use async_trait::async_trait;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -315,7 +314,7 @@ struct MemoryFileWriter {
     completion_future: Option<Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>>,
     temporal_metadata: Option<(i64, i64, String)>,
     required_timestamp_column: Option<String>,
-    exact_logical_attributes: Option<Vec<u8>>,
+    exact_logical_attributes: Option<crate::LogicalAttributes>,
     logical_leaf_metadata: Option<(String, u64, String)>,
 }
 
@@ -359,8 +358,12 @@ impl crate::file::FileMetadataWriter for MemoryFileWriter {
         self.required_timestamp_column = Some(timestamp_column);
     }
 
-    fn set_exact_logical_attributes(&mut self, canonical_attrs: Vec<u8>) {
+    fn set_logical_attributes(
+        &mut self,
+        canonical_attrs: crate::LogicalAttributes,
+    ) -> error::Result<()> {
         self.exact_logical_attributes = Some(canonical_attrs);
+        Ok(())
     }
 
     fn set_logical_leaf_metadata(
@@ -456,35 +459,32 @@ impl AsyncWrite for MemoryFileWriter {
                              was finalized without bounds"
                         )));
                     }
-                    let mut extended_metadata = HashMap::new();
-                    if let Some((minimum, maximum, _)) = temporal_metadata {
-                        _ = extended_metadata
-                            .insert("min_event_time".to_string(), minimum.to_string());
-                        _ = extended_metadata
-                            .insert("max_event_time".to_string(), maximum.to_string());
+                    let mut extended_metadata = crate::VersionMetadata::default();
+                    let mut attributes = exact_logical_attributes;
+                    if let Some((minimum, maximum, column)) = temporal_metadata {
+                        if let Some(recorded) = attributes.as_ref().and_then(crate::LogicalAttributes::timestamp_column)
+                            && recorded != column {
+                            return Err(crate::Error::Other(format!("file {id} version {allocated_version}: conflicting timestamp columns {column:?} and {recorded:?}")));
+                        }
+                        if attributes.is_none() {
+                            attributes = Some(crate::LogicalAttributes::for_timestamp(&column, None));
+                        }
+                        extended_metadata.min_event_time = Some(minimum);
+                        extended_metadata.max_event_time = Some(maximum);
                     }
-                    if let Some(attributes) = exact_logical_attributes {
-                        let attributes = String::from_utf8(attributes).map_err(|error| {
-                            crate::Error::Other(format!(
-                                "exact logical attributes are not UTF-8: {error}"
-                            ))
-                        })?;
-                        _ = extended_metadata.insert("extended_attributes".to_string(), attributes);
-                    }
+                    extended_metadata.attributes = attributes;
                     if let Some((hash, count, fingerprint)) = logical_leaf_metadata {
                         if count == 0 {
                             return Err(crate::Error::Other(
                                 "logical leaf metadata requires a positive row count".to_string(),
                             ));
                         }
-                        _ = extended_metadata.insert("logical_leaf_hash".to_string(), hash);
-                        _ = extended_metadata
-                            .insert("logical_count".to_string(), count.to_string());
-                        _ = extended_metadata
-                            .insert("series_schema_fingerprint".to_string(), fingerprint);
+                        extended_metadata.logical_leaf_hash = Some(hash);
+                        extended_metadata.logical_count = Some(count);
+                        extended_metadata.series_schema_fingerprint = Some(fingerprint);
                     }
                     let extended_metadata =
-                        (!extended_metadata.is_empty()).then_some(extended_metadata);
+                        (extended_metadata != crate::VersionMetadata::default()).then_some(extended_metadata);
 
                     // Compute bao_outboard if this is a series or version type
                     let bao_outboard = match entry_type {
