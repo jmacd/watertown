@@ -338,11 +338,10 @@ async fn query_leaf_descriptors(
             let bounds = chunk
                 .event_time_bounds()
                 .map(|bounds| (bounds.min(), bounds.max()));
-            let attributes = version
-                .extended_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("extended_attributes"))
-                .map(|attributes| attributes.as_bytes().to_vec());
+            let attributes = version.attributes().map(|attrs| {
+                sync_store::content::encode_canonical_attributes(&attrs.to_string())
+                    .expect("canonical attributes")
+            });
             (
                 ContentHash::from_hex(chunk.chunk_id()).expect("chunk ID is a logical leaf hash"),
                 chunk.logical_count(),

@@ -24,7 +24,7 @@ use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
 use utilities::bao_outboard::IncrementalHashState;
 
-mod unique_json;
+use tinyfs::unique_json;
 
 /// Logfile ingest factory subcommands
 #[derive(Debug, Parser)]

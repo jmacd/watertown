@@ -203,27 +203,16 @@ fn target_watermark_from_metadata(
                 reason: format!("version {} has no extended metadata", version.version),
             });
         };
-        let Some(raw_max) = metadata.get("max_event_time") else {
+        let Some(parsed_max) = metadata.max_event_time else {
             return Ok(TargetWatermark::FullScan {
                 reason: format!("version {} has no max_event_time", version.version),
             });
         };
-        let parsed_max = raw_max.parse::<i64>().map_err(|error| {
-            tinyfs::Error::Other(format!(
-                "materialize-series: target version {} has invalid max_event_time {raw_max:?}: \
-                 {error}",
-                version.version
-            ))
-        })?;
-        let Some(raw_attributes) = metadata.get("extended_attributes") else {
+        let Some(attributes) = metadata.attributes.as_ref() else {
             return Ok(TargetWatermark::FullScan {
                 reason: format!("version {} has no logical attributes", version.version),
             });
         };
-        let attributes: Value = serde_json::from_str(raw_attributes).map_other_context(format!(
-            "materialize-series: target version {} has invalid logical attributes",
-            version.version
-        ))?;
         let recorded_column = attributes
             .get("watertown.timestamp_column")
             .and_then(Value::as_str);
@@ -1024,16 +1013,11 @@ mod tests {
             size: 1,
             blake3: None,
             entry_type: EntryType::TablePhysicalSeries,
-            extended_metadata: Some(HashMap::from([
-                ("max_event_time".to_owned(), max_event_time.to_owned()),
-                (
-                    "extended_attributes".to_owned(),
-                    serde_json::json!({
-                        "watertown.timestamp_column": time_column,
-                    })
-                    .to_string(),
-                ),
-            ])),
+            extended_metadata: Some(tinyfs::VersionMetadata {
+                max_event_time: Some(max_event_time.parse().unwrap()),
+                attributes: Some(serde_json::json!({"watertown.timestamp_column": time_column})),
+                ..Default::default()
+            }),
         }
     }
 
@@ -1094,11 +1078,7 @@ mod tests {
     #[test]
     fn target_watermark_falls_back_for_legacy_metadata() {
         let mut version = target_version(1, "123", "timestamp");
-        let _previous = version
-            .extended_metadata
-            .as_mut()
-            .unwrap()
-            .insert("extended_attributes".to_owned(), "{}".to_owned());
+        version.extended_metadata.as_mut().unwrap().attributes = Some(serde_json::json!({}));
         let watermark = target_watermark_from_metadata(
             &[version],
             "timestamp",

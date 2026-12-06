@@ -3465,11 +3465,7 @@ async fn series_bounded_read_memory_plateaus_as_history_grows() {
         let retained = versions
             .iter()
             .filter(|v| {
-                let max_et = v
-                    .extended_metadata
-                    .as_ref()
-                    .and_then(|m| m.get("max_event_time"))
-                    .and_then(|s| s.parse::<i64>().ok());
+                let max_et = v.event_times().1;
                 bounds.retains(max_et, v.version as i64)
             })
             .count();

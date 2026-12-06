@@ -256,14 +256,17 @@ async fn version_metadata_excludes_payload_and_preserves_live_membership() {
         .expect("superseded exact version")
         .unwrap();
     let metadata = exact.extended_metadata.expect("extended metadata");
-    assert_eq!(metadata["min_event_time"], "40");
-    assert_eq!(metadata["max_event_time"], "41");
-    assert_eq!(metadata["logical_leaf_hash"], "leaf-4");
-    assert_eq!(metadata["logical_count"], "4096");
-    assert_eq!(metadata["series_schema_fingerprint"], "schema");
+    assert_eq!(metadata.min_event_time, Some(40));
+    assert_eq!(metadata.max_event_time, Some(41));
+    assert_eq!(metadata.logical_leaf_hash.as_deref(), Some("leaf-4"));
+    assert_eq!(metadata.logical_count, Some(4096));
     assert_eq!(
-        metadata["extended_attributes"],
-        r#"{"timestamp_column":"ts"}"#
+        metadata.series_schema_fingerprint.as_deref(),
+        Some("schema")
+    );
+    assert_eq!(
+        metadata.attributes,
+        Some(serde_json::json!({"timestamp_column":"ts"}))
     );
     assert!(
         state
@@ -2435,12 +2438,7 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
         versions
             .iter()
             .map(|info| {
-                let extended = info.extended_metadata.as_ref().map(|metadata| {
-                    metadata
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                });
+                let extended = &info.extended_metadata;
                 format!(
                     "{} {} {} {:?} {:?} {extended:?}",
                     info.version, info.timestamp, info.size, info.blake3, info.entry_type

@@ -105,23 +105,25 @@ Elsewhere
 
 ### D4. Decode failures read as absent
 
-Each site below reads a malformed value as absent, so corrupt metadata takes the same branch as legacy metadata.
+At the incident revision each site below treated a malformed value as absent. The
+repair decodes version fields when listing or opening each record; consumers get
+typed values and never have to guess whether a parse failed.
 
 Read path
-- [ ] [`format/oteljson/mod.rs:77`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L77) and [`:467`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L467)
-- [ ] [`format_cache.rs:168`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L167-L169), `metadata_number`, which reads the event-time keys behind `version_max_event_time`
-- [ ] [`provider_api.rs:1272`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1272)
-- [ ] [`format/jsonlogs/legacy_bounds.rs:65`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/jsonlogs/legacy_bounds.rs#L65)
-- [ ] [`tlogfs/src/schema.rs:807`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/schema.rs#L804-L808), `OplogEntry::get_extended_attributes`
-- [ ] [`tlogfs/src/persistence.rs:5551`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L5548-L5572), the timestamp-column conflict check in `apply_exact_logical_attributes`. `ExtendedAttributes::from_json` rejects non-string values, so an existing blob that holds one reads as silent about the column; the check then passes and the new blob replaces the old one.
+- [x] [`format/oteljson/mod.rs:77`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L77) and [`:467`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L467)
+- [x] [`format_cache.rs:168`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L167-L169), `metadata_number`, which read the event-time keys behind `version_max_event_time`
+- [x] [`provider_api.rs:1272`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1272)
+- [x] [`format/jsonlogs/legacy_bounds.rs:65`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/jsonlogs/legacy_bounds.rs#L65)
+- [x] [`tlogfs/src/schema.rs:807`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/schema.rs#L804-L808), `OplogEntry::get_extended_attributes`
+- [x] [`tlogfs/src/persistence.rs:5551`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L5548-L5572), the timestamp-column conflict check in `apply_exact_logical_attributes`. An unrelated array-valued attribute no longer hides a conflicting timestamp column.
 
 Other readers of version metadata
-- [ ] `pond describe`: [`cmd/src/commands/describe.rs:490`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L490), [`:495`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L495), [`:532`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L532), and [`:537`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L537)
-- [ ] [`hydrovu/src/lib.rs:498`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L493-L499), which leaves a version out of the youngest-timestamp scan when its event-time keys fail to parse
+- [x] `pond describe`: [`cmd/src/commands/describe.rs:490`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L490), [`:495`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L495), [`:532`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L532), and [`:537`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/cmd/src/commands/describe.rs#L537)
+- [x] [`hydrovu/src/lib.rs:498`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/hydrovu/src/lib.rs#L493-L499), the youngest-timestamp scan
 
 The same pattern in settings
-- [ ] [`steward/src/ship.rs:975`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L975) and [`:995`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L995), the log-retention settings
-- [ ] [`steward/src/control_table.rs:1032`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/control_table.rs#L1032), the birth timestamp, which becomes `0`
+- [x] [`steward/src/ship.rs:975`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L975) and [`:995`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/ship.rs#L995), the log-retention settings
+- [x] [`steward/src/control_table.rs:1032`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/steward/src/control_table.rs#L1032), the birth timestamp
 
 The rule for the repair: **absent** metadata means unknown and selects the conservative full read; **malformed** metadata is an error that names the file, version, and key. **Resolved by:** Step 0b, made structural by Step 2.
 

@@ -70,37 +70,27 @@ fn point_time_axis(attrs: &Value) -> bool {
 }
 
 pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
-    version
-        .extended_metadata
-        .as_ref()
-        .and_then(|md| md.get("extended_attributes"))
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .is_some_and(|attrs| point_time_axis(&attrs))
+    version.attributes().is_some_and(point_time_axis)
 }
 
 pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct NoPoints {
-        #[serde(rename = "watertown.oteljson.metric_points")]
-        points: String,
-        #[serde(rename = "watertown.oteljson.point_time")]
-        proof: String,
-    }
-
     scheme == "oteljson"
         && version.entry_type == tinyfs::EntryType::FilePhysicalSeries
-        && version.extended_metadata.as_ref().is_some_and(|md| {
-            !md.contains_key("min_event_time")
-                && !md.contains_key("max_event_time")
-                && md.get("extended_attributes").is_some_and(|raw| {
-                    // Struct deserialization also accepts positional arrays.
-                    raw == NO_POINTS_ATTRIBUTES
-                        || (raw.trim_start().starts_with('{')
-                            && serde_json::from_str::<NoPoints>(raw)
-                                .is_ok_and(|a| a.points == "0" && a.proof == "v2"))
-                })
-        })
+        && version.event_times() == (None, None)
+        && version
+            .attributes()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.len() == 2
+                    && obj
+                        .get("watertown.oteljson.metric_points")
+                        .and_then(Value::as_str)
+                        == Some("0")
+                    && obj
+                        .get("watertown.oteljson.point_time")
+                        .and_then(Value::as_str)
+                        == Some("v2")
+            })
 }
 
 /// A point-read takes only a version number, not an individual record ID.
@@ -460,13 +450,8 @@ pub(crate) async fn bounded_series_batch(
         if keep {
             retained.push(version.version);
         }
-        let attrs = version
-            .extended_metadata
-            .as_ref()
-            .and_then(|md| md.get("extended_attributes"))
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-        if let Some(columns) = attrs
-            .as_ref()
+        if let Some(columns) = version
+            .attributes()
             .filter(|attrs| point_time_axis(attrs))
             .and_then(|attrs| attrs.get(GAUGE_COLUMNS))
         {
@@ -628,22 +613,46 @@ mod tests {
             reversed.replace("\"0\"", "0"),
             reversed.replace("v2", "v1"),
             reversed.replace('{', r#"{"extra":true,"#),
-            reversed.replace('{', r#"{"watertown.oteljson.metric_points":"1","#),
-            r#"["0","v2"]"#.into(),
-            "{".into(),
         ] {
-            version.extended_metadata =
-                Some(HashMap::from([("extended_attributes".into(), raw.clone())]));
+            version.extended_metadata = Some(
+                tinyfs::VersionMetadata::from_fields(
+                    "sensor",
+                    1,
+                    HashMap::from([("extended_attributes".into(), raw.clone())]),
+                )
+                .unwrap(),
+            );
             assert_eq!(
                 known_empty_version("oteljson", &version),
                 raw == reversed,
                 "{raw}"
             );
         }
-        version.extended_metadata = Some(HashMap::from([
-            ("extended_attributes".into(), reversed.into()),
-            ("min_event_time".into(), "0".into()),
-        ]));
+        for invalid in [
+            reversed.replace('{', r#"{"watertown.oteljson.metric_points":"1","#),
+            r#"["0","v2"]"#.into(),
+            "{".into(),
+        ] {
+            assert!(
+                tinyfs::VersionMetadata::from_fields(
+                    "sensor",
+                    1,
+                    HashMap::from([("extended_attributes".into(), invalid)])
+                )
+                .is_err()
+            );
+        }
+        version.extended_metadata = Some(
+            tinyfs::VersionMetadata::from_fields(
+                "sensor",
+                1,
+                HashMap::from([
+                    ("extended_attributes".into(), reversed.into()),
+                    ("min_event_time".into(), "0".into()),
+                ]),
+            )
+            .unwrap(),
+        );
         assert!(!known_empty_version("oteljson", &version));
     }
 

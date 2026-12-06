@@ -385,9 +385,9 @@ fn logical_chunk_id(
     footer_count: u64,
 ) -> Result<String> {
     let metadata = version.extended_metadata.as_ref();
-    let hash = metadata.and_then(|values| values.get("logical_leaf_hash"));
-    let count = metadata.and_then(|values| values.get("logical_count"));
-    let fingerprint = metadata.and_then(|values| values.get("series_schema_fingerprint"));
+    let hash = metadata.and_then(|m| m.logical_leaf_hash.as_ref());
+    let count = metadata.and_then(|m| m.logical_count);
+    let fingerprint = metadata.and_then(|m| m.series_schema_fingerprint.as_ref());
     match (hash, count, fingerprint) {
         (Some(hash), Some(count), Some(fingerprint)) => {
             if !is_blake3_hex(hash) {
@@ -403,12 +403,6 @@ fn logical_chunk_id(
                     version.version
                 )));
             }
-            let count = count.parse::<u64>().map_err(|error| {
-                DataFusionError::Plan(format!(
-                    "TinyFS version {} for {file_id} has invalid logical count {count:?}: {error}",
-                    version.version
-                ))
-            })?;
             if count != footer_count {
                 return Err(DataFusionError::Plan(format!(
                     "TinyFS version {} for {file_id} declares logical count {count}, but its \

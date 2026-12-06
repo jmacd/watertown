@@ -800,11 +800,13 @@ impl OplogEntry {
     }
 
     /// Get extended attributes if present
-    #[must_use]
-    pub fn get_extended_attributes(&self) -> Option<ExtendedAttributes> {
+    pub fn get_extended_attributes(&self) -> tinyfs::Result<Option<serde_json::Value>> {
         self.extended_attributes
-            .as_ref()
-            .and_then(|json| ExtendedAttributes::from_json(json).ok())
+            .as_deref()
+            .map(|json| {
+                tinyfs::version_metadata::decode_attributes(self.node_id, self.version, json)
+            })
+            .transpose()
     }
 
     /// Check if this entry is a FileSeries with temporal metadata

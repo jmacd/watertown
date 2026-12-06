@@ -247,12 +247,8 @@ pub async fn assert_materialization_append(root: &tinyfs::WD, context: &tinyfs::
         .expect("materialized versions");
     assert_eq!(versions.len(), 1);
     let attributes = versions[0]
-        .extended_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("extended_attributes"))
+        .attributes()
         .expect("materialization attributes");
-    let attributes: serde_json::Value =
-        serde_json::from_str(attributes).expect("materialization attributes JSON");
     assert_eq!(
         attributes["watertown.materialization.recipe_id"],
         "contract-recipe-0001"

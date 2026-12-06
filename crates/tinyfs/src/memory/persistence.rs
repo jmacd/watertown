@@ -34,15 +34,19 @@ struct MemoryFileVersion {
     blake3: String,
 }
 
-fn memory_version_info(version: &MemoryFileVersion) -> FileVersionInfo {
-    FileVersionInfo {
+fn memory_version_info(id: FileID, version: &MemoryFileVersion) -> Result<FileVersionInfo> {
+    Ok(FileVersionInfo {
         version: version.version,
         timestamp: version.timestamp,
         size: version.content.len() as u64,
         blake3: Some(version.blake3.clone()),
         entry_type: version.entry_type,
-        extended_metadata: version.extended_metadata.clone(),
-    }
+        extended_metadata: version
+            .extended_metadata
+            .clone()
+            .map(|fields| crate::VersionMetadata::from_fields(id, version.version, fields))
+            .transpose()?,
+    })
 }
 
 /// In-memory persistence layer for testing and derived file computation
@@ -306,7 +310,7 @@ impl PersistenceLayer for MemoryPersistence {
             .metrics
             .version_info_reads
             .fetch_add(1, Ordering::Relaxed);
-        Ok(self.state.lock().await.file_version_info(id, version))
+        self.state.lock().await.file_version_info(id, version)
     }
 
     async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
@@ -752,17 +756,22 @@ impl State {
 
     async fn list_file_versions(&self, id: FileID) -> Result<Vec<FileVersionInfo>> {
         if let Some(versions) = self.file_versions.get(&id) {
-            let version_infos = versions.iter().map(memory_version_info).collect();
-            Ok(version_infos)
+            versions
+                .iter()
+                .map(|v| memory_version_info(id, v))
+                .collect()
         } else {
             Ok(Vec::new())
         }
     }
 
-    fn file_version_info(&self, id: FileID, version: u64) -> Option<FileVersionInfo> {
-        let versions = self.file_versions.get(&id)?;
-        let candidate = usize::try_from(version.checked_sub(1)?)
-            .ok()
+    fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
+        let Some(versions) = self.file_versions.get(&id) else {
+            return Ok(None);
+        };
+        let candidate = version
+            .checked_sub(1)
+            .and_then(|n| usize::try_from(n).ok())
             .and_then(|index| versions.get(index))
             .filter(|candidate| candidate.version == version)
             .or_else(|| {
@@ -770,8 +779,8 @@ impl State {
                     .binary_search_by_key(&version, |candidate| candidate.version)
                     .ok()
                     .and_then(|index| versions.get(index))
-            })?;
-        Some(memory_version_info(candidate))
+            });
+        candidate.map(|v| memory_version_info(id, v)).transpose()
     }
 
     fn read_file_tail_before(

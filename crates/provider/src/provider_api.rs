@@ -1046,25 +1046,11 @@ impl Provider {
                         // Unindexed legacy versions cannot be pruned anyway.
                         continue;
                     }
-                    let attributes: Option<serde_json::Value> = version
-                        .extended_metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("extended_attributes"))
-                        .map(|raw| serde_json::from_str(raw))
-                        .transpose()
-                        .map_err(|error| {
-                            Error::InvalidUrl(format!(
-                                "Invalid event-time attributes for {id} version {}: {error}",
-                                version.version
-                            ))
-                        })?;
+                    let attributes = version.attributes();
                     let recorded = if let Some(format) = &format {
-                        attributes
-                            .as_ref()
-                            .and_then(|attrs| format.event_time_axis(attrs))
+                        attributes.and_then(|attrs| format.event_time_axis(attrs))
                     } else {
                         attributes
-                            .as_ref()
                             .and_then(|attrs| attrs.get("watertown.timestamp_column"))
                             .and_then(serde_json::Value::as_str)
                             .map(|column| crate::format::EventTimeAxis {
@@ -1076,9 +1062,7 @@ impl Provider {
                         if url.full_scheme() == "jsonlogs"
                             && id.entry_type() == tinyfs::EntryType::FilePhysicalSeries
                             && let Some(hint) =
-                                crate::format::jsonlogs::legacy_bounds::candidate_column(
-                                    attributes.as_ref(),
-                                )
+                                crate::format::jsonlogs::legacy_bounds::candidate_column(attributes)
                         {
                             legacy.push((hint.map(str::to_owned), version));
                             continue;
@@ -1265,16 +1249,10 @@ impl Provider {
                 if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
                     continue;
                 }
-                let metadata = version.extended_metadata.as_ref();
-                let parse = |name: &str| {
-                    metadata
-                        .and_then(|values| values.get(name))
-                        .and_then(|value| value.parse::<i64>().ok())
-                };
                 let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
                     crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
                 } else {
-                    (parse("min_event_time"), parse("max_event_time"))
+                    version.event_times()
                 };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
                     identity: source_version_key(&node_id, &version),

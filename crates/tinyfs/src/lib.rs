@@ -24,6 +24,9 @@ mod symlink;
 pub mod testing;
 pub mod transaction_guard;
 pub mod tree_format;
+pub mod unique_json;
+pub mod version_metadata;
+pub use version_metadata::VersionMetadata;
 mod wd;
 
 // Public exports - Core filesystem API

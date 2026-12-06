@@ -56,23 +56,20 @@ pub(crate) async fn verify(
     let path = crate::format_cache::cache_node_dir(cache, "jsonlogs", &id.node_id())
         .join("verified-micros-v1.json");
     let previous: BTreeSet<String> = match tokio::fs::read(&path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            Error::InvalidUrl(format!(
+                "invalid jsonlogs proof cache {}: {e}",
+                path.display()
+            ))
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         Err(e) => return Err(e.into()),
     };
     let mut live = BTreeSet::new();
     for v in versions {
-        let bound = |name| v.extended_metadata.as_ref()?.get(name)?.parse::<i64>().ok();
-        let (Some(lo), Some(hi), Some(hash)) = (
-            bound("min_event_time"),
-            bound("max_event_time"),
-            v.blake3.as_deref(),
-        ) else {
+        let ((Some(lo), Some(hi)), Some(hash)) = (v.event_times(), v.blake3.as_deref()) else {
             return Ok(false);
         };
-        if hi < lo {
-            return Ok(false);
-        }
         let key = serde_json::to_vec(&("jsonlogs:micros:v1", id, v.version, hash, lo, hi, column))
             .expect("proof key is serializable");
         let key = blake3::hash(&key).to_hex().to_string();
@@ -151,13 +148,11 @@ mod tests {
             .pop()
             .unwrap();
         v.blake3 = Some(blake3::hash(bytes).to_hex().to_string());
-        v.extended_metadata = Some(
-            [
-                ("min_event_time".into(), "1".into()),
-                ("max_event_time".into(), "3".into()),
-            ]
-            .into(),
-        );
+        v.extended_metadata = Some(tinyfs::VersionMetadata {
+            min_event_time: Some(1),
+            max_event_time: Some(3),
+            ..Default::default()
+        });
         let cache = tempfile::tempdir().unwrap();
         let check = |v: &FileVersionInfo, col: &str| {
             let v = v.clone();
@@ -167,11 +162,7 @@ mod tests {
         };
         assert!(check(&v, "ts").await);
         assert!(!check(&v, "other").await);
-        let _ = v
-            .extended_metadata
-            .as_mut()
-            .unwrap()
-            .insert("max_event_time".into(), "2".into());
+        v.extended_metadata.as_mut().unwrap().max_event_time = Some(2);
         assert!(!check(&v, "ts").await);
     }
 }

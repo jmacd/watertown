@@ -125,8 +125,7 @@ async fn selected_versions(
             schema_fingerprint: version
                 .extended_metadata
                 .as_ref()
-                .and_then(|metadata| metadata.get("series_schema_fingerprint"))
-                .cloned(),
+                .and_then(|metadata| metadata.series_schema_fingerprint.clone()),
             retained: bounds.retains(
                 crate::format_cache::version_max_event_time(version),
                 version.version as i64,

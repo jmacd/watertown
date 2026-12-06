@@ -489,18 +489,11 @@ impl HydroVuCollector {
                     )
                 })?;
 
-                for (i, version_info) in version_infos.iter().enumerate() {
-                    if let Some(metadata) = &version_info.extended_metadata
-                        && let (Some(min_str), Some(max_str)) = (
-                            metadata.get("min_event_time"),
-                            metadata.get("max_event_time"),
-                        )
-                        && let (Ok(min_time), Ok(max_time)) =
-                            (min_str.parse::<i64>(), max_str.parse::<i64>())
-                    {
+                for version_info in &version_infos {
+                    if let (Some(min_time), Some(max_time)) = version_info.event_times() {
                         debug!(
-                            "{} version {i}: temporal range {min_time}..{max_time}",
-                            series_path
+                            "{} version {}: temporal range {min_time}..{max_time}",
+                            series_path, version_info.version
                         );
                         max_timestamp =
                             Some(max_timestamp.map_or(max_time, |current| current.max(max_time)));

@@ -342,33 +342,37 @@ fn file_version_info_from_metadata(
         })?;
     let extended_metadata =
         if record.file_type.is_series_file() || record.file_type == EntryType::FilePhysicalSeries {
-            let mut metadata = HashMap::new();
-            if let (Some(minimum), Some(maximum)) = (record.min_event_time, record.max_event_time) {
-                _ = metadata.insert("min_event_time".to_string(), minimum.to_string());
-                _ = metadata.insert("max_event_time".to_string(), maximum.to_string());
-            }
-            if let Some(attributes) = &record.extended_attributes {
-                _ = metadata.insert("extended_attributes".to_string(), attributes.clone());
-            }
-            if let Some(through) = record.collapsed_through {
-                // A merged row has a fresh physical version but contributes bytes
-                // at the original range position, including for format-cache reads.
-                _ = metadata.insert(
-                    "collapsed_from".to_string(),
-                    record.collapsed_from.unwrap_or(0).to_string(),
-                );
-                _ = metadata.insert("collapsed_through".to_string(), through.to_string());
-            }
-            if let Some(fingerprint) = &record.series_schema_fingerprint {
-                _ = metadata.insert("series_schema_fingerprint".to_string(), fingerprint.clone());
-            }
-            if let Some(hash) = &record.logical_leaf_hash {
-                _ = metadata.insert("logical_leaf_hash".to_string(), hash.clone());
-            }
-            if let Some(count) = record.logical_count {
-                _ = metadata.insert("logical_count".to_string(), count.to_string());
-            }
-            Some(metadata)
+            let (min_event_time, max_event_time) =
+                record.min_event_time.zip(record.max_event_time).unzip();
+            Some(
+                tinyfs::VersionMetadata {
+                    min_event_time,
+                    max_event_time,
+                    collapsed_from: record
+                        .collapsed_through
+                        .map(|_| record.collapsed_from.unwrap_or(0)),
+                    collapsed_through: record.collapsed_through,
+                    attributes: record
+                        .extended_attributes
+                        .as_deref()
+                        .map(|s| tinyfs::version_metadata::decode_attributes(id, record.version, s))
+                        .transpose()?,
+                    logical_leaf_hash: record.logical_leaf_hash,
+                    logical_count: record
+                        .logical_count
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|e| {
+                            tinyfs::Error::Other(format!(
+                                "file {id} version {}: invalid logical_count: {e}",
+                                record.version
+                            ))
+                        })?,
+                    series_schema_fingerprint: record.series_schema_fingerprint,
+                    ..Default::default()
+                }
+                .checked(id, record.version)?,
+            )
         } else {
             None
         };
@@ -1565,8 +1569,12 @@ impl State {
 
             let newest = window.last().expect("window is non-empty");
             let timestamp_column = newest
-                .get_extended_attributes()
-                .map(|a| a.timestamp_column().to_string())
+                .get_extended_attributes()?
+                .and_then(|a| {
+                    a.get(crate::schema::watertown::TIMESTAMP_COLUMN)?
+                        .as_str()
+                        .map(str::to_owned)
+                })
                 .filter(|s| !s.is_empty());
             let min_event = window.iter().filter_map(|r| r.min_event_time).min();
             let max_event = window.iter().filter_map(|r| r.max_event_time).max();
@@ -5524,52 +5532,33 @@ fn apply_exact_logical_attributes(
             entry.node_id, entry.file_type
         )));
     }
-    let json = String::from_utf8(bytes).map_err(|e| {
-        TLogFSError::ArrowMessage(format!("exact logical attributes are not valid utf-8: {e}"))
-    })?;
-    let canonical = sync_store::content::encode_canonical_attributes(&json).map_err(|e| {
-        TLogFSError::ArrowMessage(format!("exact logical attributes are not valid JSON: {e}"))
-    })?;
+    let invalid = |message: String| {
+        TLogFSError::ArrowMessage(format!(
+            "file {} version {}: invalid extended_attributes: {message}",
+            entry.node_id, entry.version
+        ))
+    };
+    let json = String::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
+    let canonical = sync_store::content::encode_canonical_attributes(&json)
+        .map_err(|e| invalid(format!("exact logical attributes are not valid JSON: {e}")))?;
     if canonical.as_slice() != json.as_bytes() {
-        return Err(TLogFSError::ArrowMessage(
+        return Err(invalid(
             "exact logical attributes bytes are not already canonical (sorted keys, no \
              insignificant whitespace)"
                 .to_string(),
         ));
     }
-    // A conflict check against whatever `timestamp_column` the ordinary
-    // metadata path already wrote: both name the same well-known key, and
-    // disagreeing would mean the writer told two different code paths two
-    // different truths about which column is authoritative. Read the raw
-    // key rather than `ExtendedAttributes::timestamp_column()`'s
-    // default-fallback accessor, so an existing attributes blob that simply
-    // never mentioned the column (e.g. a synthesized empty-content stamp)
-    // is not mistaken for an explicit, conflicting claim.
-    if let Some(existing_json) = &entry.extended_attributes {
-        let existing_column: Option<String> =
-            crate::schema::ExtendedAttributes::from_json(existing_json)
-                .ok()
-                .and_then(|attrs| {
-                    attrs
-                        .attributes
-                        .get(crate::schema::watertown::TIMESTAMP_COLUMN)
-                        .cloned()
-                });
-        let new_column: Option<String> = serde_json::from_str::<serde_json::Value>(&json)
-            .ok()
-            .and_then(|v| {
-                v.get(crate::schema::watertown::TIMESTAMP_COLUMN)
-                    .and_then(|c| c.as_str())
-                    .map(str::to_string)
-            });
-        if let (Some(existing_column), Some(new_column)) = (&existing_column, &new_column)
-            && existing_column != new_column
-        {
-            return Err(TLogFSError::ArrowMessage(format!(
-                "exact logical attributes name timestamp column {new_column:?} but this write \
-                 already established column {existing_column:?}; ambiguous conflict"
-            )));
-        }
+    let new = tinyfs::version_metadata::decode_attributes(entry.node_id, entry.version, &json)?;
+    let existing = entry.get_extended_attributes()?;
+    let key = crate::schema::watertown::TIMESTAMP_COLUMN;
+    if let (Some(old), Some(new)) = (existing.as_ref().and_then(|a| a.get(key)), new.get(key))
+        && old != new
+    {
+        return Err(TLogFSError::ArrowMessage(format!(
+            "file {} version {}: exact logical attributes name timestamp column {new} but this write \
+             already established column {old}; ambiguous conflict for {key}",
+            entry.node_id, entry.version
+        )));
     }
     entry.extended_attributes = Some(json);
     Ok(())
