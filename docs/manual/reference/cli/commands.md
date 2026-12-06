@@ -882,6 +882,7 @@ Execute a run configuration (e.g., hydrovu collector)
 | ARGS | 0.. value(s) | no | not specified | Additional arguments to pass to the factory (e.g., subcommands like 'replicate', 'list-bundles') |
 | -h, --help | flag (no value) | no | not specified | Print help |
 | PATH | 1 value(s) | yes | not specified | Path to the configuration file to execute |
+| --read-only | flag (no value) | no | false | Execute a read-only factory against the latest committed pond snapshot |
 
 Global options are documented in [Global options](global-options.md).
 

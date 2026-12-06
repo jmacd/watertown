@@ -79,6 +79,11 @@ fn measure_ingest_reports_only_the_phases_it_ran() {
         assert_eq!(names, expected);
     };
 
+    let refused = pond(&["run", "--read-only", node, "push"], "warn", false);
+    assert!(
+        refused.contains("does not support read-only execution"),
+        "{refused}"
+    );
     run(true); // Content-changing commit.
     run(true); // No-op commit can still retry publication.
     fs::write(&log, b"{\"changed\":true}\n{\"value\":2}\n").unwrap();

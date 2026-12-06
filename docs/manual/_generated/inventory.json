@@ -4746,6 +4746,23 @@
           "required": false,
           "short": null,
           "values": []
+        },
+        {
+          "action": "SetTrue",
+          "aliases": [],
+          "conflicts": [],
+          "defaults": [
+            "false"
+          ],
+          "global": false,
+          "help": "Execute a read-only factory against the latest committed pond snapshot",
+          "id": "read_only",
+          "long": "read-only",
+          "num_args": "0",
+          "positional": null,
+          "required": false,
+          "short": null,
+          "values": []
         }
       ],
       "path": "run"

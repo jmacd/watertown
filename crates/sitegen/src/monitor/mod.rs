@@ -870,7 +870,7 @@ async fn execute(
     if execution.mode() == ExecutionMode::ControlReader && execution.args() != ["push".to_string()]
     {
         return Err(tinyfs::Error::Other(format!(
-            "automatic monitor-report execution requires the 'push' mode, got {:?}",
+            "read-only monitor-report execution requires the 'push' mode, got {:?}",
             execution.args()
         )));
     }
