@@ -416,9 +416,11 @@ pond: systemd records its terminal outcome even when ingest or build fails.
 A failed run alarms until the next success. Sensor reports keep their own
 generation time; the browser marks them stale after six hours.
 
-Water, septic and Noyo use `pond run --read-only /system/run/00-monitor push`
-when a scheduled tick leaves the monitor report unchanged. This advances the
-evaluation clock without inventing a commit or advancing the observation time.
+Water, septic and Noyo publish after each commit, and a five-minute host timer
+also runs `pond run --read-only /system/run/00-monitor push` independently of
+producer ticks. This advances the evaluation clock without inventing a commit
+or advancing the observation time. Publishers lock the output directory, and a
+report from a newer transaction is kept when an older evaluation finishes last.
 
 ## 9. Failure and audit policy
 
