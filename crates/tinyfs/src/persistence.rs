@@ -44,6 +44,22 @@ impl FileVersionInfo {
     }
 }
 
+/// Whether a version listing holds two series records that share a version
+/// number and a content hash. The series reader returns both, but caches and
+/// source maps keyed by number and hash cannot count them separately, so
+/// such a file must be read through the series reader.
+#[must_use]
+pub fn has_indistinct_records(versions: &[FileVersionInfo]) -> bool {
+    if versions.is_sorted_by(|a, b| a.version < b.version) {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    versions
+        .iter()
+        .filter(|v| v.entry_type == EntryType::FilePhysicalSeries)
+        .any(|v| !seen.insert((v.version, v.blake3.as_deref())))
+}
+
 /// The one record a read by version number names, among the records that
 /// carry that number. Records sharing a number and a content hash hold the
 /// same bytes, so any of them serves the read. Records sharing a number but

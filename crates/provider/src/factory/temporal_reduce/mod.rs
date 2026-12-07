@@ -1418,12 +1418,13 @@ impl TemporalReduceSqlFile {
                     discovered
                 }
             };
-            // Version-keyed sidecars and freshness maps cannot distinguish
-            // all live records in imported histories with repeated versions.
+            // Sidecars and source maps keyed by version number and content
+            // cannot count records that share both.
             if discovered.source_nodes.is_empty()
-                || discovered.source_nodes.iter().any(|(_, versions)| {
-                    crate::format::oteljson::ambiguous_versions(scheme, versions)
-                })
+                || discovered
+                    .source_nodes
+                    .iter()
+                    .any(|(_, versions)| tinyfs::persistence::has_indistinct_records(versions))
             {
                 return Ok(None);
             }

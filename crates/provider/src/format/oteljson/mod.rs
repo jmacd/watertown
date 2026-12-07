@@ -27,7 +27,7 @@ use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::{Gauge, number_data_point};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use tinyfs::version_metadata::Contribution;
@@ -36,19 +36,6 @@ use tokio::io::AsyncRead;
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
 const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
-
-/// A point-read takes only a version number, not an individual record ID.
-/// Check before filtering: even a skipped leaf may be the one it returns.
-pub(crate) fn ambiguous_versions(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
-    if scheme != "oteljson" || versions.iter().is_sorted_by(|a, b| a.version < b.version) {
-        return false;
-    }
-    let mut seen = HashSet::new();
-    versions
-        .iter()
-        .filter(|v| v.entry_type == tinyfs::EntryType::FilePhysicalSeries)
-        .any(|v| !seen.insert(v.version))
-}
 
 /// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
 /// unknown fields, so check the envelope shape before accepting its defaults.
@@ -352,9 +339,9 @@ pub(crate) async fn bounded_series_batch(
     legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
-    if ambiguous_versions("oteljson", &versions) {
-        // The backend's series reader concatenates the actual live records in
-        // byte order. A version-number lookup can instead return a sibling.
+    if tinyfs::persistence::has_indistinct_records(&versions) {
+        // The backend's series reader concatenates every live record in byte
+        // order, including records that share a version number and content.
         let reader = crate::open_pond_url_bounded(root, url, *bounds).await?;
         let mut observations = Vec::new();
         let mut names = scan_metrics(reader, |obs| observations.extend(obs))

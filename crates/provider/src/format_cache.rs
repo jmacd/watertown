@@ -217,7 +217,7 @@ pub async fn listing_table_from_cache_bounded(
 pub struct FormatCachedSet {
     sidecars: CachedSet,
     otel: bool,
-    ambiguous_node: Option<tinyfs::NodeID>,
+    indistinct_node: Option<tinyfs::NodeID>,
     /// The sidecars of each OTLP file with several retained chunks, in
     /// byte-stream order.
     chunked_files: Vec<Vec<usize>>,
@@ -228,7 +228,7 @@ impl FormatCachedSet {
         Self {
             sidecars: CachedSet::empty(),
             otel: scheme == "oteljson",
-            ambiguous_node: None,
+            indistinct_node: None,
             chunked_files: Vec::new(),
         }
     }
@@ -241,8 +241,8 @@ impl FormatCachedSet {
         versions: &[FileVersionInfo],
         bounds: &tinyfs::SeriesReadBounds,
     ) {
-        if crate::format::oteljson::ambiguous_versions(scheme, versions) {
-            self.ambiguous_node = Some(*node_id);
+        if tinyfs::persistence::has_indistinct_records(versions) {
+            self.indistinct_node = Some(*node_id);
             return;
         }
         let live = sidecar_versions(scheme, node_id, versions);
@@ -288,19 +288,20 @@ impl FormatCachedSet {
         self.sidecars.missing()
     }
 
-    /// At least one file must be opened through the backend's series reader,
+    /// At least one file holds records that share a version number and
+    /// content, so it must be opened through the backend's series reader,
     /// even if older builds have left sidecars at every expected path.
     pub(crate) fn requires_series_reader(&self) -> bool {
-        self.ambiguous_node.is_some()
+        self.indistinct_node.is_some()
     }
 
     pub async fn table_provider(&self, ctx: &SessionContext) -> Result<Arc<dyn TableProvider>> {
         use datafusion::prelude::{col, lit};
         use datafusion::scalar::ScalarValue;
 
-        if let Some(node) = self.ambiguous_node {
+        if let Some(node) = self.indistinct_node {
             return Err(crate::Error::Arrow(format!(
-                "OTLP series {node} has repeated live version numbers and must be read as a byte stream"
+                "series {node} has records sharing a version number and content and must be read as a byte stream"
             )));
         }
         if !self.otel {

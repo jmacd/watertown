@@ -509,7 +509,7 @@ impl Provider {
         let (node_id, versions) = self
             .cache_url_contents(url, format_provider, cache_dir)
             .await?;
-        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
+        if tinyfs::persistence::has_indistinct_records(&versions) {
             return self
                 .create_memtable_from_url(url, format_provider, bounds)
                 .await;
@@ -756,9 +756,9 @@ impl Provider {
         let path = url.path();
         let node_id = file_id.node_id();
 
-        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
-            // Neither write nor trust sidecars populated by a version-only
-            // lookup: the bytes might not belong to the named record.
+        if tinyfs::persistence::has_indistinct_records(&versions) {
+            // Records sharing a version number and content share one sidecar
+            // path, so a sidecar scan could not count each of them.
             return Ok(versions);
         }
         // Reconcile, not merely check: `versions` is this node's complete live
@@ -1244,7 +1244,7 @@ impl Provider {
                     self.list_url_versions(&matched_url).await?
                 };
             retain_file_query_versions(file_id, &mut versions);
-            if crate::format::oteljson::ambiguous_versions(url.scheme(), &versions) {
+            if tinyfs::persistence::has_indistinct_records(&versions) {
                 return Ok(None);
             }
             let rule = crate::contribution::ContributionRule::for_scheme(url.scheme());
