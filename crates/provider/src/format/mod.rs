@@ -51,6 +51,17 @@ pub trait FormatProvider: Send + Sync {
         None
     }
 
+    /// The rows one live version of a file in this format adds to a query.
+    /// The default takes storage's recorded event-time bounds. A format whose
+    /// recorded bounds index something other than its rows overrides this.
+    /// Generic code asks through [`crate::contribution::ContributionRule`].
+    fn contribution(
+        &self,
+        version: &tinyfs::FileVersionInfo,
+    ) -> tinyfs::version_metadata::Contribution {
+        version.recorded_contribution()
+    }
+
     /// Open file and return schema + stream of RecordBatches
     ///
     /// Streaming providers decode incrementally; buffered providers finish

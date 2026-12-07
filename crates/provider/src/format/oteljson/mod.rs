@@ -30,23 +30,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use tinyfs::version_metadata::Contribution;
 use tokio::io::AsyncRead;
 
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
 pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
-
-pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
-    matches!(
-        version.otlp_contribution(),
-        tinyfs::version_metadata::Contribution::Range(..)
-    )
-}
-
-pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
-    scheme == "oteljson"
-        && version.otlp_contribution() == tinyfs::version_metadata::Contribution::Empty
-}
 
 /// A point-read takes only a version number, not an individual record ID.
 /// Check before filtering: even a skipped leaf may be the one it returns.
@@ -59,15 +48,6 @@ pub(crate) fn ambiguous_versions(scheme: &str, versions: &[tinyfs::FileVersionIn
         .iter()
         .filter(|v| v.entry_type == tinyfs::EntryType::FilePhysicalSeries)
         .any(|v| !seen.insert(v.version))
-}
-
-pub(crate) fn known_empty_series(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
-    scheme == "oteljson"
-        && versions.iter().any(|v| v.size > 0)
-        && versions
-            .iter()
-            .filter(|v| v.size > 0)
-            .all(|v| known_empty_version(scheme, v))
 }
 
 /// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
@@ -377,12 +357,8 @@ pub(crate) async fn bounded_series_batch(
             .names;
         if versions.iter().any(|v| {
             v.size > 0
-                && !known_empty_version("oteljson", v)
-                && !crate::format_cache::retains_otel_chunk(
-                    bounds,
-                    v,
-                    crate::format_cache::version_event_time_range("oteljson", v),
-                )
+                && v.otlp_contribution() != Contribution::Empty
+                && !bounds.retains_version(v, v.otlp_contribution())
         }) {
             let full =
                 crate::open_pond_url_bounded(root, url, tinyfs::SeriesReadBounds::NONE).await?;
@@ -397,11 +373,11 @@ pub(crate) async fn bounded_series_batch(
     let mut need_legacy_schema = false;
     let mut names = BTreeSet::new();
     for version in versions {
-        if version.size == 0 || known_empty_version("oteljson", &version) {
+        let contribution = version.otlp_contribution();
+        if version.size == 0 || contribution == Contribution::Empty {
             continue;
         }
-        let range = crate::format_cache::version_event_time_range("oteljson", &version);
-        let keep = crate::format_cache::retains_otel_chunk(bounds, &version, range);
+        let keep = bounds.retains_version(&version, contribution);
         if keep {
             retained.push(version.version);
         }
@@ -503,6 +479,10 @@ impl FormatProvider for OtelJsonProvider {
         "oteljson"
     }
 
+    fn contribution(&self, version: &tinyfs::FileVersionInfo) -> Contribution {
+        version.otlp_contribution()
+    }
+
     fn event_time_axis(
         &self,
         attributes: &tinyfs::LogicalAttributes,
@@ -575,7 +555,7 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(
-                known_empty_version("oteljson", &version),
+                OtelJsonProvider.contribution(&version) == Contribution::Empty,
                 raw == reversed,
                 "{raw}"
             );
@@ -608,7 +588,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!known_empty_version("oteljson", &version));
+        assert_ne!(OtelJsonProvider.contribution(&version), Contribution::Empty);
     }
 
     #[tokio::test]

@@ -165,14 +165,59 @@ impl LogicalAttributes {
     }
 }
 
+/// The rows one live version adds to a query. Each bound is an event time the
+/// version's writer recorded; a missing bound leaves that side unknown, which
+/// must never drop data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Contribution {
+    /// Proven to add no rows.
     Empty,
-    Range(i64, i64),
-    Unknown,
+    Rows {
+        min_event_time: Option<i64>,
+        max_event_time: Option<i64>,
+    },
+}
+
+impl Contribution {
+    pub const UNKNOWN: Self = Self::Rows {
+        min_event_time: None,
+        max_event_time: None,
+    };
+
+    /// Both event-time bounds, when the version recorded both.
+    #[must_use]
+    pub fn range(self) -> Option<(i64, i64)> {
+        match self {
+            Self::Rows {
+                min_event_time: Some(lo),
+                max_event_time: Some(hi),
+            } => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn max_event_time(self) -> Option<i64> {
+        match self {
+            Self::Rows { max_event_time, .. } => max_event_time,
+            Self::Empty => None,
+        }
+    }
 }
 
 impl crate::FileVersionInfo {
+    /// The bounds storage recorded for this version, taken as its rows' range.
+    #[must_use]
+    pub fn recorded_contribution(&self) -> Contribution {
+        let (min_event_time, max_event_time) = self.event_times();
+        Contribution::Rows {
+            min_event_time,
+            max_event_time,
+        }
+    }
+
+    /// OTLP's proofs: recorded bounds index raw JSON fields, and only the
+    /// declared point-time axis proves the range of the pivoted rows.
     #[must_use]
     pub fn otlp_contribution(&self) -> Contribution {
         match (self.attributes(), self.event_times()) {
@@ -183,10 +228,23 @@ impl crate::FileVersionInfo {
                 Contribution::Empty
             }
             (Some(attrs), (Some(lo), Some(hi))) if attrs.has_point_time_axis() => {
-                Contribution::Range(lo, hi)
+                Contribution::Rows {
+                    min_event_time: Some(lo),
+                    max_event_time: Some(hi),
+                }
             }
-            _ => Contribution::Unknown,
+            _ => Contribution::UNKNOWN,
         }
+    }
+
+    /// The version number a bounded read compares with `version_gt`: the
+    /// newest version a merged row covers, as the series byte reader uses.
+    #[must_use]
+    pub fn read_watermark(&self) -> i64 {
+        self.extended_metadata
+            .as_ref()
+            .and_then(|m| m.collapsed_through)
+            .unwrap_or(self.version as i64)
     }
 }
 

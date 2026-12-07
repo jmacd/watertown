@@ -1037,7 +1037,9 @@ impl Provider {
                         .map_err(|error| {
                             Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
                         })?;
-                if crate::format::oteljson::known_empty_series(url.scheme(), &versions) {
+                if crate::contribution::ContributionRule::for_scheme(url.scheme())
+                    .proves_empty_series(&versions)
+                {
                     continue; // This file contributes no rows to the common axis.
                 }
                 let mut column = None;
@@ -1246,14 +1248,14 @@ impl Provider {
             if crate::format::oteljson::ambiguous_versions(url.scheme(), &versions) {
                 return Ok(None);
             }
+            let rule = crate::contribution::ContributionRule::for_scheme(url.scheme());
             for version in versions {
-                if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
+                let crate::contribution::Contribution::Rows {
+                    min_event_time,
+                    max_event_time,
+                } = rule.of(&version)
+                else {
                     continue;
-                }
-                let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
-                    crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
-                } else {
-                    version.event_times()
                 };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
                     identity: source_version_key(&node_id, &version),

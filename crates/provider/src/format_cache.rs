@@ -18,6 +18,7 @@
 //!   does. Footer statistics and the timestamp column locate those rows, and
 //!   the scan keeps a constant number of partitions however many chunks exist.
 
+use crate::contribution::ContributionRule;
 use arrow::array::{Array, ArrayRef, Float64Array, TimestampNanosecondArray};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -78,11 +79,12 @@ fn sidecar_versions(
     node_id: &tinyfs::NodeID,
     versions: &[FileVersionInfo],
 ) -> LiveVersions {
+    let rule = ContributionRule::for_scheme(scheme);
     LiveVersions::from_persistence(
         *node_id,
         versions
             .iter()
-            .filter(|v| !crate::format::oteljson::known_empty_version(scheme, v))
+            .filter(|v| !rule.is_empty(v))
             .cloned()
             .collect(),
     )
@@ -171,16 +173,6 @@ pub fn version_max_event_time(v: &FileVersionInfo) -> Option<i64> {
     v.event_times().1
 }
 
-/// Bounds can index a different JSON field from the one OTLP pivots on.
-/// Only the declared point-time axis proves that chunks cannot share a row.
-pub(crate) fn version_event_time_range(scheme: &str, v: &FileVersionInfo) -> Option<(i64, i64)> {
-    if scheme == "oteljson" && !crate::format::oteljson::has_point_time_bounds(v) {
-        return None;
-    }
-    let (lo, hi) = v.event_times();
-    lo.zip(hi)
-}
-
 pub(crate) fn otel_chunk_order(v: &FileVersionInfo) -> i64 {
     if let Some(md) = v.extended_metadata.as_ref()
         && md.collapsed_through.is_some()
@@ -189,20 +181,6 @@ pub(crate) fn otel_chunk_order(v: &FileVersionInfo) -> i64 {
     } else {
         v.version as i64
     }
-}
-
-pub(crate) fn retains_otel_chunk(
-    bounds: &tinyfs::SeriesReadBounds,
-    v: &FileVersionInfo,
-    range: Option<(i64, i64)>,
-) -> bool {
-    bounds.retains(
-        range.map(|(_, hi)| hi),
-        v.extended_metadata
-            .as_ref()
-            .and_then(|m| m.collapsed_through)
-            .unwrap_or(v.version as i64),
-    )
 }
 
 /// Build a table over only the cached version Parquets retained by
@@ -277,12 +255,10 @@ impl FormatCachedSet {
         }
         let offset = self.files().len();
         let mut order = Vec::new();
+        let rule = ContributionRule::for_scheme(scheme);
         let set = node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
-            if !self.otel {
-                return bounds.retains(version_max_event_time(v), v.version as i64);
-            }
-            let retained = retains_otel_chunk(bounds, v, version_event_time_range(scheme, v));
-            if retained {
+            let retained = rule.retains(bounds, v);
+            if retained && self.otel {
                 order.push(otel_chunk_order(v));
             }
             retained

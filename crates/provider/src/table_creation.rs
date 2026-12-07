@@ -53,7 +53,7 @@ use crate::{TableProviderKey, TableProviderOptions, VersionSelection};
 /// prune (the caller should fall back to the whole-version pattern).
 ///
 /// This shares one predicate with the read path and the format cache
-/// (`tinyfs::SeriesReadBounds::retains`), so all three prune identically.
+/// (`tinyfs::SeriesReadBounds::retains_version`), so all three prune identically.
 ///
 /// The prune is a conservative superset, never a correctness filter: a version
 /// with no recorded `max_event_time` is retained, and the caller still applies
@@ -68,12 +68,7 @@ pub async fn pruned_version_urls(
     let versions = context.persistence.list_file_versions(file_id).await?;
     let mut urls: Vec<String> = versions
         .iter()
-        .filter(|v| {
-            bounds.retains(
-                crate::format_cache::version_max_event_time(v),
-                v.version as i64,
-            )
-        })
+        .filter(|v| bounds.retains_version(v, v.recorded_contribution()))
         .map(|v| crate::TinyFsPathBuilder::url_specific_version(&file_id, v.version))
         .collect();
     if urls.is_empty()
@@ -126,10 +121,7 @@ async fn selected_versions(
                 .extended_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.series_schema_fingerprint.clone()),
-            retained: bounds.retains(
-                crate::format_cache::version_max_event_time(version),
-                version.version as i64,
-            ),
+            retained: bounds.retains_version(version, version.recorded_contribution()),
         })
         .collect();
     // Keep the existing conservative row fallback, but never let pruning
