@@ -35,7 +35,7 @@ use tokio::io::AsyncRead;
 
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
-pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
+const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
 
 /// A point-read takes only a version number, not an individual record ID.
 /// Check before filtering: even a skipped leaf may be the one it returns.
@@ -481,6 +481,10 @@ impl FormatProvider for OtelJsonProvider {
 
     fn contribution(&self, version: &tinyfs::FileVersionInfo) -> Contribution {
         version.otlp_contribution()
+    }
+
+    fn row_recipe(&self) -> Option<&'static str> {
+        Some(ROW_RECIPE)
     }
 
     fn event_time_axis(

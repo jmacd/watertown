@@ -39,6 +39,12 @@ impl FormatRegistry {
             .map(|entry| (entry.create)())
     }
 
+    /// The row recipe of the format behind `scheme`, if it declares one.
+    #[must_use]
+    pub fn row_recipe(scheme: &str) -> Option<&'static str> {
+        Self::get_provider(scheme).and_then(|format| format.row_recipe())
+    }
+
     /// List all available format providers
     #[must_use]
     pub fn list_providers() -> Vec<&'static str> {

@@ -671,8 +671,9 @@ impl TemporalReduceSqlFile {
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
-        if self.config.in_pattern.scheme() == "oteljson" {
-            update_schema_hash(&mut hasher, crate::format::oteljson::ROW_RECIPE.as_bytes());
+        if let Some(row_recipe) = crate::FormatRegistry::row_recipe(self.config.in_pattern.scheme())
+        {
+            update_schema_hash(&mut hasher, row_recipe.as_bytes());
         }
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
@@ -2895,8 +2896,8 @@ fn partial_aggregate_cfg_canonical(
         finest_interval.as_secs(),
         filled.time_column
     );
-    if filled.in_pattern.scheme() == "oteljson" {
-        let _ = write!(s, "format={};", crate::format::oteljson::ROW_RECIPE);
+    if let Some(row_recipe) = crate::FormatRegistry::row_recipe(filled.in_pattern.scheme()) {
+        let _ = write!(s, "format={row_recipe};");
     }
     for agg in &filled.aggregations {
         let _ = write!(s, "agg={}:", agg.agg_type.to_sql());

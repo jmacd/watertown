@@ -1185,10 +1185,9 @@ impl Provider {
     ) -> Result<Option<tinyfs::QueryLineage>> {
         files.sort_by_key(tinyfs::NodePath::path);
         files.dedup_by_key(|node| node.id());
-        let recipe = if url.scheme() == "oteljson" {
-            format!("{}:pattern:{url}", crate::format::oteljson::ROW_RECIPE)
-        } else {
-            format!("pattern:{url}")
+        let recipe = match FormatRegistry::row_recipe(url.scheme()) {
+            Some(row_recipe) => format!("{row_recipe}:pattern:{url}"),
+            None => format!("pattern:{url}"),
         };
         let mut lineage = tinyfs::QueryLineage::new(recipe);
         lineage.timestamp_local = true;

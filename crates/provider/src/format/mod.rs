@@ -55,6 +55,13 @@ pub trait FormatProvider: Send + Sync {
     /// The default takes storage's recorded event-time bounds. A format whose
     /// recorded bounds index something other than its rows overrides this.
     /// Generic code asks through [`crate::contribution::ContributionRule`].
+    /// Names this format's row semantics in the identity of derived results,
+    /// so a change in how rows are decoded invalidates them. Formats whose
+    /// rows are their decoded records return `None`.
+    fn row_recipe(&self) -> Option<&'static str> {
+        None
+    }
+
     fn contribution(
         &self,
         version: &tinyfs::FileVersionInfo,
