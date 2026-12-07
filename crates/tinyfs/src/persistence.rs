@@ -44,6 +44,36 @@ impl FileVersionInfo {
     }
 }
 
+/// The one record a read by version number names, among the records that
+/// carry that number. Records sharing a number and a content hash hold the
+/// same bytes, so any of them serves the read. Records sharing a number but
+/// not content make the number ambiguous, and the read fails instead of
+/// returning one of them.
+pub fn select_version_record<T>(
+    id: FileID,
+    version: u64,
+    candidates: impl IntoIterator<Item = T>,
+    blake3: impl Fn(&T) -> Option<&str>,
+) -> Result<Option<T>> {
+    let mut candidates = candidates.into_iter();
+    let Some(first) = candidates.next() else {
+        return Ok(None);
+    };
+    let mut count = 1;
+    let mut ambiguous = false;
+    for other in candidates {
+        count += 1;
+        ambiguous |= blake3(&first).is_none() || blake3(&other) != blake3(&first);
+    }
+    if ambiguous {
+        return Err(crate::Error::Other(format!(
+            "file {id} version {version} names {count} records with different content; \
+             a read by version number cannot choose among them"
+        )));
+    }
+    Ok(Some(first))
+}
+
 /// One request's resolved immutable file version.
 ///
 /// Resolution may load inline bytes, but external content remains unopened
@@ -290,6 +320,26 @@ pub trait PersistenceLayer: Send + Sync {
 mod tests {
     use super::{PersistenceLayer, validate_file_version_range};
     use crate::Error;
+
+    #[test]
+    fn a_version_number_reads_one_record_only_when_its_content_is_unique() {
+        let id = crate::FileID::root();
+        let select = |records: &[(u32, Option<&'static str>)]| {
+            super::select_version_record(id, 7, records.iter(), |r| r.1).map(|r| r.map(|r| r.0))
+        };
+        assert_eq!(select(&[]).unwrap(), None);
+        assert_eq!(select(&[(1, Some("a"))]).unwrap(), Some(1));
+        assert_eq!(select(&[(1, None)]).unwrap(), Some(1));
+        assert_eq!(select(&[(1, Some("a")), (2, Some("a"))]).unwrap(), Some(1));
+        for ambiguous in [
+            [(1, Some("a")), (2, Some("b"))],
+            [(1, None), (2, None)],
+            [(1, Some("a")), (2, None)],
+        ] {
+            let error = select(&ambiguous).unwrap_err().to_string();
+            assert!(error.contains("version 7 names 2 records"), "{error}");
+        }
+    }
 
     #[test]
     fn version_ranges_are_clamped_and_validated() {

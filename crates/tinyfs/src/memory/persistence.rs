@@ -760,22 +760,22 @@ impl State {
         }
     }
 
-    fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
+    /// The record a version number names; see
+    /// [`crate::persistence::select_version_record`].
+    fn version_record(&self, id: FileID, version: u64) -> Result<Option<&MemoryFileVersion>> {
         let Some(versions) = self.file_versions.get(&id) else {
             return Ok(None);
         };
-        let candidate = version
-            .checked_sub(1)
-            .and_then(|n| usize::try_from(n).ok())
-            .and_then(|index| versions.get(index))
-            .filter(|candidate| candidate.version == version)
-            .or_else(|| {
-                versions
-                    .binary_search_by_key(&version, |candidate| candidate.version)
-                    .ok()
-                    .and_then(|index| versions.get(index))
-            });
-        Ok(candidate.map(memory_version_info))
+        crate::persistence::select_version_record(
+            id,
+            version,
+            versions.iter().filter(|v| v.version == version),
+            |v| Some(v.blake3.as_str()),
+        )
+    }
+
+    fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
+        Ok(self.version_record(id, version)?.map(memory_version_info))
     }
 
     fn read_file_tail_before(
@@ -809,28 +809,17 @@ impl State {
     }
 
     async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
-        if let Some(versions) = self.file_versions.get(&id) {
-            if let Some(file_version) = versions.iter().find(|fv| fv.version == version) {
-                Ok(file_version.content.clone())
-            } else {
-                Err(Error::NotFound(std::path::PathBuf::from(format!(
-                    "Version {version} of file {id} not found"
-                ))))
-            }
-            // None => {
-            //     if let Some(latest) = versions.last() {
-            //         Ok(latest.content.clone())
-            //     } else {
-            //         Err(Error::NotFound(std::path::PathBuf::from(format!(
-            //             "No versions of file {id} found",
-            //         ))))
-            //     }
-            // }
-        } else {
-            Err(Error::NotFound(std::path::PathBuf::from(format!(
+        if !self.file_versions.contains_key(&id) {
+            return Err(Error::NotFound(std::path::PathBuf::from(format!(
                 "File {id} not found",
-            ))))
+            ))));
         }
+        let file_version = self.version_record(id, version)?.ok_or_else(|| {
+            Error::NotFound(std::path::PathBuf::from(format!(
+                "Version {version} of file {id} not found"
+            )))
+        })?;
+        Ok(file_version.content.clone())
     }
 
     async fn read_file_version_range(
@@ -839,19 +828,16 @@ impl State {
         version: u64,
         range: Range<u64>,
     ) -> Result<Bytes> {
-        let versions = self.file_versions.get(&id).ok_or_else(|| {
-            Error::NotFound(std::path::PathBuf::from(format!(
+        if !self.file_versions.contains_key(&id) {
+            return Err(Error::NotFound(std::path::PathBuf::from(format!(
                 "No versions found for file {id}"
+            ))));
+        }
+        let file_version = self.version_record(id, version)?.ok_or_else(|| {
+            Error::NotFound(std::path::PathBuf::from(format!(
+                "Version {version} of file {id} not found"
             )))
         })?;
-        let file_version = versions
-            .iter()
-            .find(|file_version| file_version.version == version)
-            .ok_or_else(|| {
-                Error::NotFound(std::path::PathBuf::from(format!(
-                    "Version {version} of file {id} not found"
-                )))
-            })?;
         let range = crate::persistence::validate_file_version_range(
             range,
             file_version.content.len() as u64,

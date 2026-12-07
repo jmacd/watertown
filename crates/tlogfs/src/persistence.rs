@@ -5123,19 +5123,26 @@ impl InnerState {
         version: u64,
     ) -> TinyFSResult<Option<FileVersionInfo>> {
         let pond_id = id.pond_id().to_string();
-        let pending = self.records.iter().find(|record| {
-            record.part_id == id.part_id()
-                && record.node_id == id.node_id()
-                && record.pond_id == pond_id
-                && record.version == version as i64
-        });
+        let pending = tinyfs::persistence::select_version_record(
+            id,
+            version,
+            self.records.iter().filter(|record| {
+                record.part_id == id.part_id()
+                    && record.node_id == id.node_id()
+                    && record.pond_id == pond_id
+                    && record.version == version as i64
+            }),
+            |record| record.blake3.as_deref(),
+        )?;
         let record = match pending {
             Some(record) => Some(VersionMetadata::from(record)),
-            None => self
-                .query_committed_version_metadata(id, Some(version))
-                .await?
-                .into_iter()
-                .next(),
+            None => tinyfs::persistence::select_version_record(
+                id,
+                version,
+                self.query_committed_version_metadata(id, Some(version))
+                    .await?,
+                |record| record.blake3.as_deref(),
+            )?,
         };
         match record {
             Some(record) => self.resolve_version_info(id, record).await.map(Some),
@@ -5148,9 +5155,8 @@ impl InnerState {
         id: FileID,
         version: Option<u64>,
     ) -> TinyFSResult<Vec<VersionMetadata>> {
-        let selection = version.map_or_else(String::new, |version| {
-            format!(" AND version = {version} LIMIT 1")
-        });
+        let selection =
+            version.map_or_else(String::new, |version| format!(" AND version = {version}"));
         self.query_oplog_rows(&format!(
             "SELECT {VERSION_METADATA_COLUMNS} \
              FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}'{selection}",
@@ -5180,21 +5186,28 @@ impl InnerState {
         file_version_info_from_metadata(id, record)
     }
 
+    /// The record a version number names. This transaction's records shadow
+    /// committed ones; among either, see [`tinyfs::persistence::select_version_record`].
     async fn load_file_version_record(&self, id: FileID, version: u64) -> TinyFSResult<OplogEntry> {
         let pond_id = id.pond_id().to_string();
-        if let Some(record) = self.records.iter().find(|record| {
-            record.part_id == id.part_id()
-                && record.node_id == id.node_id()
-                && record.pond_id == pond_id
-                && record.version == version as i64
-        }) {
+        if let Some(record) = tinyfs::persistence::select_version_record(
+            id,
+            version,
+            self.records.iter().filter(|record| {
+                record.part_id == id.part_id()
+                    && record.node_id == id.node_id()
+                    && record.pond_id == pond_id
+                    && record.version == version as i64
+            }),
+            |record| record.blake3.as_deref(),
+        )? {
             return Ok(record.clone());
         }
 
-        // OPTIMIZATION: Query for specific version instead of fetching all versions
-        // Query for specific version only
+        // Every committed record carrying this number, so that a repeated
+        // number is detected rather than resolved arbitrarily.
         let sql = format!(
-            "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}' AND version = {} LIMIT 1",
+            "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}' AND version = {}",
             id.pond_id(),
             id.part_id(),
             id.node_id(),
@@ -5224,7 +5237,10 @@ impl InnerState {
             }
         };
 
-        records.into_iter().next().ok_or_else(|| {
+        tinyfs::persistence::select_version_record(id, version, records, |record| {
+            record.blake3.as_deref()
+        })?
+        .ok_or_else(|| {
             tinyfs::Error::NotFound(PathBuf::from(format!(
                 "Version {version} of file {id} not found",
             )))
