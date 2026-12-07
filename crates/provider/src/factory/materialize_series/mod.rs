@@ -1015,6 +1015,7 @@ mod tests {
                 attributes: Some(tinyfs::LogicalAttributes::for_timestamp(time_column, None)),
                 ..Default::default()
             }),
+            occurrence: 0,
         }
     }
 

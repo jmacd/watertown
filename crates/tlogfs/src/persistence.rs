@@ -394,6 +394,7 @@ fn file_version_info_from_metadata(
         blake3: record.blake3,
         entry_type: record.file_type,
         extended_metadata,
+        occurrence: 0,
     })
 }
 
@@ -5123,6 +5124,7 @@ impl InnerState {
         {
             version_infos.push(self.resolve_version_info(id, record).await?);
         }
+        tinyfs::persistence::number_occurrences(&mut version_infos);
         Ok(version_infos)
     }
 

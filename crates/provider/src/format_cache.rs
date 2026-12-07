@@ -217,7 +217,6 @@ pub async fn listing_table_from_cache_bounded(
 pub struct FormatCachedSet {
     sidecars: CachedSet,
     otel: bool,
-    indistinct_node: Option<tinyfs::NodeID>,
     /// The sidecars of each OTLP file with several retained chunks, in
     /// byte-stream order.
     chunked_files: Vec<Vec<usize>>,
@@ -228,7 +227,6 @@ impl FormatCachedSet {
         Self {
             sidecars: CachedSet::empty(),
             otel: scheme == "oteljson",
-            indistinct_node: None,
             chunked_files: Vec::new(),
         }
     }
@@ -241,10 +239,6 @@ impl FormatCachedSet {
         versions: &[FileVersionInfo],
         bounds: &tinyfs::SeriesReadBounds,
     ) {
-        if tinyfs::persistence::has_indistinct_records(versions) {
-            self.indistinct_node = Some(*node_id);
-            return;
-        }
         let live = sidecar_versions(scheme, node_id, versions);
         if !versions.is_empty() && live.is_empty() {
             // Every input was proven empty by OTLP, not merely pruned by bounds.
@@ -288,22 +282,10 @@ impl FormatCachedSet {
         self.sidecars.missing()
     }
 
-    /// At least one file holds records that share a version number and
-    /// content, so it must be opened through the backend's series reader,
-    /// even if older builds have left sidecars at every expected path.
-    pub(crate) fn requires_series_reader(&self) -> bool {
-        self.indistinct_node.is_some()
-    }
-
     pub async fn table_provider(&self, ctx: &SessionContext) -> Result<Arc<dyn TableProvider>> {
         use datafusion::prelude::{col, lit};
         use datafusion::scalar::ScalarValue;
 
-        if let Some(node) = self.indistinct_node {
-            return Err(crate::Error::Arrow(format!(
-                "series {node} has records sharing a version number and content and must be read as a byte stream"
-            )));
-        }
         if !self.otel {
             return self.sidecars.table_provider().await;
         }
@@ -713,6 +695,7 @@ mod tests {
             blake3: Some(blake3.to_string()),
             entry_type: tinyfs::EntryType::FilePhysicalVersion,
             extended_metadata: None,
+            occurrence: 0,
         }
     }
 
@@ -729,6 +712,7 @@ mod tests {
                 max_event_time: Some(max_event_time),
                 ..Default::default()
             }),
+            occurrence: 0,
         }
     }
 

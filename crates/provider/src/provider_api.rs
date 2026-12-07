@@ -509,11 +509,6 @@ impl Provider {
         let (node_id, versions) = self
             .cache_url_contents(url, format_provider, cache_dir)
             .await?;
-        if tinyfs::persistence::has_indistinct_records(&versions) {
-            return self
-                .create_memtable_from_url(url, format_provider, bounds)
-                .await;
-        }
 
         // Bounds prune the query's selected versions, not the file's history.
         crate::format_cache::listing_table_from_cache_bounded(
@@ -756,11 +751,6 @@ impl Provider {
         let path = url.path();
         let node_id = file_id.node_id();
 
-        if tinyfs::persistence::has_indistinct_records(&versions) {
-            // Records sharing a version number and content share one sidecar
-            // path, so a sidecar scan could not count each of them.
-            return Ok(versions);
-        }
         // Reconcile, not merely check: `versions` is this node's complete live
         // set, so this is the one place that can also retire the sidecars of
         // versions a collapse superseded. Without it the cache only ever grew.
@@ -917,17 +907,15 @@ impl Provider {
 
             let set =
                 crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds);
-            if !set.requires_series_reader() {
-                log::debug!(
-                    "[OK] Glob cache ListingTable for {} files (pattern '{}')",
-                    files.len(),
-                    url,
-                );
-                return set.table_provider(ctx).await;
-            }
+            log::debug!(
+                "[OK] Glob cache ListingTable for {} files (pattern '{}')",
+                files.len(),
+                url,
+            );
+            return set.table_provider(ctx).await;
         }
 
-        // Fallback: individual providers + typed same-scope combine.
+        // Without a format cache: individual providers + typed same-scope combine.
         let mut table_providers = Vec::with_capacity(files.len());
         for file in files {
             let path = file.path();
@@ -1244,9 +1232,6 @@ impl Provider {
                     self.list_url_versions(&matched_url).await?
                 };
             retain_file_query_versions(file_id, &mut versions);
-            if tinyfs::persistence::has_indistinct_records(&versions) {
-                return Ok(None);
-            }
             let rule = crate::contribution::ContributionRule::for_scheme(url.scheme());
             for version in versions {
                 let crate::contribution::Contribution::Rows {
@@ -1267,9 +1252,10 @@ impl Provider {
     }
 }
 
-/// A repeated append contributes again even when its chunk hash already exists.
+/// A repeated append contributes again even when its chunk hash already
+/// exists, and a repeated record contributes once per occurrence.
 pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> String {
-    match &v.blake3 {
+    let key = match &v.blake3 {
         Some(hash)
             if matches!(
                 v.entry_type,
@@ -1280,7 +1266,8 @@ pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersi
         }
         Some(hash) => format!("{node_id}:{hash}"),
         None => format!("{node_id}:v{}", v.version),
-    }
+    };
+    key + &v.occurrence_suffix()
 }
 
 fn retain_file_query_versions(
@@ -1316,6 +1303,7 @@ async fn dynamic_version_info(node_path: &tinyfs::NodePath) -> Result<tinyfs::Fi
         blake3: None,
         entry_type: metadata.entry_type,
         extended_metadata: None,
+        occurrence: 0,
     })
 }
 

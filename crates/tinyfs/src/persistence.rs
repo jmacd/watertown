@@ -28,6 +28,11 @@ pub struct FileVersionInfo {
     pub entry_type: EntryType,
     /// Extended metadata for this version
     pub extended_metadata: Option<crate::VersionMetadata>,
+    /// This record's rank among the listed records of its file that share
+    /// its version number, so that `(version, occurrence)` names one record.
+    /// Zero unless a listing repeats a version number; see
+    /// [`number_occurrences`].
+    pub occurrence: u32,
 }
 
 impl FileVersionInfo {
@@ -42,22 +47,44 @@ impl FileVersionInfo {
     pub fn attributes(&self) -> Option<&crate::LogicalAttributes> {
         self.extended_metadata.as_ref()?.attributes.as_ref()
     }
+
+    /// Distinguishes the key of an artifact derived from this record (a
+    /// sidecar, a source identity) from those of other records with the
+    /// same version number. Empty for the first occurrence, so keys of
+    /// unrepeated records do not change.
+    #[must_use]
+    pub fn occurrence_suffix(&self) -> String {
+        match self.occurrence {
+            0 => String::new(),
+            n => format!("~{n}"),
+        }
+    }
 }
 
-/// Whether a version listing holds two series records that share a version
-/// number and a content hash. The series reader returns both, but caches and
-/// source maps keyed by number and hash cannot count them separately, so
-/// such a file must be read through the series reader.
-#[must_use]
-pub fn has_indistinct_records(versions: &[FileVersionInfo]) -> bool {
-    if versions.is_sorted_by(|a, b| a.version < b.version) {
-        return false;
+/// Rank each listed record among the records of the listing that share its
+/// version number, ordered by creation timestamp and then content hash. The
+/// order does not depend on listing order, and a record added later ranks
+/// after the existing ones. Records equal in number, timestamp and hash hold
+/// the same bytes, so their relative rank does not matter. Backends call this
+/// on every listing of one file's live records.
+pub fn number_occurrences(versions: &mut [FileVersionInfo]) {
+    let mut order: Vec<usize> = (0..versions.len()).collect();
+    order.sort_by(|&a, &b| {
+        let key = |v: &FileVersionInfo| (v.version, v.timestamp, v.blake3.clone());
+        key(&versions[a]).cmp(&key(&versions[b]))
+    });
+    let mut previous = None;
+    let mut rank = 0;
+    for index in order {
+        let version = versions[index].version;
+        rank = if previous == Some(version) {
+            rank + 1
+        } else {
+            0
+        };
+        previous = Some(version);
+        versions[index].occurrence = rank;
     }
-    let mut seen = std::collections::HashSet::new();
-    versions
-        .iter()
-        .filter(|v| v.entry_type == EntryType::FilePhysicalSeries)
-        .any(|v| !seen.insert((v.version, v.blake3.as_deref())))
 }
 
 /// The one record a read by version number names, among the records that
@@ -364,6 +391,49 @@ mod tests {
     }
 
     #[test]
+    fn occurrences_rank_records_sharing_a_number_independently_of_listing_order() {
+        let record = |version, timestamp, hash: &str| super::FileVersionInfo {
+            version,
+            timestamp,
+            size: 1,
+            blake3: Some(hash.into()),
+            entry_type: crate::EntryType::FilePhysicalSeries,
+            extended_metadata: None,
+            occurrence: 9,
+        };
+        let listed = [
+            record(1, 5, "a"),
+            record(2, 7, "b"),
+            record(2, 3, "c"),
+            record(2, 3, "a"),
+        ];
+        let ranks = |records: &mut [super::FileVersionInfo]| {
+            super::number_occurrences(records);
+            let mut ranks: Vec<_> = records
+                .iter()
+                .map(|r| {
+                    (
+                        r.version,
+                        r.timestamp,
+                        r.blake3.clone().unwrap(),
+                        r.occurrence,
+                    )
+                })
+                .collect();
+            ranks.sort();
+            ranks
+        };
+        let mut forward = listed.clone();
+        let mut reversed = listed;
+        reversed.reverse();
+        assert_eq!(ranks(&mut forward), ranks(&mut reversed));
+        assert_eq!(
+            ranks(&mut forward).iter().map(|r| r.3).collect::<Vec<_>>(),
+            [0, 0, 1, 2]
+        );
+    }
+
+    #[test]
     fn version_ranges_are_clamped_and_validated() {
         assert_eq!(validate_file_version_range(2..8, 10).unwrap(), 2..8);
         assert_eq!(validate_file_version_range(8..20, 10).unwrap(), 8..10);
@@ -395,6 +465,9 @@ mod tests {
         let error = persistence.read_file_version(id, 1).await.unwrap_err();
         assert!(error.to_string().contains("names 2 records"), "{error}");
         let records = persistence.list_file_versions(id).await.expect("list");
+        let mut occurrences: Vec<_> = records.iter().map(|r| r.occurrence).collect();
+        occurrences.sort_unstable();
+        assert_eq!(occurrences, [0, 1]);
         let mut contents = Vec::new();
         for record in &records {
             contents.push(

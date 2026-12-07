@@ -339,26 +339,6 @@ pub(crate) async fn bounded_series_batch(
     legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
-    if tinyfs::persistence::has_indistinct_records(&versions) {
-        // The backend's series reader concatenates every live record in byte
-        // order, including records that share a version number and content.
-        let reader = crate::open_pond_url_bounded(root, url, *bounds).await?;
-        let mut observations = Vec::new();
-        let mut names = scan_metrics(reader, |obs| observations.extend(obs))
-            .await?
-            .names;
-        if versions.iter().any(|v| {
-            v.size > 0
-                && v.otlp_contribution() != Contribution::Empty
-                && !bounds.retains_version(v, v.otlp_contribution())
-        }) {
-            let full =
-                crate::open_pond_url_bounded(root, url, tinyfs::SeriesReadBounds::NONE).await?;
-            names.extend(scan_metrics(full, |_| {}).await?.names);
-        }
-        let names = names.into_iter().collect::<Vec<_>>();
-        return build_record_batch(create_arrow_schema(&names), &observations, &names);
-    }
     versions.sort_by_key(crate::format_cache::otel_chunk_order);
     let mut retained = Vec::new();
     let mut unindexed = Vec::new();
@@ -534,6 +514,7 @@ mod tests {
             size: 23,
             blake3: None,
             extended_metadata: None,
+            occurrence: 0,
         };
         for raw in [
             reversed.to_owned(),

@@ -42,6 +42,7 @@ fn memory_version_info(version: &MemoryFileVersion) -> FileVersionInfo {
         blake3: Some(version.blake3.clone()),
         entry_type: version.entry_type,
         extended_metadata: version.extended_metadata.clone(),
+        occurrence: 0,
     }
 }
 
@@ -763,11 +764,13 @@ impl State {
     }
 
     async fn list_file_versions(&self, id: FileID) -> Result<Vec<FileVersionInfo>> {
-        if let Some(versions) = self.file_versions.get(&id) {
-            Ok(versions.iter().map(memory_version_info).collect())
-        } else {
-            Ok(Vec::new())
-        }
+        let mut listed: Vec<_> = self
+            .file_versions
+            .get(&id)
+            .map(|versions| versions.iter().map(memory_version_info).collect())
+            .unwrap_or_default();
+        crate::persistence::number_occurrences(&mut listed);
+        Ok(listed)
     }
 
     /// The record a version number names; see

@@ -456,6 +456,61 @@ aggregations:
     }
 }
 
+#[tokio::test]
+async fn identical_records_sharing_a_version_each_count() {
+    let path = test_dir();
+    let mut store = OpLogPersistence::create_test(&path).await.unwrap();
+    let tx = store.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    let line = br#"{"timestamp":"1970-01-01T00:00:01Z","value":7}
+"#;
+    let mut writer = root
+        .async_writer_path_with_type("/active.log", tinyfs::EntryType::FilePhysicalSeries)
+        .await
+        .unwrap();
+    writer.write_all(line).await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    // An imported history can hold a second live record with the same
+    // version number and bytes. The series reader returns both.
+    let id = root.get_node_path("/active.log").await.unwrap().id();
+    let state = tx.state().unwrap();
+    let first = state.query_records(id).await.unwrap().remove(0);
+    let repeat = crate::schema::OplogEntry::new_small_file(
+        id,
+        first.timestamp + 1,
+        first.version,
+        line.to_vec(),
+        first.txn_seq,
+    );
+    state.add_oplog_entry(repeat).await.unwrap();
+    let count = SqlDerivedConfig::new(
+        HashMap::from([(
+            "raw".into(),
+            provider::Url::parse("jsonlogs:///active.log").unwrap(),
+        )]),
+        Some("SELECT COUNT(value) AS \"value.count\" FROM raw".into()),
+    );
+    _ = root
+        .create_dynamic_path(
+            "/count",
+            tinyfs::EntryType::TableDynamic,
+            "sql-derived-series",
+            yaml(&count),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+
+    for _ in 0..2 {
+        // The second pass reads the sidecars written by the first.
+        assert_eq!(
+            read_counts(&mut store, "series:///count", "value.count").await,
+            [Some(2)]
+        );
+    }
+}
+
 async fn read_counts(store: &mut OpLogPersistence, url: &str, column: &str) -> Vec<Option<i64>> {
     let tx = store.begin_test().await.unwrap();
     let ctx = tx.state().unwrap().as_provider_context();

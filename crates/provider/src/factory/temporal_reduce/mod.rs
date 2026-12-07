@@ -1418,14 +1418,7 @@ impl TemporalReduceSqlFile {
                     discovered
                 }
             };
-            // Sidecars and source maps keyed by version number and content
-            // cannot count records that share both.
-            if discovered.source_nodes.is_empty()
-                || discovered
-                    .source_nodes
-                    .iter()
-                    .any(|(_, versions)| tinyfs::persistence::has_indistinct_records(versions))
-            {
+            if discovered.source_nodes.is_empty() {
                 return Ok(None);
             }
             source_nodes.clone_from(&discovered.source_nodes);

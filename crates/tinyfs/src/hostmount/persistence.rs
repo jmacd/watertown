@@ -284,6 +284,7 @@ impl PersistenceLayer for HostmountPersistence {
             blake3: None,
             entry_type: id.entry_type(),
             extended_metadata: None,
+            occurrence: 0,
         }])
     }
 

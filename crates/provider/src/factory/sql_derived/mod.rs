@@ -1058,11 +1058,8 @@ impl SqlDerivedFile {
                 let set = crate::format_cache::glob_cached_set_bounded(
                     cache_dir, scheme, &nodes, &bounds,
                 );
-                if !set.requires_series_reader() {
-                    return self.apply_provider_wrapper(
-                        set.table_provider(datafusion_ctx).await.map_other()?,
-                    );
-                }
+                return self
+                    .apply_provider_wrapper(set.table_provider(datafusion_ctx).await.map_other()?);
             }
 
             let mut table_providers = Vec::with_capacity(queryable_files.len());
