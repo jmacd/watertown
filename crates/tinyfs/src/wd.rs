@@ -654,6 +654,20 @@ impl WD {
         }
     }
 
+    /// Read one record from the version listing of the file at `path`.
+    pub async fn read_file_record<P: AsRef<Path>>(
+        &self,
+        path: P,
+        record: &crate::FileVersionInfo,
+    ) -> Result<Vec<u8>> {
+        let (_, lookup) = self.resolve_path(path).await?;
+        match lookup {
+            Lookup::Found(node) => self.fs.read_file_record(node.id(), record).await,
+            Lookup::NotFound(full_path, _) => Err(Error::not_found(&full_path)),
+            Lookup::Empty(_) => Err(Error::empty_path()),
+        }
+    }
+
     /// Get an async reader for a file at the specified path (supports both streaming and seeking)
     pub async fn async_reader_path<P: AsRef<Path>>(
         &self,

@@ -2366,6 +2366,15 @@ impl PersistenceLayer for State {
         self.inner.lock().await.read_file_version(id, version).await
     }
 
+    async fn read_file_record(
+        &self,
+        id: FileID,
+        record: &FileVersionInfo,
+    ) -> TinyFSResult<Vec<u8>> {
+        self.coherence.ensure_open()?;
+        self.inner.lock().await.read_file_record(id, record).await
+    }
+
     async fn resolve_file_version(
         &self,
         id: FileID,
@@ -5288,6 +5297,69 @@ impl InnerState {
     ) -> TinyFSResult<Pin<Box<dyn tinyfs::AsyncReadSeek>>> {
         let target_record = self.load_file_version_record(id, version).await?;
         self.open_file_record(target_record).await
+    }
+
+    /// The record a version listing entry names: its version number and
+    /// content hash. Records sharing both hold identical bytes. This
+    /// transaction's records shadow committed ones.
+    async fn load_file_record(
+        &self,
+        id: FileID,
+        record: &FileVersionInfo,
+    ) -> TinyFSResult<OplogEntry> {
+        let Some(hash) = record.blake3.as_deref() else {
+            return self.load_file_version_record(id, record.version).await;
+        };
+        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(tinyfs::Error::Other(format!(
+                "file {id} version {}: invalid content hash {hash:?}",
+                record.version
+            )));
+        }
+        let pond_id = id.pond_id().to_string();
+        if let Some(pending) = self.records.iter().find(|r| {
+            r.part_id == id.part_id()
+                && r.node_id == id.node_id()
+                && r.pond_id == pond_id
+                && r.version == record.version as i64
+                && r.blake3.as_deref() == Some(hash)
+        }) {
+            return Ok(pending.clone());
+        }
+        let records: Vec<OplogEntry> = self
+            .query_oplog_rows(&format!(
+                "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
+                 AND node_id = '{}' AND version = {} AND blake3 = '{hash}' LIMIT 1",
+                id.pond_id(),
+                id.part_id(),
+                id.node_id(),
+                record.version
+            ))
+            .await
+            .map_err(error_utils::to_tinyfs_error)?;
+        records.into_iter().next().ok_or_else(|| {
+            tinyfs::Error::NotFound(PathBuf::from(format!(
+                "Version {} of file {id} with content {hash} not found",
+                record.version
+            )))
+        })
+    }
+
+    async fn read_file_record(
+        &self,
+        id: FileID,
+        record: &FileVersionInfo,
+    ) -> TinyFSResult<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+
+        let target = self.load_file_record(id, record).await?;
+        let mut reader = self.open_file_record(target).await?;
+        let mut content = Vec::new();
+        let _ = reader
+            .read_to_end(&mut content)
+            .await
+            .map_other_context("Failed to read file record")?;
+        Ok(content)
     }
 
     async fn open_file_record(

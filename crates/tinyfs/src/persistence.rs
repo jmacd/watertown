@@ -289,6 +289,12 @@ pub trait PersistenceLayer: Send + Sync {
     /// If version is None, reads the latest version
     async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>>;
 
+    /// Read one record from this file's version listing. Its content hash
+    /// tells apart records that share a version number, which a read by
+    /// number refuses to choose among. A record without a hash reads by
+    /// number.
+    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>>;
+
     /// Open a streaming, seekable reader for a specific logical file version.
     async fn open_file_version(
         &self,
@@ -354,6 +360,35 @@ mod tests {
             validate_file_version_range(std::ops::Range { start: 8, end: 7 }, 10,),
             Err(Error::invalid_range(8, 7, 10))
         );
+    }
+
+    #[tokio::test]
+    async fn records_sharing_a_version_number_read_by_record() {
+        let persistence = crate::MemoryPersistence::default();
+        let id = crate::FileID::new_in_partition(
+            crate::FileID::root().part_id(),
+            crate::EntryType::FilePhysicalVersion,
+            crate::local_pond_uuid(),
+        );
+        for content in [b"first".to_vec(), b"second".to_vec()] {
+            persistence
+                .store_file_version(id, 1, content)
+                .await
+                .expect("store");
+        }
+        let error = persistence.read_file_version(id, 1).await.unwrap_err();
+        assert!(error.to_string().contains("names 2 records"), "{error}");
+        let records = persistence.list_file_versions(id).await.expect("list");
+        let mut contents = Vec::new();
+        for record in &records {
+            contents.push(
+                persistence
+                    .read_file_record(id, record)
+                    .await
+                    .expect("read"),
+            );
+        }
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[tokio::test]

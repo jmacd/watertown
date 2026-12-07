@@ -270,13 +270,13 @@ async fn scan_metrics(
 fn version_reader(
     root: &tinyfs::WD,
     url: &Url,
-    versions: Vec<u64>,
+    records: Vec<tinyfs::FileVersionInfo>,
 ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
     let root = root.clone();
     let path = url.path().to_owned();
     let chunks = async_stream::stream! {
-        for version in versions {
-            yield root.read_file_version(&path, version).await
+        for record in records {
+            yield root.read_file_record(&path, &record).await
                 .map(bytes::Bytes::from).map_err(std::io::Error::other);
         }
     };
@@ -287,6 +287,10 @@ fn version_reader(
 }
 
 type VersionDigest = (u64, Option<String>);
+
+fn digest(record: &tinyfs::FileVersionInfo) -> VersionDigest {
+    (record.version, record.blake3.clone())
+}
 
 struct LegacySchema {
     versions: Vec<VersionDigest>,
@@ -303,10 +307,11 @@ impl LegacySchemas {
         &self,
         root: &tinyfs::WD,
         url: &Url,
-        versions: Vec<VersionDigest>,
-        retained: &[u64],
+        records: Vec<tinyfs::FileVersionInfo>,
+        retained: &[tinyfs::FileVersionInfo],
         retained_schema: &MetricSchema,
     ) -> Result<Arc<LegacySchema>> {
+        let versions: Vec<VersionDigest> = records.iter().map(digest).collect();
         let key = url.to_string();
         let cacheable = versions.iter().all(|(_, hash)| hash.is_some());
         let previous = self.0.lock().await.get(&key).cloned().filter(|old| {
@@ -320,14 +325,14 @@ impl LegacySchemas {
             return Ok(old.clone());
         }
         let start = previous.as_ref().map_or(0, |old| old.versions.len());
-        let suffix: Vec<_> = versions[start..].iter().map(|(v, _)| *v).collect();
-        let mut schema = if suffix == retained {
+        let suffix = &records[start..];
+        let mut schema = if suffix.iter().map(digest).eq(retained.iter().map(digest)) {
             MetricSchema {
                 names: retained_schema.names.clone(),
                 at_boundary: retained_schema.at_boundary,
             }
         } else {
-            scan_metrics(version_reader(root, url, suffix)?, |_| {}).await?
+            scan_metrics(version_reader(root, url, suffix.to_vec())?, |_| {}).await?
         };
         if let Some(old) = previous {
             schema.names.extend(old.schema.names.iter().cloned());
@@ -379,7 +384,7 @@ pub(crate) async fn bounded_series_batch(
         }
         let keep = bounds.retains_version(&version, contribution);
         if keep {
-            retained.push(version.version);
+            retained.push(version.clone());
         }
         if let Some(columns) = version
             .attributes()
@@ -387,7 +392,7 @@ pub(crate) async fn bounded_series_batch(
         {
             names.extend(columns.map(str::to_owned));
         } else {
-            unindexed.push((version.version, version.blake3));
+            unindexed.push(version);
             need_legacy_schema |= !keep;
         }
     }
@@ -401,7 +406,7 @@ pub(crate) async fn bounded_series_batch(
         .await?
     };
     if need_legacy_schema
-        || (!unindexed.is_empty() && unindexed.iter().map(|(v, _)| v).eq(&retained))
+        || (!unindexed.is_empty() && unindexed.iter().map(digest).eq(retained.iter().map(digest)))
     {
         // Indexed runs start and end at newlines. The remaining bytes may
         // span version boundaries and must still be decoded as a stream.

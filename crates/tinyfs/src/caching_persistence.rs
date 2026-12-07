@@ -282,6 +282,10 @@ impl<P: PersistenceLayer + Send + Sync + 'static> PersistenceLayer for CachingPe
         self.inner.read_file_version(id, version).await
     }
 
+    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
+        self.inner.read_file_record(id, record).await
+    }
+
     async fn open_file_version(
         &self,
         id: FileID,

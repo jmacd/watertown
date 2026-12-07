@@ -287,6 +287,11 @@ impl PersistenceLayer for HostmountPersistence {
         }])
     }
 
+    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
+        // A host file has one version.
+        self.read_file_version(id, record.version).await
+    }
+
     async fn read_file_version(&self, id: FileID, _version: u64) -> Result<Vec<u8>> {
         // Always reads the current file content (one "version")
         let registry = self.path_registry.lock().await;

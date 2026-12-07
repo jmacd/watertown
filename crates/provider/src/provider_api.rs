@@ -789,10 +789,10 @@ impl Provider {
             );
 
             for version in &uncached {
-                // Read this specific version's raw bytes
+                // Read this listed record's raw bytes
                 let bytes = self
                     .version_persistence()
-                    .read_file_version(file_id, version.version)
+                    .read_file_record(file_id, version)
                     .await
                     .map_err(|e| {
                         Error::InvalidUrl(format!(

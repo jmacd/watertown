@@ -324,6 +324,16 @@ impl PersistenceLayer for MemoryPersistence {
         Ok(content)
     }
 
+    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
+        _ = self.metrics.version_reads.fetch_add(1, Ordering::Relaxed);
+        let content = self.state.lock().await.read_file_record(id, record)?;
+        _ = self
+            .metrics
+            .bytes_read
+            .fetch_add(content.len() as u64, Ordering::Relaxed);
+        Ok(content)
+    }
+
     async fn open_file_version(
         &self,
         id: FileID,
@@ -776,6 +786,23 @@ impl State {
 
     fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
         Ok(self.version_record(id, version)?.map(memory_version_info))
+    }
+
+    fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
+        let found = match &record.blake3 {
+            Some(hash) => self.file_versions.get(&id).and_then(|versions| {
+                versions
+                    .iter()
+                    .find(|v| v.version == record.version && v.blake3 == *hash)
+            }),
+            None => self.version_record(id, record.version)?,
+        };
+        found.map(|v| v.content.clone()).ok_or_else(|| {
+            Error::NotFound(std::path::PathBuf::from(format!(
+                "Version {} of file {id} with content {:?} not found",
+                record.version, record.blake3
+            )))
+        })
     }
 
     fn read_file_tail_before(

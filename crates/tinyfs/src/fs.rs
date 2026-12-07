@@ -188,6 +188,15 @@ impl FS {
         self.persistence.read_file_version(id, version).await
     }
 
+    /// Read one record from a file's version listing.
+    pub(crate) async fn read_file_record(
+        &self,
+        id: FileID,
+        record: &FileVersionInfo,
+    ) -> Result<Vec<u8>> {
+        self.persistence.read_file_record(id, record).await
+    }
+
     /// Create a dynamic directory node with factory type and configuration
     pub(crate) async fn create_dynamic_node(
         &self,
