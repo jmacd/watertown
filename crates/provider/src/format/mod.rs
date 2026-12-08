@@ -47,6 +47,33 @@ pub enum ChunkRows {
     PivotByTimestamp { schema: fn(&[String]) -> SchemaRef },
 }
 
+/// State a format keeps across the reads of one `Provider`, such as a schema
+/// discovered for unindexed history. Each format keys its own type.
+#[derive(Default)]
+pub struct FormatReaderState(
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::any::TypeId,
+            std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        >,
+    >,
+);
+
+impl FormatReaderState {
+    /// This reader's instance of `T`, created on first use.
+    pub fn get<T: Default + Send + Sync + 'static>(&self) -> std::sync::Arc<T> {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| std::sync::Arc::new(T::default()))
+            .clone()
+            .downcast::<T>()
+            .unwrap_or_else(|_| unreachable!("entries are keyed by their type"))
+    }
+}
+
 /// Format provider trait - converts file data to Arrow RecordBatches
 ///
 /// Providers may decode incrementally or buffer their input for parsing.
@@ -67,6 +94,20 @@ pub trait FormatProvider: Send + Sync {
     /// The default takes storage's recorded event-time bounds. A format whose
     /// recorded bounds index something other than its rows overrides this.
     /// Generic code asks through [`crate::contribution::ContributionRule`].
+    /// Read a bounded series file of this format into one batch without the
+    /// format cache, when the format can do better than decoding the bounded
+    /// byte stream (for example, to keep the file's full schema). `None`
+    /// decodes the bounded byte stream.
+    async fn read_bounded_series(
+        &self,
+        _root: &tinyfs::WD,
+        _url: &crate::Url,
+        _bounds: &tinyfs::SeriesReadBounds,
+        _state: &FormatReaderState,
+    ) -> Result<Option<RecordBatch>> {
+        Ok(None)
+    }
+
     /// How the rows of one file's cached chunks combine in a scan.
     fn chunk_rows(&self) -> ChunkRows {
         ChunkRows::Concatenate

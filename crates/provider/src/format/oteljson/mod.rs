@@ -287,7 +287,7 @@ struct LegacySchema {
 /// One schema per unindexed file and URL, for this reader's lifetime. Only
 /// an unchanged prefix ending at a record boundary can be extended.
 #[derive(Default)]
-pub(crate) struct LegacySchemas(tokio::sync::Mutex<HashMap<String, Arc<LegacySchema>>>);
+struct LegacySchemas(tokio::sync::Mutex<HashMap<String, Arc<LegacySchema>>>);
 
 impl LegacySchemas {
     async fn discover(
@@ -332,7 +332,7 @@ impl LegacySchemas {
     }
 }
 
-pub(crate) async fn bounded_series_batch(
+async fn bounded_series_batch(
     root: &tinyfs::WD,
     url: &Url,
     bounds: &tinyfs::SeriesReadBounds,
@@ -457,6 +457,19 @@ impl FormatProvider for OtelJsonProvider {
 
     fn row_recipe(&self) -> Option<&'static str> {
         Some(ROW_RECIPE)
+    }
+
+    async fn read_bounded_series(
+        &self,
+        root: &tinyfs::WD,
+        url: &Url,
+        bounds: &tinyfs::SeriesReadBounds,
+        state: &crate::format::FormatReaderState,
+    ) -> Result<Option<RecordBatch>> {
+        let legacy_schemas = state.get::<LegacySchemas>();
+        Ok(Some(
+            bounded_series_batch(root, url, bounds, &legacy_schemas).await?,
+        ))
     }
 
     fn chunk_rows(&self) -> crate::format::ChunkRows {

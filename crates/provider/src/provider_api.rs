@@ -39,7 +39,7 @@ pub struct Provider {
     /// Optional root WD that respects effective_root (cross-pond imports).
     /// When set, path resolution uses this instead of fs.root().
     root_wd: Option<tinyfs::WD>,
-    legacy_otel_schemas: crate::format::oteljson::LegacySchemas,
+    format_state: crate::format::FormatReaderState,
 }
 
 impl Provider {
@@ -51,7 +51,7 @@ impl Provider {
             fs,
             provider_context: None,
             root_wd: None,
-            legacy_otel_schemas: Default::default(),
+            format_state: Default::default(),
         }
     }
 
@@ -66,7 +66,7 @@ impl Provider {
             fs,
             provider_context: Some(provider_context),
             root_wd: None,
-            legacy_otel_schemas: Default::default(),
+            format_state: Default::default(),
         }
     }
 
@@ -457,17 +457,12 @@ impl Provider {
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let root = self.root().await?;
         if bounds != tinyfs::SeriesReadBounds::NONE
-            && url.scheme() == "oteljson"
             && root.get_node_path(url.path()).await?.entry_type()
                 == tinyfs::EntryType::FilePhysicalSeries
+            && let Some(batch) = format_provider
+                .read_bounded_series(&root, url, &bounds, &self.format_state)
+                .await?
         {
-            let batch = crate::format::oteljson::bounded_series_batch(
-                &root,
-                url,
-                &bounds,
-                &self.legacy_otel_schemas,
-            )
-            .await?;
             return Ok(Arc::new(MemTable::try_new(
                 batch.schema(),
                 vec![vec![batch]],
