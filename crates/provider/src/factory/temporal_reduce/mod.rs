@@ -1196,7 +1196,7 @@ impl TemporalReduceSqlFile {
         // version files ARE the leaves. Both reach the same place; only the
         // route differs.
         let format_provider = crate::FormatRegistry::get_provider(scheme);
-        let builtin_scheme = matches!(scheme, "file" | "series" | "table" | "data");
+        let builtin_scheme = crate::SchemeRegistry::is_builtin(scheme);
         if format_provider.is_none() && !builtin_scheme {
             return Ok(None);
         }

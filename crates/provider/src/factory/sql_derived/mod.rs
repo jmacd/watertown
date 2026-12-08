@@ -810,21 +810,7 @@ fn validate_sql_derived_config(config: &[u8]) -> TinyFSResult<Value> {
             ));
         }
 
-        // Validate scheme is recognized (no fallback for unknown schemes)
-        let scheme = pattern_url.scheme();
-        const BUILTIN_SCHEMES: &[&str] = &["file", "series", "table", "data"];
-        let is_known = BUILTIN_SCHEMES.contains(&scheme)
-            || crate::FormatRegistry::get_provider(scheme).is_some();
-        if !is_known {
-            let mut known: Vec<&str> = BUILTIN_SCHEMES.to_vec();
-            known.extend(crate::FormatRegistry::list_providers());
-            return Err(tinyfs::Error::Other(format!(
-                "Unknown URL scheme '{}' in pattern '{}'. Known schemes: {}",
-                scheme,
-                pattern_url,
-                known.join(", ")
-            )));
-        }
+        crate::SchemeRegistry::check_table_scheme(pattern_url)?;
     }
 
     // Validate query if provided (now optional)

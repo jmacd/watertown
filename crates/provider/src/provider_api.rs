@@ -165,8 +165,7 @@ impl Provider {
             return self.create_host_parquet_table_provider(&url).await;
         }
 
-        // Check if this is a builtin TinyFS type (file, series, table, data)
-        if matches!(scheme, "file" | "series" | "table" | "data") {
+        if crate::SchemeRegistry::is_builtin(scheme) {
             // Explicit `+series`/`+table` cast over a node that is not natively
             // queryable (a data archetype, e.g. a git-ingested FileDynamic
             // Parquet file) reinterprets its bytes as Parquet.  This is the pond
@@ -887,7 +886,7 @@ impl Provider {
         let scheme = url.scheme();
 
         // For external formats with cache: glob-cache path
-        if !matches!(scheme, "file" | "series" | "table" | "data")
+        if !crate::SchemeRegistry::is_builtin(scheme)
             && let Some(ref provider_context) = self.provider_context
             && let Some(cache_dir) = provider_context.cache_dir()
         {
@@ -979,7 +978,7 @@ impl Provider {
             return Ok(None);
         }
         let format = FormatRegistry::get_provider(url.scheme());
-        if format.is_none() && !matches!(url.scheme(), "file" | "series" | "table" | "data") {
+        if format.is_none() && !crate::SchemeRegistry::is_builtin(url.scheme()) {
             return Ok(None);
         }
         let Some(context) = self.provider_context.as_ref() else {
