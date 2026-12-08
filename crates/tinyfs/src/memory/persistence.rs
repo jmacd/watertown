@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use crate::memory::MemoryDirectory;
 use crate::node::{FileID, Node, NodeType};
-use crate::persistence::{FileVersionInfo, PersistenceLayer};
+use crate::persistence::{FileVersionInfo, PersistenceLayer, RecordName};
 use crate::transaction_guard::TransactionState;
 use crate::{EntryType, NodeMetadata};
 use async_trait::async_trait;
@@ -302,15 +302,19 @@ impl PersistenceLayer for MemoryPersistence {
         )))
     }
 
-    async fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
+    async fn file_version_info(
+        &self,
+        id: FileID,
+        version: RecordName,
+    ) -> Result<Option<FileVersionInfo>> {
         _ = self
             .metrics
             .version_info_reads
             .fetch_add(1, Ordering::Relaxed);
-        self.state.lock().await.file_version_info(id, version)
+        Ok(self.state.lock().await.file_version_info(id, version))
     }
 
-    async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, version: RecordName) -> Result<Vec<u8>> {
         _ = self.metrics.version_reads.fetch_add(1, Ordering::Relaxed);
         let content = self
             .state
@@ -325,20 +329,10 @@ impl PersistenceLayer for MemoryPersistence {
         Ok(content)
     }
 
-    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
-        _ = self.metrics.version_reads.fetch_add(1, Ordering::Relaxed);
-        let content = self.state.lock().await.read_file_record(id, record)?;
-        _ = self
-            .metrics
-            .bytes_read
-            .fetch_add(content.len() as u64, Ordering::Relaxed);
-        Ok(content)
-    }
-
     async fn open_file_version(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
     ) -> Result<Pin<Box<dyn crate::AsyncReadSeek>>> {
         _ = self.metrics.version_opens.fetch_add(1, Ordering::Relaxed);
         let content = self
@@ -357,7 +351,7 @@ impl PersistenceLayer for MemoryPersistence {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
         range: Range<u64>,
     ) -> Result<Bytes> {
         _ = self.metrics.range_reads.fetch_add(1, Ordering::Relaxed);
@@ -773,38 +767,22 @@ impl State {
         Ok(listed)
     }
 
-    /// The record a version number names; see
-    /// [`crate::persistence::select_version_record`].
-    fn version_record(&self, id: FileID, version: u64) -> Result<Option<&MemoryFileVersion>> {
-        let Some(versions) = self.file_versions.get(&id) else {
-            return Ok(None);
-        };
-        crate::persistence::select_version_record(
-            id,
-            version,
-            versions.iter().filter(|v| v.version == version),
-            |v| Some(v.blake3.as_str()),
+    /// The record `name` names; see [`RecordName`].
+    fn version_record(&self, id: FileID, name: RecordName) -> Option<&MemoryFileVersion> {
+        crate::persistence::select_record(
+            name,
+            self.file_versions
+                .get(&id)?
+                .iter()
+                .filter(|v| v.version == name.version),
+            |v| (v.timestamp, Some(v.blake3.as_str())),
         )
     }
 
-    fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
-        Ok(self.version_record(id, version)?.map(memory_version_info))
-    }
-
-    fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
-        let found = match &record.blake3 {
-            Some(hash) => self.file_versions.get(&id).and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|v| v.version == record.version && v.blake3 == *hash)
-            }),
-            None => self.version_record(id, record.version)?,
-        };
-        found.map(|v| v.content.clone()).ok_or_else(|| {
-            Error::NotFound(std::path::PathBuf::from(format!(
-                "Version {} of file {id} with content {:?} not found",
-                record.version, record.blake3
-            )))
+    fn file_version_info(&self, id: FileID, name: RecordName) -> Option<FileVersionInfo> {
+        self.version_record(id, name).map(|v| FileVersionInfo {
+            occurrence: name.occurrence,
+            ..memory_version_info(v)
         })
     }
 
@@ -838,13 +816,13 @@ impl State {
         Ok(result)
     }
 
-    async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, version: RecordName) -> Result<Vec<u8>> {
         if !self.file_versions.contains_key(&id) {
             return Err(Error::NotFound(std::path::PathBuf::from(format!(
                 "File {id} not found",
             ))));
         }
-        let file_version = self.version_record(id, version)?.ok_or_else(|| {
+        let file_version = self.version_record(id, version).ok_or_else(|| {
             Error::NotFound(std::path::PathBuf::from(format!(
                 "Version {version} of file {id} not found"
             )))
@@ -855,7 +833,7 @@ impl State {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
         range: Range<u64>,
     ) -> Result<Bytes> {
         if !self.file_versions.contains_key(&id) {
@@ -863,7 +841,7 @@ impl State {
                 "No versions found for file {id}"
             ))));
         }
-        let file_version = self.version_record(id, version)?.ok_or_else(|| {
+        let file_version = self.version_record(id, version).ok_or_else(|| {
             Error::NotFound(std::path::PathBuf::from(format!(
                 "Version {version} of file {id} not found"
             )))

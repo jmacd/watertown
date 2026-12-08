@@ -640,29 +640,15 @@ impl WD {
         }
     }
 
-    /// Read a specific version of a file:series at the specified path
+    /// Read one record of the file at the specified path
     pub async fn read_file_version<P: AsRef<Path>>(
         &self,
         path: P,
-        version: u64,
+        version: crate::RecordName,
     ) -> Result<Vec<u8>> {
         let (_, lookup) = self.resolve_path(path).await?;
         match lookup {
             Lookup::Found(node) => self.fs.read_file_version(node.id(), version).await,
-            Lookup::NotFound(full_path, _) => Err(Error::not_found(&full_path)),
-            Lookup::Empty(_) => Err(Error::empty_path()),
-        }
-    }
-
-    /// Read one record from the version listing of the file at `path`.
-    pub async fn read_file_record<P: AsRef<Path>>(
-        &self,
-        path: P,
-        record: &crate::FileVersionInfo,
-    ) -> Result<Vec<u8>> {
-        let (_, lookup) = self.resolve_path(path).await?;
-        match lookup {
-            Lookup::Found(node) => self.fs.read_file_record(node.id(), record).await,
             Lookup::NotFound(full_path, _) => Err(Error::not_found(&full_path)),
             Lookup::Empty(_) => Err(Error::empty_path()),
         }

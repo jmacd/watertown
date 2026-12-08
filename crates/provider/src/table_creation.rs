@@ -69,14 +69,14 @@ pub async fn pruned_version_urls(
     let mut urls: Vec<String> = versions
         .iter()
         .filter(|v| bounds.retains_version(v, v.recorded_contribution()))
-        .map(|v| crate::TinyFsPathBuilder::url_specific_version(&file_id, v.version))
+        .map(|v| crate::TinyFsPathBuilder::url_specific_version(&file_id, v.record_name()))
         .collect();
     if urls.is_empty()
         && let Some(newest) = versions.iter().max_by_key(|v| v.version)
     {
         urls.push(crate::TinyFsPathBuilder::url_specific_version(
             &file_id,
-            newest.version,
+            newest.record_name(),
         ));
     }
     Ok(if urls.is_empty() { None } else { Some(urls) })
@@ -116,7 +116,7 @@ async fn selected_versions(
     let mut selected: Vec<_> = selected
         .into_iter()
         .map(|version| SelectedVersion {
-            url: crate::TinyFsPathBuilder::url_specific_version(&file_id, version.version),
+            url: crate::TinyFsPathBuilder::url_specific_version(&file_id, version.record_name()),
             schema_fingerprint: version
                 .extended_metadata
                 .as_ref()

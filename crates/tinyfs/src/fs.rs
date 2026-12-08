@@ -184,17 +184,12 @@ impl FS {
 
     /// Read a specific version of a file
     /// @@@ BAD
-    pub(crate) async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
-        self.persistence.read_file_version(id, version).await
-    }
-
-    /// Read one record from a file's version listing.
-    pub(crate) async fn read_file_record(
+    pub(crate) async fn read_file_version(
         &self,
         id: FileID,
-        record: &FileVersionInfo,
+        record: crate::RecordName,
     ) -> Result<Vec<u8>> {
-        self.persistence.read_file_record(id, record).await
+        self.persistence.read_file_version(id, record).await
     }
 
     /// Create a dynamic directory node with factory type and configuration

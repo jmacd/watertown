@@ -46,7 +46,10 @@ async fn active_transaction_matches_tinyfs_persistence_contract() {
     provider::testing::assert_foundation_provider_closed(&context).await;
     let closed_error = context
         .persistence
-        .read_file_version(artifact.file_id, artifact.first_version)
+        .read_file_version(
+            artifact.file_id,
+            tinyfs::RecordName::first(artifact.first_version),
+        )
         .await
         .expect_err("a committed transaction context must be closed");
     assert!(

@@ -149,18 +149,14 @@ impl PersistenceLayer for OverlayPersistence {
         Ok(None)
     }
 
-    async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, version: crate::RecordName) -> Result<Vec<u8>> {
         self.inner.read_file_version(id, version).await
-    }
-
-    async fn read_file_record(&self, id: FileID, record: &FileVersionInfo) -> Result<Vec<u8>> {
-        self.inner.read_file_record(id, record).await
     }
 
     async fn open_file_version(
         &self,
         id: FileID,
-        version: u64,
+        version: crate::RecordName,
     ) -> Result<Pin<Box<dyn crate::AsyncReadSeek>>> {
         self.inner.open_file_version(id, version).await
     }
@@ -168,7 +164,7 @@ impl PersistenceLayer for OverlayPersistence {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: crate::RecordName,
         range: Range<u64>,
     ) -> Result<Bytes> {
         self.inner.read_file_version_range(id, version, range).await

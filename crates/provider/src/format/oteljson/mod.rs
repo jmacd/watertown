@@ -263,7 +263,7 @@ fn version_reader(
     let path = url.path().to_owned();
     let chunks = async_stream::stream! {
         for record in records {
-            yield root.read_file_record(&path, &record).await
+            yield root.read_file_version(&path, record.record_name()).await
                 .map(bytes::Bytes::from).map_err(std::io::Error::other);
         }
     };

@@ -251,7 +251,7 @@ async fn version_metadata_excludes_payload_and_preserves_live_membership() {
         );
     }
     let exact = state
-        .file_version_info(id, 4)
+        .file_version_info(id, RecordName::first(4))
         .await
         .expect("superseded exact version")
         .unwrap();
@@ -273,7 +273,7 @@ async fn version_metadata_excludes_payload_and_preserves_live_membership() {
     );
     assert!(
         state
-            .file_version_info(id, 999)
+            .file_version_info(id, RecordName::first(999))
             .await
             .expect("missing version")
             .is_none()
@@ -294,7 +294,7 @@ async fn version_metadata_excludes_payload_and_preserves_live_membership() {
     scans.lock().expect("scans").clear();
     assert_eq!(
         state
-            .file_version_info(id, 17)
+            .file_version_info(id, RecordName::first(17))
             .await
             .expect("pending version")
             .unwrap()
@@ -324,7 +324,7 @@ async fn version_metadata_handles_legacy_sizes_and_rejects_invalid_sizes() {
     let scans = record_scans(&state).await;
     assert_eq!(
         state
-            .file_version_info(id, 1)
+            .file_version_info(id, RecordName::first(1))
             .await
             .expect("legacy")
             .unwrap()
@@ -334,7 +334,7 @@ async fn version_metadata_handles_legacy_sizes_and_rejects_invalid_sizes() {
     scans.lock().expect("scans").clear();
     assert_eq!(
         state
-            .file_version_info(id, 2)
+            .file_version_info(id, RecordName::first(2))
             .await
             .expect("large")
             .unwrap()
@@ -350,7 +350,7 @@ async fn version_metadata_handles_legacy_sizes_and_rejects_invalid_sizes() {
     );
     assert!(
         state
-            .file_version_info(id, 3)
+            .file_version_info(id, RecordName::first(3))
             .await
             .expect_err("negative size")
             .to_string()
@@ -358,7 +358,7 @@ async fn version_metadata_handles_legacy_sizes_and_rejects_invalid_sizes() {
     );
     assert!(
         state
-            .file_version_info(id, 4)
+            .file_version_info(id, RecordName::first(4))
             .await
             .expect_err("missing size and content")
             .to_string()
@@ -384,7 +384,10 @@ async fn object_store_version_reads_resolve_record_once() {
     let state = tx.state().expect("state");
     let scans = record_scans(&state).await;
     let store = provider::TinyFsObjectStore::new(state.clone());
-    let path = Path::from(provider::TinyFsPathBuilder::specific_version(&id, 16));
+    let path = Path::from(provider::TinyFsPathBuilder::specific_version(
+        &id,
+        RecordName::first(16),
+    ));
     for (range, expected) in [
         (GetRange::Bounded(10..27), 10..27),
         (GetRange::Offset(4080), 4080..4096),
@@ -471,7 +474,10 @@ async fn object_store_version_reads_resolve_record_once() {
     let pending = OplogEntry::new_small_file(id, 1, 17, pending_content.to_vec(), 3);
     state.inner.lock().await.records.extend([pending, foreign]);
     scans.lock().expect("scans").clear();
-    let pending_path = Path::from(provider::TinyFsPathBuilder::specific_version(&id, 17));
+    let pending_path = Path::from(provider::TinyFsPathBuilder::specific_version(
+        &id,
+        RecordName::first(17),
+    ));
     assert_eq!(
         store
             .get_range(&pending_path, 3..10)
@@ -485,7 +491,10 @@ async fn object_store_version_reads_resolve_record_once() {
         "pending content must not query committed rows"
     );
 
-    let missing = Path::from(provider::TinyFsPathBuilder::specific_version(&id, 999));
+    let missing = Path::from(provider::TinyFsPathBuilder::specific_version(
+        &id,
+        RecordName::first(999),
+    ));
     assert!(matches!(
         store.get_range(&missing, 0..1).await,
         Err(object_store::Error::NotFound { .. })
@@ -517,7 +526,10 @@ async fn object_store_metadata_checks_precede_content_access() {
     let state = tx.state().expect("state");
     let scans = record_scans(&state).await;
     let store = provider::TinyFsObjectStore::new(state);
-    let path = Path::from(provider::TinyFsPathBuilder::specific_version(&id, 1));
+    let path = Path::from(provider::TinyFsPathBuilder::specific_version(
+        &id,
+        RecordName::first(1),
+    ));
     let head = store
         .get_opts(
             &path,
@@ -608,7 +620,10 @@ async fn object_store_large_ranges_reuse_resolved_record() {
     let version = state.list_file_versions(id).await.expect("versions")[0].version;
     let scans = record_scans(&state).await;
     let store = provider::TinyFsObjectStore::new(state);
-    let path = Path::from(provider::TinyFsPathBuilder::specific_version(&id, version));
+    let path = Path::from(provider::TinyFsPathBuilder::specific_version(
+        &id,
+        RecordName::first(version),
+    ));
     let middle = (content.len() / 2) as u64;
     assert_eq!(
         store
@@ -634,7 +649,7 @@ async fn resolved_versions_preserve_wrapper_and_transaction_contracts() {
     let scans = record_scans(&state).await;
     let cached = tinyfs::CachingPersistence::new(state.clone());
     let resolved = cached
-        .resolve_file_version(id, 1)
+        .resolve_file_version(id, RecordName::first(1))
         .await
         .expect("resolve through wrapper")
         .unwrap();
@@ -654,12 +669,12 @@ async fn resolved_versions_preserve_wrapper_and_transaction_contracts() {
     );
 
     let ranged = state
-        .resolve_file_version(id, 1)
+        .resolve_file_version(id, RecordName::first(1))
         .await
         .expect("resolve range")
         .unwrap();
     let streamed = cached
-        .resolve_file_version(id, 1)
+        .resolve_file_version(id, RecordName::first(1))
         .await
         .expect("resolve stream")
         .unwrap();

@@ -204,14 +204,14 @@ async fn test_read_file_version_range() {
 
     assert_eq!(
         persistence
-            .read_file_version_range(id, 1, 7..12)
+            .read_file_version_range(id, crate::RecordName::first(1), 7..12)
             .await
             .unwrap(),
         b"World".as_slice()
     );
     assert_eq!(
         persistence
-            .read_file_version_range(id, 1, 7..100)
+            .read_file_version_range(id, crate::RecordName::first(1), 7..100)
             .await
             .unwrap(),
         b"World!".as_slice()

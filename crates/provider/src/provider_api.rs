@@ -782,7 +782,7 @@ impl Provider {
                 // Read this listed record's raw bytes
                 let bytes = self
                     .version_persistence()
-                    .read_file_record(file_id, version)
+                    .read_file_version(file_id, version.record_name())
                     .await
                     .map_err(|e| {
                         Error::InvalidUrl(format!(
@@ -1690,7 +1690,7 @@ mod tests {
             assert_eq!(
                 context
                     .persistence
-                    .read_file_version(id, old_version.version)
+                    .read_file_version(id, old_version.record_name())
                     .await
                     .unwrap(),
                 old

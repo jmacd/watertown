@@ -29,6 +29,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use tinyfs::RecordName;
 use tinyfs::ResultExt;
 use tinyfs::{
     EntryType, FS, FileID, FileVersionInfo, Node, NodeMetadata, NodeType, Result as TinyFSResult,
@@ -2356,30 +2357,21 @@ impl PersistenceLayer for State {
     async fn file_version_info(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
     ) -> TinyFSResult<Option<FileVersionInfo>> {
         self.coherence.ensure_open()?;
         self.inner.lock().await.file_version_info(id, version).await
     }
 
-    async fn read_file_version(&self, id: FileID, version: u64) -> TinyFSResult<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, version: RecordName) -> TinyFSResult<Vec<u8>> {
         self.coherence.ensure_open()?;
         self.inner.lock().await.read_file_version(id, version).await
-    }
-
-    async fn read_file_record(
-        &self,
-        id: FileID,
-        record: &FileVersionInfo,
-    ) -> TinyFSResult<Vec<u8>> {
-        self.coherence.ensure_open()?;
-        self.inner.lock().await.read_file_record(id, record).await
     }
 
     async fn resolve_file_version(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
     ) -> TinyFSResult<Option<Box<dyn tinyfs::ResolvedFileVersion + '_>>> {
         self.coherence.ensure_open()?;
         let record = match self
@@ -2393,7 +2385,10 @@ impl PersistenceLayer for State {
             Err(tinyfs::Error::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let info = file_version_info_from_metadata(id, VersionMetadata::from(&record))?;
+        let info = FileVersionInfo {
+            occurrence: version.occurrence,
+            ..file_version_info_from_metadata(id, VersionMetadata::from(&record))?
+        };
         Ok(Some(Box::new(ResolvedVersion {
             state: self.clone(),
             record,
@@ -2404,7 +2399,7 @@ impl PersistenceLayer for State {
     async fn open_file_version(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
     ) -> TinyFSResult<Pin<Box<dyn tinyfs::AsyncReadSeek>>> {
         self.coherence.ensure_open()?;
         self.inner.lock().await.open_file_version(id, version).await
@@ -2413,7 +2408,7 @@ impl PersistenceLayer for State {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
         range: Range<u64>,
     ) -> TinyFSResult<Bytes> {
         self.coherence.ensure_open()?;
@@ -5131,34 +5126,24 @@ impl InnerState {
     async fn file_version_info(
         &self,
         id: FileID,
-        version: u64,
+        name: RecordName,
     ) -> TinyFSResult<Option<FileVersionInfo>> {
-        let pond_id = id.pond_id().to_string();
-        let pending = tinyfs::persistence::select_version_record(
-            id,
-            version,
-            self.records.iter().filter(|record| {
-                record.part_id == id.part_id()
-                    && record.node_id == id.node_id()
-                    && record.pond_id == pond_id
-                    && record.version == version as i64
-            }),
-            |record| record.blake3.as_deref(),
-        )?;
-        let record = match pending {
-            Some(record) => Some(VersionMetadata::from(record)),
-            None => tinyfs::persistence::select_version_record(
-                id,
-                version,
-                self.query_committed_version_metadata(id, Some(version))
-                    .await?,
-                |record| record.blake3.as_deref(),
-            )?,
+        let mut candidates = self
+            .query_committed_version_metadata(id, Some(name.version))
+            .await?;
+        candidates.extend(
+            self.pending_records_with_number(id, name.version)
+                .map(VersionMetadata::from),
+        );
+        let Some(record) = tinyfs::persistence::select_record(name, candidates, |record| {
+            (record.timestamp, record.blake3.as_deref())
+        }) else {
+            return Ok(None);
         };
-        match record {
-            Some(record) => self.resolve_version_info(id, record).await.map(Some),
-            None => Ok(None),
-        }
+        Ok(Some(FileVersionInfo {
+            occurrence: name.occurrence,
+            ..self.resolve_version_info(id, record).await?
+        }))
     }
 
     async fn query_committed_version_metadata(
@@ -5190,70 +5175,66 @@ impl InnerState {
                 );
             }
             let full = self
-                .load_file_version_record(id, record.version as u64)
-                .await?;
+                .records_with_number(id, record.version as u64)
+                .await?
+                .into_iter()
+                .find(|full| full.timestamp == record.timestamp && full.blake3 == record.blake3)
+                .ok_or_else(|| {
+                    tinyfs::Error::NotFound(PathBuf::from(format!(
+                        "Version {} of file {id} at {} not found",
+                        record.version, record.timestamp
+                    )))
+                })?;
             record.size = full.content.as_ref().map(|content| content.len() as i64);
         }
         file_version_info_from_metadata(id, record)
     }
 
-    /// The record a version number names. This transaction's records shadow
-    /// committed ones; among either, see [`tinyfs::persistence::select_version_record`].
-    async fn load_file_version_record(&self, id: FileID, version: u64) -> TinyFSResult<OplogEntry> {
+    fn pending_records_with_number(
+        &self,
+        id: FileID,
+        version: u64,
+    ) -> impl Iterator<Item = &OplogEntry> {
         let pond_id = id.pond_id().to_string();
-        if let Some(record) = tinyfs::persistence::select_version_record(
-            id,
-            version,
-            self.records.iter().filter(|record| {
-                record.part_id == id.part_id()
-                    && record.node_id == id.node_id()
-                    && record.pond_id == pond_id
-                    && record.version == version as i64
-            }),
-            |record| record.blake3.as_deref(),
-        )? {
-            return Ok(record.clone());
-        }
+        self.records.iter().filter(move |record| {
+            record.part_id == id.part_id()
+                && record.node_id == id.node_id()
+                && record.pond_id == pond_id
+                && record.version == version as i64
+        })
+    }
 
-        // Every committed record carrying this number, so that a repeated
-        // number is detected rather than resolved arbitrarily.
-        let sql = format!(
-            "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}' AND version = {}",
-            id.pond_id(),
-            id.part_id(),
-            id.node_id(),
-            version
-        );
+    /// Every record of a file, committed or pending in this transaction,
+    /// that carries a version number. A listing ranks the same set.
+    async fn records_with_number(&self, id: FileID, version: u64) -> TinyFSResult<Vec<OplogEntry>> {
+        let mut records: Vec<OplogEntry> = self
+            .query_oplog_rows(&format!(
+                "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
+                 AND node_id = '{}' AND version = {version}",
+                id.pond_id(),
+                id.part_id(),
+                id.node_id()
+            ))
+            .await
+            .map_err(error_utils::to_tinyfs_error)?;
+        records.extend(self.pending_records_with_number(id, version).cloned());
+        Ok(records)
+    }
 
-        let records = match self.session_context.sql(&sql).await {
-            Ok(df) => match df.collect().await {
-                Ok(batches) => {
-                    let mut records = Vec::new();
-                    for batch in batches {
-                        let batch_records: Vec<OplogEntry> = serde_arrow::from_record_batch(&batch)
-                            .map_other_context("Failed to deserialize record")?;
-                        records.extend(batch_records);
-                    }
-                    records
-                }
-                Err(e) => {
-                    return Err(tinyfs::Error::Other(format!(
-                        "Query execution failed: {}",
-                        e
-                    )));
-                }
-            },
-            Err(e) => {
-                return Err(tinyfs::Error::Other(format!("SQL parse failed: {}", e)));
-            }
-        };
-
-        tinyfs::persistence::select_version_record(id, version, records, |record| {
-            record.blake3.as_deref()
-        })?
+    /// The record `name` names; see [`RecordName`].
+    async fn load_file_version_record(
+        &self,
+        id: FileID,
+        name: RecordName,
+    ) -> TinyFSResult<OplogEntry> {
+        tinyfs::persistence::select_record(
+            name,
+            self.records_with_number(id, name.version).await?,
+            |record| (record.timestamp, record.blake3.as_deref()),
+        )
         .ok_or_else(|| {
             tinyfs::Error::NotFound(PathBuf::from(format!(
-                "Version {version} of file {id} not found",
+                "Version {name} of file {id} not found",
             )))
         })
     }
@@ -5295,73 +5276,10 @@ impl InnerState {
     async fn open_file_version(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
     ) -> TinyFSResult<Pin<Box<dyn tinyfs::AsyncReadSeek>>> {
         let target_record = self.load_file_version_record(id, version).await?;
         self.open_file_record(target_record).await
-    }
-
-    /// The record a version listing entry names: its version number and
-    /// content hash. Records sharing both hold identical bytes. This
-    /// transaction's records shadow committed ones.
-    async fn load_file_record(
-        &self,
-        id: FileID,
-        record: &FileVersionInfo,
-    ) -> TinyFSResult<OplogEntry> {
-        let Some(hash) = record.blake3.as_deref() else {
-            return self.load_file_version_record(id, record.version).await;
-        };
-        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(tinyfs::Error::Other(format!(
-                "file {id} version {}: invalid content hash {hash:?}",
-                record.version
-            )));
-        }
-        let pond_id = id.pond_id().to_string();
-        if let Some(pending) = self.records.iter().find(|r| {
-            r.part_id == id.part_id()
-                && r.node_id == id.node_id()
-                && r.pond_id == pond_id
-                && r.version == record.version as i64
-                && r.blake3.as_deref() == Some(hash)
-        }) {
-            return Ok(pending.clone());
-        }
-        let records: Vec<OplogEntry> = self
-            .query_oplog_rows(&format!(
-                "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
-                 AND node_id = '{}' AND version = {} AND blake3 = '{hash}' LIMIT 1",
-                id.pond_id(),
-                id.part_id(),
-                id.node_id(),
-                record.version
-            ))
-            .await
-            .map_err(error_utils::to_tinyfs_error)?;
-        records.into_iter().next().ok_or_else(|| {
-            tinyfs::Error::NotFound(PathBuf::from(format!(
-                "Version {} of file {id} with content {hash} not found",
-                record.version
-            )))
-        })
-    }
-
-    async fn read_file_record(
-        &self,
-        id: FileID,
-        record: &FileVersionInfo,
-    ) -> TinyFSResult<Vec<u8>> {
-        use tokio::io::AsyncReadExt;
-
-        let target = self.load_file_record(id, record).await?;
-        let mut reader = self.open_file_record(target).await?;
-        let mut content = Vec::new();
-        let _ = reader
-            .read_to_end(&mut content)
-            .await
-            .map_other_context("Failed to read file record")?;
-        Ok(content)
     }
 
     async fn open_file_record(
@@ -5379,7 +5297,7 @@ impl InnerState {
         }
     }
 
-    async fn read_file_version(&self, id: FileID, version: u64) -> TinyFSResult<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, version: RecordName) -> TinyFSResult<Vec<u8>> {
         use tokio::io::AsyncReadExt;
 
         let mut reader = self.open_file_version(id, version).await?;
@@ -5394,7 +5312,7 @@ impl InnerState {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: RecordName,
         range: Range<u64>,
     ) -> TinyFSResult<Bytes> {
         let target_record = self.load_file_version_record(id, version).await?;

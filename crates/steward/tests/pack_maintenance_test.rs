@@ -1403,7 +1403,7 @@ async fn maintained_table_pack_reconstructs_through_fetch_object_graph_and_rebui
     );
     for ((ts, label), info) in versions.iter().zip(rebuilt_versions.iter()) {
         let raw = root
-            .read_file_version("/data/production.table", info.version)
+            .read_file_version("/data/production.table", info.record_name())
             .await
             .unwrap_or_else(|e| panic!("read rebuilt table series version {}: {e}", info.version));
         let batch = decode_parquet_rows(&raw);

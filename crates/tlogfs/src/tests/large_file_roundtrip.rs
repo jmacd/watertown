@@ -189,7 +189,7 @@ async fn test_large_file_version_range() -> Result<(), Box<dyn std::error::Error
     let middle = (content_size / 2) as u64;
     let middle_range = middle..middle + 257;
     let middle_bytes = state
-        .read_file_version_range(id, version, middle_range.clone())
+        .read_file_version_range(id, tinyfs::RecordName::first(version), middle_range.clone())
         .await?;
     assert_eq!(
         middle_bytes.as_ref(),
@@ -198,7 +198,11 @@ async fn test_large_file_version_range() -> Result<(), Box<dyn std::error::Error
 
     let tail_start = content_size as u64 - 97;
     let tail = state
-        .read_file_version_range(id, version, tail_start..content_size as u64 + 1000)
+        .read_file_version_range(
+            id,
+            tinyfs::RecordName::first(version),
+            tail_start..content_size as u64 + 1000,
+        )
         .await?;
     assert_eq!(tail.as_ref(), &original_content[tail_start as usize..]);
 

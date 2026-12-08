@@ -208,7 +208,7 @@ async fn apply_column_rename_transform(
     let config_bytes = context
         .context
         .persistence
-        .read_file_version(context.file_id, 1)
+        .read_file_version(context.file_id, tinyfs::RecordName::first(1))
         .await?;
 
     // Parse config

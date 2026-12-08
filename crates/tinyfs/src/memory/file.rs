@@ -81,7 +81,7 @@ impl File for MemoryFile {
             for version_info in &versions {
                 let content = self
                     .persistence
-                    .read_file_version(self.id, version_info.version)
+                    .read_file_version(self.id, version_info.record_name())
                     .await?;
                 chunks.push(content);
             }
@@ -126,7 +126,7 @@ impl File for MemoryFile {
 
             let content = self
                 .persistence
-                .read_file_version(self.id, latest_version.version)
+                .read_file_version(self.id, latest_version.record_name())
                 .await?;
 
             // Validate using VersionOutboard (bao-tree) and blake3 hash
