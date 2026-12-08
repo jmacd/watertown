@@ -159,6 +159,7 @@ pub(crate) struct WriterHead {
 struct MetadataCandidate {
     version: i64,
     timestamp: i64,
+    blake3: Option<String>,
     size: Option<i64>,
     collapsed_from: Option<i64>,
     collapsed_through: Option<i64>,
@@ -168,6 +169,9 @@ struct MetadataCandidate {
 
 impl MetadataCandidate {
     fn live_content(rows: &[Self]) -> impl DoubleEndedIterator<Item = &Self> {
+        // Rows sharing a version number take their record-name rank order.
+        let mut rows: Vec<&Self> = rows.iter().collect();
+        tinyfs::persistence::rank_records(&mut rows, |row| (row.timestamp, row.blake3.as_deref()));
         let ranges: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -183,7 +187,7 @@ impl MetadataCandidate {
             .collect();
         crate::schema::live_series_indices(&ranges)
             .into_iter()
-            .map(move |index| &rows[index])
+            .map(move |index| rows[index])
             .filter(|row| row.size.unwrap_or(0) > 0)
     }
 
@@ -4844,7 +4848,7 @@ impl InnerState {
         let limit = if byte_series { "" } else { " LIMIT 1" };
         let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
-                "SELECT version, timestamp, size, collapsed_from, collapsed_through \
+                "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
                  FROM delta_table WHERE {predicate} ORDER BY version DESC, timestamp DESC{limit}"
             ))
             .await
@@ -4861,6 +4865,7 @@ impl InnerState {
                 .map(|(index, record)| MetadataCandidate {
                     version: record.version,
                     timestamp: record.timestamp,
+                    blake3: record.blake3.clone(),
                     size: record.size,
                     collapsed_from: record.collapsed_from,
                     collapsed_through: record.collapsed_through,

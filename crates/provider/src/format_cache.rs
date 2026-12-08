@@ -173,14 +173,15 @@ pub fn version_max_event_time(v: &FileVersionInfo) -> Option<i64> {
     v.event_times().1
 }
 
-pub(crate) fn otel_chunk_order(v: &FileVersionInfo) -> i64 {
-    if let Some(md) = v.extended_metadata.as_ref()
-        && md.collapsed_through.is_some()
-    {
-        md.collapsed_from.unwrap_or(0)
-    } else {
-        v.version as i64
-    }
+/// A record's position in its series' byte stream: the first version a
+/// merged row covers, else its version, then its rank among records sharing
+/// that number, as the series reader orders them.
+pub(crate) fn byte_stream_order(v: &FileVersionInfo) -> (i64, u32) {
+    let start = match v.extended_metadata.as_ref() {
+        Some(md) if md.collapsed_through.is_some() => md.collapsed_from.unwrap_or(0),
+        _ => v.version as i64,
+    };
+    (start, v.occurrence)
 }
 
 /// Build a table over only the cached version Parquets retained by
@@ -253,7 +254,7 @@ impl FormatCachedSet {
         let set = node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
             let retained = rule.retains(bounds, v);
             if retained && self.otel {
-                order.push(otel_chunk_order(v));
+                order.push(byte_stream_order(v));
             }
             retained
         });

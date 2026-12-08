@@ -339,7 +339,7 @@ pub(crate) async fn bounded_series_batch(
     legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
-    versions.sort_by_key(crate::format_cache::otel_chunk_order);
+    versions.sort_by_key(crate::format_cache::byte_stream_order);
     let mut retained = Vec::new();
     let mut unindexed = Vec::new();
     let mut need_legacy_schema = false;
