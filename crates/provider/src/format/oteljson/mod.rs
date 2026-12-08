@@ -459,6 +459,12 @@ impl FormatProvider for OtelJsonProvider {
         Some(ROW_RECIPE)
     }
 
+    fn chunk_rows(&self) -> crate::format::ChunkRows {
+        crate::format::ChunkRows::PivotByTimestamp {
+            schema: create_arrow_schema,
+        }
+    }
+
     fn event_time_axis(
         &self,
         attributes: &tinyfs::LogicalAttributes,

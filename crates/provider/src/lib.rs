@@ -34,7 +34,7 @@ pub use datafusion_functions::{counter_delta_udwf, register_datafusion_functions
 pub use error::{Error, Result};
 pub use factory::dynamic_dir::{DynamicDirConfig, DynamicDirDirectory, DynamicDirEntry};
 pub use factory::sql_derived::SqlDerivedConfig;
-pub use format::FormatProvider;
+pub use format::{ChunkRows, FormatProvider};
 pub use format_registry::{FORMAT_PROVIDERS, FormatProviderEntry, FormatRegistry};
 pub use provider_api::Provider;
 pub use registry::{

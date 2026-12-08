@@ -35,6 +35,18 @@ pub struct EventTimeAxis {
     pub encoding: Option<query_foundation::sql::EventTimeEncoding>,
 }
 
+/// How the rows of a file's cached chunks (one per live record) combine.
+#[derive(Clone, Copy, Debug)]
+pub enum ChunkRows {
+    /// Each chunk's rows are rows of the file.
+    Concatenate,
+    /// The file's rows pivot by a `timestamp` column (nanoseconds): chunks of
+    /// one file that observe the same timestamp merge into one row, in which
+    /// each Float64 value column takes its last non-null value in byte-stream
+    /// order. `schema` builds the scan schema from sorted value column names.
+    PivotByTimestamp { schema: fn(&[String]) -> SchemaRef },
+}
+
 /// Format provider trait - converts file data to Arrow RecordBatches
 ///
 /// Providers may decode incrementally or buffer their input for parsing.
@@ -55,6 +67,11 @@ pub trait FormatProvider: Send + Sync {
     /// The default takes storage's recorded event-time bounds. A format whose
     /// recorded bounds index something other than its rows overrides this.
     /// Generic code asks through [`crate::contribution::ContributionRule`].
+    /// How the rows of one file's cached chunks combine in a scan.
+    fn chunk_rows(&self) -> ChunkRows {
+        ChunkRows::Concatenate
+    }
+
     /// Names this format's row semantics in the identity of derived results,
     /// so a change in how rows are decoded invalidates them. Formats whose
     /// rows are their decoded records return `None`.

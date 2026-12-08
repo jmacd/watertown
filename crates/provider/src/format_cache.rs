@@ -13,10 +13,12 @@
 //!   so there is nothing to invalidate.
 //! - Incremental: only uncached versions are parsed; cached versions are free.
 //! - Throwaway: `rm -rf {POND}/cache/` is always safe.
-//! - Scans selected Parquets directly. Where chunks of one OTLP file observe
-//!   the same timestamp, their rows merge into one, as the byte stream's pivot
-//!   does. Footer statistics and the timestamp column locate those rows, and
-//!   the scan keeps a constant number of partitions however many chunks exist.
+//! - Scans selected Parquets directly. For a format whose rows pivot by
+//!   timestamp ([`crate::format::ChunkRows::PivotByTimestamp`], such as OTLP),
+//!   chunks of one file that observe the same timestamp merge into one row, as
+//!   the byte stream's pivot does. Footer statistics and the timestamp column
+//!   locate those rows, and the scan keeps a constant number of partitions
+//!   however many chunks exist.
 
 use crate::contribution::ContributionRule;
 use arrow::array::{Array, ArrayRef, Float64Array, TimestampNanosecondArray};
@@ -212,13 +214,13 @@ pub async fn listing_table_from_cache_bounded(
     set.table_provider(ctx).await
 }
 
-/// A format scan over explicit sidecars. Rows concatenate, except that the
-/// rows of one OTLP file's chunks at a shared timestamp merge into one row.
+/// A format scan over explicit sidecars, combining each file's chunk rows as
+/// its format declares.
 #[derive(Debug, Clone)]
 pub struct FormatCachedSet {
     sidecars: CachedSet,
-    otel: bool,
-    /// The sidecars of each OTLP file with several retained chunks, in
+    rows: crate::format::ChunkRows,
+    /// The sidecars of each pivoting file with several retained chunks, in
     /// byte-stream order.
     chunked_files: Vec<Vec<usize>>,
 }
@@ -227,8 +229,16 @@ impl FormatCachedSet {
     fn new(scheme: &str) -> Self {
         Self {
             sidecars: CachedSet::empty(),
-            otel: scheme == "oteljson",
+            rows: crate::FormatRegistry::get_provider(scheme)
+                .map_or(crate::format::ChunkRows::Concatenate, |f| f.chunk_rows()),
             chunked_files: Vec::new(),
+        }
+    }
+
+    fn pivot_schema(&self) -> Option<fn(&[String]) -> SchemaRef> {
+        match self.rows {
+            crate::format::ChunkRows::PivotByTimestamp { schema } => Some(schema),
+            crate::format::ChunkRows::Concatenate => None,
         }
     }
 
@@ -241,11 +251,14 @@ impl FormatCachedSet {
         bounds: &tinyfs::SeriesReadBounds,
     ) {
         let live = sidecar_versions(scheme, node_id, versions);
-        if !versions.is_empty() && live.is_empty() {
-            // Every input was proven empty by OTLP, not merely pruned by bounds.
-            self.sidecars.extend(CachedSet::empty_with_schema(
-                crate::format::oteljson::create_arrow_schema(&[]),
-            ));
+        if !versions.is_empty()
+            && live.is_empty()
+            && let Some(schema) = self.pivot_schema()
+        {
+            // Every input was proven empty by its format, not merely pruned
+            // by bounds; the pivot has a timestamp and no value columns.
+            self.sidecars
+                .extend(CachedSet::empty_with_schema(schema(&[])));
             return;
         }
         let offset = self.files().len();
@@ -253,7 +266,7 @@ impl FormatCachedSet {
         let rule = ContributionRule::for_scheme(scheme);
         let set = node_sidecars(cache_dir, scheme, node_id).cached_set(&live, |v| {
             let retained = rule.retains(bounds, v);
-            if retained && self.otel {
+            if retained && self.pivot_schema().is_some() {
                 order.push(byte_stream_order(v));
             }
             retained
@@ -287,12 +300,12 @@ impl FormatCachedSet {
         use datafusion::prelude::{col, lit};
         use datafusion::scalar::ScalarValue;
 
-        if !self.otel {
+        let Some(pivot_schema) = self.pivot_schema() else {
             return self.sidecars.table_provider().await;
-        }
+        };
         if let Some(path) = self.missing().first() {
             return Err(crate::Error::Arrow(format!(
-                "Missing OTLP sidecar '{}'",
+                "Missing sidecar '{}'",
                 path.display()
             )));
         }
@@ -304,7 +317,7 @@ impl FormatCachedSet {
             .map(|f| f.name().clone())
             .collect();
         metrics.sort_unstable();
-        let schema = crate::format::oteljson::create_arrow_schema(&metrics);
+        let schema = pivot_schema(&metrics);
         let all = 0..self.files().len();
         let shared = self.shared_observations().await?;
         if shared.times.is_empty() {
@@ -335,7 +348,7 @@ impl FormatCachedSet {
         Ok(rows.into_view())
     }
 
-    /// The timestamps that two chunks of one OTLP file both observe, and the
+    /// The timestamps that two chunks of one pivoting file both observe, and the
     /// sidecars with a row at any of them.
     ///
     /// Footer statistics give each chunk's time range. Only the timestamp
@@ -390,7 +403,7 @@ impl FormatCachedSet {
         Ok(shared)
     }
 
-    /// One row per OTLP file and shared timestamp, holding each metric's last
+    /// One row per pivoting file and shared timestamp, holding each column's last
     /// non-null value in byte-stream order, as the byte stream's pivot does.
     ///
     /// A sidecar holding a shared timestamp of another file contributes its
@@ -458,7 +471,7 @@ impl FormatCachedSet {
     }
 }
 
-/// Concurrent reads of one OTLP file's sidecars.
+/// Concurrent reads of one file's sidecars.
 const SIDECAR_READS: usize = 16;
 
 #[derive(Default)]
@@ -469,7 +482,7 @@ struct SharedObservations {
 
 fn sidecar_error(path: &Path, error: impl std::fmt::Display) -> crate::Error {
     crate::Error::Arrow(format!(
-        "Failed to read OTLP sidecar '{}': {error}",
+        "Failed to read sidecar '{}': {error}",
         path.display()
     ))
 }
