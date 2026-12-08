@@ -64,29 +64,29 @@ Generic provider code decides, version by version, what an input contributes: sk
 **Cost in #232:** the key-order, pivot-sum, captured-membership, and record-substitution findings were each one site disagreeing with another. **Resolved by:** Steps 3 and 5.
 
 `provider_api.rs`
-- [ ] [`create_cached_table_from_url`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L498), decision at L510
-- [ ] [`cache_listed_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L744), decisions at L757 and L769; reads by version number at L793
-- [ ] [`create_provider_for_nodes_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L879), decision at L918
-- [ ] [`event_time_axis_for_url`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L983), decision at L1038
-- [ ] [`query_lineage_for_nodes`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1193), decisions at L1260–1275
+- [x] [`create_cached_table_from_url`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L498), decision at L510
+- [x] [`cache_listed_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L744), decisions at L757 and L769; reads by version number at L793
+- [x] [`create_provider_for_nodes_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L879), decision at L918
+- [x] [`event_time_axis_for_url`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L983), decision at L1038
+- [x] [`query_lineage_for_nodes`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1193), decisions at L1260–1275
 - [ ] helper [`retain_file_query_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1306), which predates #232 (jmacd/watertown#221)
 
 `format_cache.rs`
-- [ ] [`sidecar_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L69), decision at L78
-- [ ] [`listing_table_from_cache_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L216), decisions at L259 and L277–278
-- [ ] helpers [`version_event_time_range`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L173), [`retains_otel_chunk`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L190), and [`requires_series_reader`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L330)
+- [x] [`sidecar_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L69), decision at L78
+- [x] [`listing_table_from_cache_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L216), decisions at L259 and L277–278
+- [x] helpers [`version_event_time_range`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L173), [`retains_otel_chunk`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L190), and [`requires_series_reader`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L330)
 
 `factory/temporal_reduce/mod.rs`
 - [ ] [`captured_sites`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L405); L462 skips entry types outside an allow list and records nothing about the skip
-- [ ] [`try_partial_aggregate_provider`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L1173), decision at L1425
-- [ ] [`discover_sources`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L2467), decisions at L2490 and L2516
-- [ ] [`schema_representative`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L4172), decision at L4193
-- [ ] [`source_range`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L4206), decision at L4210
+- [x] [`try_partial_aggregate_provider`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L1173), decision at L1425
+- [x] [`discover_sources`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L2467), decisions at L2490 and L2516
+- [x] [`schema_representative`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L4172), decision at L4193
+- [x] [`source_range`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L4206), decision at L4210
 
 Elsewhere
-- [ ] [`build_format_provider_table`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L991) in `factory/sql_derived/mod.rs`, decision at L1067
-- [ ] [`open_pond_url_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/lib.rs#L518) in `lib.rs`, decision at L537
-- [ ] [`bounded_series_batch`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L418) in `format/oteljson/mod.rs`, decisions at L425–459; this logic belongs to the format and moves behind the hook in Step 3
+- [x] [`build_format_provider_table`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/sql_derived/mod.rs#L991) in `factory/sql_derived/mod.rs`, decision at L1067
+- [x] [`open_pond_url_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/lib.rs#L518) in `lib.rs`, decision at L537
+- [x] [`bounded_series_batch`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format/oteljson/mod.rs#L418) in `format/oteljson/mod.rs`, decisions at L425–459; this logic belongs to the format and moves behind the hook in Step 3
 
 ### D2. Format knowledge in generic code
 
@@ -277,9 +277,13 @@ One module owns every metadata key and attribute: the event-time range, logical 
 
 Add a `FormatProvider` method that maps typed version metadata to `Empty`, `Range(start, end)`, or `Unknown`, with `Unknown` (full read) as the default. One generic function combines that answer with the query's time range, and every D1 site calls it. OTLP's proofs move behind the hook. **Done when:** production `oteljson::` calls and `"oteljson"` scheme comparisons appear only under `format/` and in the format registry, and the D1 checklist is empty.
 
+**Status (branch `jmacd/working-agreements`):** done except two D1 items left to Step 5 (`retain_file_query_versions` and the `captured_sites` allow list). `FormatProvider::contribution` returns `tinyfs::version_metadata::Contribution`, which is `Empty` or `Rows { min_event_time, max_event_time }` with optional bounds; the default is the version's recorded bounds rather than `Unknown`, so native and jsonlogs reads keep their pruning and single recorded bounds. `provider::contribution::ContributionRule` and `SeriesReadBounds::retains_version` are the generic owners. The recipe salt, chunk-row merge and bounded reader are also format hooks (`row_recipe`, `chunk_rows`, `read_bounded_series`), and `SchemeRegistry` owns the builtin scheme list.
+
 ### Step 4: Record identity in reads
 
 Give each live record an identity (for example, its version number plus a record ordinal or content hash) and add a read that takes it. Series readers and cache listing read by record; version-number reads remain for current-version semantics. **Done when:** `version_reader` and `cache_listed_versions` read by record, `ambiguous_versions` is deleted, and harness scenario 4 passes on the cached path.
+
+**Status (branch `jmacd/working-agreements`):** done, pending CI. Every persistence read takes a `tinyfs::RecordName { version, occurrence }`, where the occurrence ranks records sharing a version number by creation timestamp and then content hash; listings, tlogfs, the memory backend, the series byte stream and `tinyfs://` object-store paths (`version/N~k.parquet`) use the same rank. Sidecar names and source identities include the occurrence when nonzero, so every record is its own scan member. `ambiguous_versions` and every fallback it fed are deleted. Remaining gap: steward's content tree keys series data by version number, so records sharing a number collapse in sync manifests.
 
 ### Step 5: One resolved read plan
 
