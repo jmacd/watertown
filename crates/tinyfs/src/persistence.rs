@@ -64,7 +64,7 @@ impl FileVersionInfo {
     pub fn occurrence_suffix(&self) -> String {
         match self.occurrence {
             0 => String::new(),
-            n => format!("~{n}"),
+            n => format!("_{n}"),
         }
     }
 }
@@ -74,7 +74,8 @@ impl FileVersionInfo {
 /// are told apart by their rank among the file's records with that number,
 /// ordered by creation timestamp and then content hash ([`rank_records`]).
 /// Records equal in all three hold the same bytes. Written `N` for the first
-/// record of version `N` and `N~k` for the others.
+/// record of version `N` and `N_k` for the others. `_` is a character
+/// object-store paths and URLs carry without percent-encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RecordName {
     pub version: u64,
@@ -97,7 +98,7 @@ impl std::fmt::Display for RecordName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.occurrence {
             0 => write!(f, "{}", self.version),
-            k => write!(f, "{}~{k}", self.version),
+            k => write!(f, "{}_{k}", self.version),
         }
     }
 }
@@ -107,7 +108,7 @@ impl std::str::FromStr for RecordName {
 
     fn from_str(s: &str) -> std::result::Result<Self, String> {
         let invalid = || format!("invalid record name {s:?}");
-        let (version, occurrence) = match s.split_once('~') {
+        let (version, occurrence) = match s.split_once('_') {
             Some((version, occurrence)) => (version, occurrence.parse().map_err(|_| invalid())?),
             None => (s, 0),
         };
@@ -415,7 +416,7 @@ mod tests {
         for (text, name) in [
             ("7", crate::RecordName::first(7)),
             (
-                "7~2",
+                "7_2",
                 crate::RecordName {
                     version: 7,
                     occurrence: 2,
@@ -425,7 +426,7 @@ mod tests {
             assert_eq!(text.parse::<crate::RecordName>().unwrap(), name);
             assert_eq!(name.to_string(), text);
         }
-        for invalid in ["", "x", "7~", "7~x", "~1"] {
+        for invalid in ["", "x", "7_", "7_x", "_1", "7~2"] {
             assert!(invalid.parse::<crate::RecordName>().is_err(), "{invalid}");
         }
     }

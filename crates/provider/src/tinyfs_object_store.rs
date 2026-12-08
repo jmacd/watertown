@@ -702,7 +702,7 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(listed, expected);
-        assert!(listed[1].ends_with("/version/1~1.parquet"), "{listed:?}");
+        assert!(listed[1].ends_with("/version/1_1.parquet"), "{listed:?}");
 
         let mut contents = Vec::new();
         for path in &listed {

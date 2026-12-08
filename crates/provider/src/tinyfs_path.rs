@@ -25,7 +25,7 @@ impl TinyFsPathBuilder {
     }
 
     /// Create path for one record: "pond/{pond_id}/part/{part_id}/node/{node_id}/version/{record}.parquet",
-    /// where `{record}` is `N` for the first record of version `N` and `N~k` otherwise.
+    /// where `{record}` is `N` for the first record of version `N` and `N_k` otherwise.
     #[must_use]
     pub fn specific_version(file_id: &FileID, version: tinyfs::RecordName) -> String {
         format!(
