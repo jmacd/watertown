@@ -44,6 +44,7 @@ Build from a checkout with the Rust toolchain, then run the complete
 [CSV example](testsuite/examples/csv-query/run.sh):
 
 ```bash
+bash scripts/init-sprintr.sh
 make build
 export PATH="$PWD/target/debug:$PATH"
 bash testsuite/examples/csv-query/run.sh
@@ -55,6 +56,29 @@ these results and the delimiter example. The script creates a fresh workspace
 and prints its output path; the README does not maintain a second quickstart.
 See [build/package instructions](docs/README.md#obtaining-a-compatible-binary)
 and [releases](https://github.com/jmacd/watertown/releases).
+
+### Record a native OTAP trace
+
+Build `pond` with `--features sprintr` and set `POND_SPRINTR_DIR` to a **new**
+directory for one invocation. Query output stays on stdout. The recording
+contains the command's spans, rollup decisions and DataFusion tasks using its
+`JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
+
+From the Watertown root, this example uses the DuckDB CLI to create two small
+input files, then runs the same query before and after a pond-native append:
+
+```bash
+bash scripts/init-sprintr.sh
+cargo build --locked --bin pond --features sprintr
+PATH="$PWD/target/debug:$PATH" bash scripts/record-rollup.sh target/rollup-0001
+cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
+  --features browser --bin sprintr-serve -- target/rollup-0001/append
+```
+
+Open the printed loopback address, select a span and choose **Trace waterfall**.
+Open `cold` the same way to compare. The query goes from two buckets/two samples
+to four/four. The **roll up source** span records the decision and the file
+version selection; a retained version is a scan input, not a physical read counter.
 
 ## Guides and reference
 
