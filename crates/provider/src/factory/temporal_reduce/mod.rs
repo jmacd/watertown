@@ -418,54 +418,32 @@ impl TemporalReduceConfig {
         }
         let mut sites = CapturedSites::new();
         let mut seen = std::collections::HashSet::new();
-        let mut types =
-            SqlDerivedFile::lookup_entry_types(&self.in_pattern, EntryType::TablePhysicalSeries)?;
-        types.extend(SqlDerivedFile::lookup_entry_types(
-            &self.in_pattern,
-            EntryType::TableDynamic,
-        )?);
-        if self.in_pattern.entry_type() == Some("table") || self.in_pattern.full_scheme() == "file"
+        let types = source_entry_types(&self.in_pattern)?;
+        // The partition name comes from the matched path; membership and
+        // deduplication use the file a link actually reads. A match that
+        // cannot be a source fails its own partition.
+        for matched in
+            crate::sources::resolve_pattern(&root, &self.in_pattern, Some(&types)).await?
         {
-            types.extend(SqlDerivedFile::lookup_entry_types(
-                &self.in_pattern,
-                EntryType::TablePhysicalVersion,
-            )?);
-        }
-        for (node, captures) in root
-            .collect_matches(pattern)
-            .await
-            .map_other_context(format!("failed to resolve source pattern '{pattern}'"))?
-        {
+            let captures = match &matched {
+                Ok(member) => &member.captures,
+                Err(failure) => &failure.captures,
+            };
             let mut site = self.out_pattern.clone();
             for (i, capture) in captures.iter().enumerate() {
                 site = site.replace(&format!("${i}"), capture);
             }
-            // The partition name comes from the matched link; membership and
-            // deduplication use the file the link actually reads.
-            let node = if node.id().entry_type() == EntryType::Symlink {
-                match root.get_node_path(&node.path).await {
-                    Ok(target) => target,
-                    Err(error) => {
-                        _ = sites.insert(
-                            site,
-                            Err(format!(
-                                "failed to resolve captured source link '{}': {error}",
-                                node.path.display()
-                            )),
-                        );
-                        continue;
+            match matched {
+                Ok(member) => {
+                    if seen.insert((site.clone(), member.node.id()))
+                        && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
+                    {
+                        files.push(member.node);
                     }
                 }
-            } else {
-                node
-            };
-            if !types.contains(&node.id().entry_type()) {
-                continue;
-            }
-            if seen.insert((site.clone(), node.id()))
-                && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
-            {
-                files.push(node);
+                Err(failure) => {
+                    _ = sites.insert(site, Err(failure.reason));
+                }
             }
         }
         let sites = Arc::new(sites);
@@ -2587,46 +2565,17 @@ impl TemporalReduceSqlFile {
     async fn resolve_source_files_uncached(&self) -> TinyFSResult<Vec<tinyfs::NodePath>> {
         let url = crate::Url::parse(&self.pattern_url)
             .map_other_context(format!("Invalid pattern URL '{}'", self.pattern_url))?;
-        let tinyfs_path = url.path().to_string();
-
-        let tinyfs_root = self
+        let root = self
             .context
             .root()
             .await
             .map_other_context("Failed to get root")?;
-
-        let is_exact =
-            !tinyfs_path.contains('*') && !tinyfs_path.contains('?') && !tinyfs_path.contains('[');
-
-        let matches: Vec<tinyfs::NodePath> = if is_exact {
-            match tinyfs_root.resolve_path(&tinyfs_path).await {
-                Ok((_wd, tinyfs::Lookup::Found(np))) => vec![np],
-                Ok(_) | Err(tinyfs::Error::NotFound(_)) => Vec::new(),
-                Err(error) => return Err(error),
-            }
-        } else {
-            tinyfs_root
-                .collect_matches(&tinyfs_path)
-                .await
-                .map_other_context(format!("Failed to resolve pattern '{}'", tinyfs_path))?
-                .into_iter()
-                .map(|(np, _captures)| np)
-                .collect()
-        };
-
-        use std::collections::HashSet;
-        let mut seen = HashSet::new();
-        let mut files = Vec::new();
-        for np in matches {
-            let file_id = np.id();
-            if !file_id.entry_type().is_file() {
-                continue;
-            }
-            if seen.insert(file_id.node_id()) {
-                files.push(np);
-            }
-        }
-        Ok(files)
+        let types = source_entry_types(&url)?;
+        let matches = crate::sources::resolve_pattern(&root, &url, Some(&types)).await?;
+        Ok(crate::sources::require_members(&url, matches)?
+            .into_iter()
+            .map(|member| member.node)
+            .collect())
     }
 
     async fn ensure_inner(&self) -> TinyFSResult<()> {
@@ -4160,6 +4109,16 @@ register_dynamic_factory!(
     file: create_temporal_reduce_series_handle,
     validate: validate_temporal_reduce_series_config
 );
+
+/// The entry types a temporal-reduce source pattern reads: series sources,
+/// and tables when the pattern reads tables or raw files.
+fn source_entry_types(url: &crate::Url) -> TinyFSResult<Vec<EntryType>> {
+    let mut requested = vec![EntryType::TablePhysicalSeries, EntryType::TableDynamic];
+    if url.entry_type() == Some("table") || url.full_scheme() == "file" {
+        requested.push(EntryType::TablePhysicalVersion);
+    }
+    crate::sources::readable_entry_types(url, &requested)
+}
 
 /// Prefer the newest filename in this output partition. A rotated file whose
 /// versions are all proven to add no rows cannot supply columns; a file with

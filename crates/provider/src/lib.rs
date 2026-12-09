@@ -21,6 +21,7 @@ mod provider_api;
 pub mod query_foundation_adapter;
 pub mod series_append;
 pub mod size_tier;
+mod sources;
 mod sql_transform;
 mod table_creation;
 mod table_provider_options;
