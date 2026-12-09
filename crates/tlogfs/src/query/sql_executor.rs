@@ -91,8 +91,7 @@ pub async fn execute_sql_on_file(
 
                         // Deregister any stale "source" table from a previous call
                         // in the same session before registering the new one
-                        let _ = ctx
-                            .deregister_table(datafusion::common::TableReference::bare("source"));
+                        deregister_source(ctx)?;
 
                         _ = ctx
                             .register_table(
@@ -126,8 +125,7 @@ pub async fn execute_sql_on_file(
                     // Deregister "source" now that the execution plan holds its
                     // own Arc to the table provider -- prevents stale bindings
                     // from leaking into later queries within the same session
-                    let _ =
-                        ctx.deregister_table(datafusion::common::TableReference::bare("source"));
+                    deregister_source(ctx)?;
 
                     Ok(stream)
                 }
@@ -221,4 +219,13 @@ pub async fn get_file_schema(
         ))),
         Lookup::Empty(_) => Err(TLogFSError::ArrowMessage("Empty path provided".to_string())),
     }
+}
+
+/// Remove the `source` binding. An absent binding is fine; a catalog failure
+/// is an error, since a stale binding would answer a later query.
+fn deregister_source(ctx: &datafusion::prelude::SessionContext) -> Result<(), TLogFSError> {
+    _ = ctx
+        .deregister_table(datafusion::common::TableReference::bare("source"))
+        .map_err(|e| TLogFSError::ArrowMessage(format!("Failed to deregister 'source': {e}")))?;
+    Ok(())
 }
