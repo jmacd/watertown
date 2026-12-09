@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::Value;
 use tinyfs::{FileID, FileVersionInfo, PersistenceLayer};
 
+use crate::cache_identity::Recipe;
 use crate::{Error, Result};
 
 /// An unknown explicit unit or conflicting column is not a legacy omission.
@@ -49,7 +50,7 @@ pub(crate) async fn verify(
     versions: &[FileVersionInfo],
 ) -> Result<bool> {
     let path = crate::format_cache::cache_node_dir(cache, "jsonlogs", &id.node_id())
-        .join("verified-micros-v1.json");
+        .join(format!("{}.json", Recipe::JsonlogsMicrosProof.name()));
     let previous: BTreeSet<String> = match tokio::fs::read(&path).await {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
             Error::InvalidUrl(format!(
@@ -65,8 +66,16 @@ pub(crate) async fn verify(
         let ((Some(lo), Some(hi)), Some(hash)) = (v.event_times(), v.blake3.as_deref()) else {
             return Ok(false);
         };
-        let key = serde_json::to_vec(&("jsonlogs:micros:v1", id, v.version, hash, lo, hi, column))
-            .expect("proof key is serializable");
+        let key = serde_json::to_vec(&(
+            Recipe::JsonlogsMicrosProof.identity(),
+            id,
+            v.version,
+            hash,
+            lo,
+            hi,
+            column,
+        ))
+        .expect("proof key is serializable");
         let key = blake3::hash(&key).to_hex().to_string();
         if !previous.contains(&key) {
             let bytes = persistence.read_file_version(id, v.record_name()).await?;
@@ -127,6 +136,29 @@ mod tests {
             ))),
             Some(Some("other"))
         );
+    }
+
+    #[tokio::test]
+    async fn proof_verdicts_match_the_declared_recipe() {
+        use crate::cache_identity::{Recipe, assert_golden};
+        let mut rendered = String::new();
+        for (bytes, lo, hi) in [
+            ("{\"t\":\"-2\"}\n{\"t\":3}\n{\"t\":3}\n", -2, 3),
+            ("{\"t\":1}\n\n{\"t\":2}", 1, 2),
+            ("{\"t\":4}\n", -2, 3),
+            ("{\"t\":-3}\n", -2, 3),
+            ("{}\n", -2, 3),
+            ("{\"t\":null}\n", -2, 3),
+            ("{\"t\":2.5}\n", -2, 3),
+            ("{\"t\":\"2.5\"}\n", -2, 3),
+            ("bad\n", -2, 3),
+            ("{\"t\":1}\nbad\n", -2, 3),
+            ("", -2, 3),
+        ] {
+            let verdict = rows_within(bytes.into(), "t", lo, hi).await;
+            rendered.push_str(&format!("{bytes:?} [{lo}, {hi}] -> {verdict:?}\n"));
+        }
+        assert_golden(Recipe::JsonlogsMicrosProof, &rendered);
     }
 
     #[tokio::test]

@@ -1608,8 +1608,7 @@ impl tinyfs::QueryableFile for SqlDerivedFile {
 
         let recipe = serde_json::to_vec(&self.config)
             .map_err(|error| tinyfs::Error::Other(format!("SQL lineage recipe: {error}")))?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:timestamp-local-sql-lineage:v1");
+        let mut recipe_hasher = crate::cache_identity::Recipe::SqlDerived.hasher();
         update_lineage_hash(&mut recipe_hasher, &recipe);
 
         let root = self.context.root().await?;
@@ -2485,6 +2484,10 @@ query: ""
         assert_eq!(
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             3
+        );
+        crate::cache_identity::assert_golden(
+            crate::cache_identity::Recipe::SqlDerived,
+            &crate::cache_identity::render_batches(&batches),
         );
         assert_eq!(
             provider_context.plan_visibility_metrics(),

@@ -320,8 +320,7 @@ impl tinyfs::QueryableFile for TimeseriesPivotFile {
     ) -> TinyFSResult<Option<tinyfs::QueryLineage>> {
         let recipe = serde_json::to_vec(&self.config)
             .map_err(|error| tinyfs::Error::Other(format!("pivot lineage recipe: {error}")))?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:timeseries-pivot-lineage:v1");
+        let mut recipe_hasher = crate::cache_identity::Recipe::TimeseriesPivot.hasher();
         update_lineage_hash(&mut recipe_hasher, &recipe);
 
         let root = self.context.root().await?;
@@ -530,6 +529,10 @@ mod tests {
         assert!(!plan.contains("NullPaddingExec"), "{plan}");
 
         let batches = frame.collect().await.unwrap();
+        crate::cache_identity::assert_golden(
+            crate::cache_identity::Recipe::TimeseriesPivot,
+            &crate::cache_identity::render_batches(&batches),
+        );
         let batch = &batches[0];
         assert_eq!(batch.num_rows(), 3);
         for name in [

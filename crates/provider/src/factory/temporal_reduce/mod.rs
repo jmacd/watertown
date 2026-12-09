@@ -62,6 +62,7 @@
 //! Use `timeseries-join` for heterogeneous-schema merging, which performs proper
 //! per-file schema discovery and alignment.
 
+use crate::cache_identity::Recipe;
 use crate::factory::sql_derived::{SqlDerivedConfig, SqlDerivedFile};
 use crate::register_dynamic_factory;
 use async_trait::async_trait;
@@ -633,8 +634,7 @@ impl TemporalReduceSqlFile {
         cache_dir: &std::path::Path,
         lineage: &tinyfs::QueryLineage,
     ) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-schema:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut hasher, self.source_url().as_bytes());
         if let Some(partition) = &self.partition {
             update_schema_hash(&mut hasher, partition.key.as_bytes());
@@ -642,13 +642,12 @@ impl TemporalReduceSqlFile {
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         update_schema_hash(&mut hasher, lineage.recipe_identity.as_bytes());
         cache_dir
-            .join("temporal-reduce-schema")
+            .join("temporal-reduce-lineage-schema")
             .join(format!("{}.json", hasher.finalize().to_hex()))
     }
 
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         if let Some(row_recipe) = crate::FormatRegistry::row_recipe(self.config.in_pattern.scheme())
         {
             update_schema_hash(&mut hasher, row_recipe.as_bytes());
@@ -656,13 +655,12 @@ impl TemporalReduceSqlFile {
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         cache_dir
-            .join("temporal-reduce-schema")
+            .join("temporal-reduce-source-schema")
             .join(format!("{}.json", hasher.finalize().to_hex()))
     }
 
     fn source_identity_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-source-identity:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         cache_dir
             .join("temporal-reduce-sources")
@@ -687,7 +685,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read source identity cache '{}'", path.display()))?;
         let record: SourceIdentityCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse source identity cache '{}'", path.display()))?;
-        if record.format != "source-identity-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported source identity cache format '{}' in '{}'",
                 record.format,
@@ -704,7 +702,7 @@ impl TemporalReduceSqlFile {
         sources: &std::collections::BTreeMap<String, crate::partial_aggregate_cache::SourceRange>,
     ) -> TinyFSResult<()> {
         let record = SourceIdentityCache {
-            format: "source-identity-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             snapshot: snapshot.to_owned(),
             sources: sources.clone(),
         };
@@ -754,7 +752,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read source schema cache '{}'", path.display()))?;
         let record: SourceSchemaCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse source schema cache '{}'", path.display()))?;
-        if record.format != "source-schema-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported source schema cache format '{}' in '{}'",
                 record.format,
@@ -777,7 +775,7 @@ impl TemporalReduceSqlFile {
         columns: &[String],
     ) -> TinyFSResult<()> {
         let record = SourceSchemaCache {
-            format: "source-schema-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             snapshot: snapshot.to_owned(),
             columns: columns.to_vec(),
         };
@@ -835,7 +833,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read lineage schema cache '{}'", path.display()))?;
         let record: LineageSchemaCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse lineage schema cache '{}'", path.display()))?;
-        if record.format != "lineage-schema-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported lineage schema cache format '{}' in '{}'",
                 record.format,
@@ -875,7 +873,7 @@ impl TemporalReduceSqlFile {
                 )
             })?;
         let record = LineageSchemaCache {
-            format: "lineage-schema-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             leaves: sorted_lineage_leaves(lineage.leaves.clone()),
             columns,
         };
@@ -1288,12 +1286,12 @@ impl TemporalReduceSqlFile {
         let finest_manifest =
             crate::partial_aggregate_cache::read_verified_segment_manifest(&finest_res_dir)
                 .map_other()?;
-        // A pre-upgrade snapshot hit could reuse an old map that lost repeated chunks.
+        // A snapshot recorded under another reduction identity never matches.
         let source_snapshot = context
             .persistence
             .snapshot_identity()
             .await?
-            .map(|snapshot| format!("series-versions-v2:{snapshot}"));
+            .map(|snapshot| format!("{}:{snapshot}", Recipe::TemporalReduce.identity()));
 
         // A stable persistence-snapshot identity covers both source membership
         // and every retained version. If it still matches the finest compatible
@@ -2790,8 +2788,7 @@ impl tinyfs::QueryableFile for TemporalReduceSqlFile {
             .map_other_context("temporal-reduce lineage config")?;
         let recipe =
             serde_json::to_vec(&config).map_other_context("temporal-reduce lineage recipe")?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:temporal-reduce-lineage:v1");
+        let mut recipe_hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut recipe_hasher, &recipe);
         update_schema_hash(&mut recipe_hasher, &self.duration.as_micros().to_le_bytes());
         update_schema_hash(&mut recipe_hasher, self.source_path.as_bytes());
@@ -3710,7 +3707,7 @@ impl TemporalReduceDirectory {
             self.parsed_resolutions.clone(),
         );
         if self.config.out_pattern.contains('$') {
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = Recipe::TemporalReduce.hasher();
             if let Some(root) = self.context.effective_root() {
                 update_schema_hash(&mut hasher, root.id().to_string().as_bytes());
             }
@@ -3718,7 +3715,7 @@ impl TemporalReduceDirectory {
                 update_schema_hash(&mut hasher, value.as_bytes());
             }
             site_directory.partition = Some(Arc::new(CapturedPartition {
-                key: format!("partition:v3:{}", hasher.finalize().to_hex()),
+                key: format!("partition:{}", hasher.finalize().to_hex()),
                 name: site_name.clone(),
             }));
         }

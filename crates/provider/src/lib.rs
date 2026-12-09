@@ -10,6 +10,7 @@ pub mod registry;
 pub mod testing;
 pub mod transform;
 
+mod cache_identity;
 mod contribution;
 mod datafusion_functions;
 mod error;
