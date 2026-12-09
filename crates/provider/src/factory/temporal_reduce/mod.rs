@@ -1488,26 +1488,29 @@ impl TemporalReduceSqlFile {
                 crate::partial_aggregate_cache::segment_res_dir(&merged_dir, level.as_secs());
             let built = if idx == 0 {
                 // Finest resolution: aggregate the sources directly.
-                self.build_level_from_source(
-                    ctx,
-                    &pieces,
-                    &ts,
-                    level,
-                    &res_dir,
-                    finest_manifest.clone(),
-                    &cache_dir,
-                    scheme,
-                    &source_nodes,
-                    builtin_source_ids.as_deref(),
-                    derived_lineage.is_some(),
-                    context,
-                    &now,
-                    source_snapshot.as_deref(),
-                    source_snapshot_hit,
-                    &source_table,
-                    policy,
-                )
-                .await?
+                utilities::pond_trace_await!(
+                    self.build_level_from_source(
+                        ctx,
+                        &pieces,
+                        &ts,
+                        level,
+                        &res_dir,
+                        finest_manifest.clone(),
+                        &cache_dir,
+                        scheme,
+                        &source_nodes,
+                        builtin_source_ids.as_deref(),
+                        derived_lineage.is_some(),
+                        context,
+                        &now,
+                        source_snapshot.as_deref(),
+                        source_snapshot_hit,
+                        &source_table,
+                        policy,
+                    ),
+                    "roll up source at {} seconds",
+                    utilities::recording::resolution = level.as_secs()
+                )?
             } else {
                 // Coarser resolution: fold the next-finer resolution's segments+hot.
                 let (finer_digest, finer_provider) =
@@ -1934,6 +1937,18 @@ impl TemporalReduceSqlFile {
             None => Plan::Rebuild,
         };
 
+        utilities::pond_trace_event!(
+            "rollup decision {}; current sources {}, previous {}",
+            utilities::recording::decision = match &plan {
+                Plan::Reuse => "reuse",
+                Plan::Incremental { .. } => "incremental",
+                Plan::Rebuild => "rebuild",
+            },
+            utilities::recording::current_sources = now.len() as u64,
+            utilities::recording::previous_sources =
+                manifest.as_ref().map_or(0, |m| m.sources.len()) as u64
+        );
+
         if source_snapshot_hit && !matches!(plan, Plan::Reuse) {
             return Err(tinyfs::Error::Other(format!(
                 "temporal-reduce source cache changed while planning '{}'; retry the export",
@@ -2098,18 +2113,20 @@ impl TemporalReduceSqlFile {
             _ = ctx
                 .register_table(&partials_view, partials_provider)
                 .map_other_context("rollup source partial view")?;
-            self.seal_and_recompute(
-                ctx,
-                pieces,
-                ts,
-                output_interval,
-                res_dir,
-                &partials_view,
-                "time_bucket",
-                &mut m,
-                policy,
+            utilities::pond_trace_await!(
+                self.seal_and_recompute(
+                    ctx,
+                    pieces,
+                    ts,
+                    output_interval,
+                    res_dir,
+                    &partials_view,
+                    "time_bucket",
+                    &mut m,
+                    policy,
+                ),
+                "seal and recompute rollup"
             )
-            .await
         }
         .await;
         let cleanup = ctx

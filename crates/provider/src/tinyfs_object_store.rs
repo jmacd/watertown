@@ -336,6 +336,11 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                 )
                 .into(),
             })?;
+            utilities::pond_trace_event!(
+                "read {} bytes from {}",
+                utilities::recording::bytes_read = bytes.len() as u64,
+                utilities::recording::object = path
+            );
             return Ok(GetResult {
                 meta: object_meta,
                 payload: object_store::GetResultPayload::Stream(

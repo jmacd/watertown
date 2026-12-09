@@ -337,25 +337,27 @@ async fn cat_impl(
     let ctx = provider_context.datafusion_session.as_ref().clone();
 
     // Create unified table provider (glob-cache for external formats, UNION fallback otherwise)
-    let unified_table_provider = provider
-        .create_provider_for_url(&url, &ctx)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
+    let unified_table_provider = utilities::pond_trace_await!(
+        provider.create_provider_for_url(&url, &ctx),
+        "resolve table provider"
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
 
     let _ = ctx.register_table("source", unified_table_provider)?;
 
     let effective_sql_query = sql_query.unwrap_or("SELECT * FROM source");
     debug!("Executing SQL query: {}", effective_sql_query);
 
-    let df = ctx.sql(effective_sql_query).await.map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to execute SQL query '{}': {}",
-            effective_sql_query,
-            e
-        )
-    })?;
+    let df =
+        utilities::pond_trace_await!(ctx.sql(effective_sql_query), "plan SQL").map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to execute SQL query '{}': {}",
+                effective_sql_query,
+                e
+            )
+        })?;
 
-    let stream = df.execute_stream().await?;
+    let stream = utilities::pond_trace_await!(df.execute_stream(), "start DataFusion stream")?;
 
     // Deregister "source" now that the execution plan holds its own
     // Arc to the table provider -- prevents stale bindings from
@@ -365,7 +367,10 @@ async fn cat_impl(
     // Use consolidated output handler
     // If we reach here, content is queryable (non-queryable returned early above)
     let effective_display = resolve_auto_format(display, true, output.is_some());
-    handle_stream_output(stream, effective_display, sql_query, output, path).await?;
+    utilities::pond_trace_await!(
+        handle_stream_output(stream, effective_display, sql_query, output, path),
+        "consume query results"
+    )?;
 
     Ok(())
 }

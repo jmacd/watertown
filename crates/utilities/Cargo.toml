@@ -15,7 +15,11 @@ categories.workspace = true
 keywords.workspace = true
 description.workspace = true
 
+[features]
+sprintr = ["dep:sprintr-prototype"]
+
 [dependencies]
+sprintr-prototype = { workspace = true, optional = true }
 chrono.workspace = true
 arrow.workspace = true
 arrow-array = { workspace = true }

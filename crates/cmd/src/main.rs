@@ -12,6 +12,8 @@ use std::time::Instant;
 mod commands;
 mod common;
 mod panic_alloc;
+#[cfg(feature = "sprintr")]
+mod recording;
 
 // External modules
 use exec_factory as _;
@@ -27,8 +29,7 @@ fn print_handler(output: &str) {
     print!("{}", output);
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Capture original command line arguments before clap parsing for transaction metadata
     let original_args: Vec<String> = std::env::args().collect();
 
@@ -39,6 +40,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
+    if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
+        #[cfg(feature = "sprintr")]
+        return recording::record(std::path::Path::new(&dir), || dispatch(cli, original_args));
+        #[cfg(not(feature = "sprintr"))]
+        anyhow::bail!("POND_SPRINTR_DIR={dir:?} requires a pond built with --features sprintr");
+    }
+    dispatch(cli, original_args)
+}
+
+#[tokio::main]
+async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
     // Parse hostmount specs
     let mount_specs: Vec<tinyfs::hostmount::MountSpec> = cli
         .hostmount
@@ -302,17 +314,19 @@ async fn main() -> Result<()> {
             query,
             explain,
         } => {
-            commands::cat_command(
-                &ship_context,
-                &path,
-                &format,
-                None,
-                time_start,
-                time_end,
-                query.as_deref(),
-                explain,
+            utilities::pond_trace_await!(
+                commands::cat_command(
+                    &ship_context,
+                    &path,
+                    &format,
+                    None,
+                    time_start,
+                    time_end,
+                    query.as_deref(),
+                    explain,
+                ),
+                "pond cat"
             )
-            .await
         }
 
         // Write commands that use scoped transactions

@@ -131,6 +131,12 @@ async fn selected_versions(
     {
         selected[index].retained = true;
     }
+    utilities::pond_trace_event!(
+        "file {}: retained {} of {} version inputs",
+        utilities::recording::file = file_id.to_string().as_str(),
+        utilities::recording::retained = selected.iter().filter(|v| v.retained).count() as u64,
+        utilities::recording::candidates = selected.len() as u64
+    );
     Ok(selected)
 }
 
