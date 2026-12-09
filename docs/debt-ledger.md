@@ -82,18 +82,13 @@ migrations complete. These are the paths that removal deletes:
   collapse needs a representation that preserves logical-leaf identity, or the
   test path goes.
 
-## 6. Dead code
-
-- `crates/steward/src/content_tree.rs:672,1390,1708`: three `#[cfg(any())]`
-  blocks, which never compile.
-
-## 7. Modules too large to change safely
+## 6. Modules too large to change safely
 
 | File | Lines | Largest functions |
 |---|---|---|
 | `crates/steward/src/content_pull.rs` | 5,821 | |
 | `crates/tlogfs/src/persistence.rs` | 5,775 | `commit_impl` 3448-3689 (242) |
-| `crates/steward/src/content_tree.rs` | 4,520 | |
+| `crates/steward/src/content_tree.rs` | 4,146 | |
 | `crates/sync-store/src/content_remote.rs` | 4,232 | |
 | `crates/steward/src/ship.rs` | 3,004 | |
 | `crates/steward/src/guard.rs` | 1,895 | `execute_post_commit_factory` 1353-1575 (223) |
@@ -103,7 +98,7 @@ migrations complete. These are the paths that removal deletes:
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
 
-## 8. caspar.water deployment
+## 7. caspar.water deployment
 
 - **Status copies.** Every site build copies the producer `status.json` files
   into `pond-status/`, where Caddy serves the live files over them, and a
