@@ -2450,7 +2450,7 @@ impl TemporalReduceSqlFile {
             sources.push((file_url, node_path.clone()));
         }
         let listed = provider_api
-            .discover_node_contents(&sources, format_provider, cache_dir)
+            .discover_node_contents(&sources, format_provider, Some(cache_dir))
             .await
             .map_other()?;
 
@@ -2552,10 +2552,16 @@ impl TemporalReduceSqlFile {
         if let Some(file) = context.get_transaction_memo::<Option<tinyfs::NodePath>>(&key) {
             return Ok(file.as_ref().clone());
         }
+        let provider = crate::Provider::with_context(
+            Arc::new(context.filesystem()),
+            Arc::new(context.clone()),
+        )
+        .with_root(self.context.root().await?);
         let file = schema_representative(
             self.resolve_source_files().await?,
-            self.config.in_pattern.scheme(),
-            &self.context,
+            &self.config.in_pattern,
+            &provider,
+            context.cache_dir(),
         )
         .await?;
         context.set_transaction_memo(key, Arc::new(file.clone()))?;
@@ -4125,25 +4131,29 @@ fn source_entry_types(url: &crate::Url) -> TinyFSResult<Vec<EntryType>> {
 /// even one older row-bearing (or unclassified) version can.
 async fn schema_representative(
     mut files: Vec<tinyfs::NodePath>,
-    scheme: &str,
-    context: &crate::FactoryContext,
+    url: &crate::Url,
+    provider: &crate::Provider,
+    cache_dir: Option<&std::path::Path>,
 ) -> TinyFSResult<Option<tinyfs::NodePath>> {
     let by_name =
         |a: &tinyfs::NodePath, b: &tinyfs::NodePath| a.path.as_os_str().cmp(b.path.as_os_str());
-    let Some(rule) = crate::contribution::ContributionRule::for_format_scheme(scheme) else {
+    let Some(rule) = crate::contribution::ContributionRule::for_format_scheme(url.scheme()) else {
         return Ok(files.into_iter().max_by(by_name));
     };
+    // Sidecars are written when a cache exists; the listing is the same.
+    let format = cache_dir.and(crate::FormatRegistry::get_provider(url.scheme()));
 
     files.sort_unstable_by(by_name);
     while let Some(file) = files.pop() {
         if file.id().entry_type() != EntryType::FilePhysicalSeries {
             return Ok(Some(file));
         }
-        let versions = context
-            .context
-            .persistence
-            .list_file_versions(file.id())
-            .await?;
+        let file_url = url.with_path(&file.path().to_string_lossy());
+        let (_, versions) = provider
+            .discover_node_contents(&[(file_url, file.clone())], format.as_deref(), cache_dir)
+            .await
+            .map_other()?
+            .remove(0);
         if !rule.proves_empty_series(&versions) {
             return Ok(Some(file));
         }

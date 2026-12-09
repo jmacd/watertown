@@ -537,30 +537,6 @@ impl Provider {
         }
     }
 
-    /// The live versions of the node a URL names, WITHOUT touching the format
-    /// cache.
-    ///
-    /// A pond-native Parquet node (`series:///`, `table:///`) is already
-    /// columnar, so there is no parse to memoize -- the format cache would only
-    /// re-encode the same rows. These callers only need the version list.
-    pub(crate) async fn list_url_versions(
-        &self,
-        url: &Url,
-    ) -> Result<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> {
-        let node_path = self.resolve_url_node(url).await?;
-        let file_id = node_path.id();
-        if file_id.entry_type().is_dynamic() {
-            let version = dynamic_version_info(&node_path).await?;
-            return Ok((file_id.node_id(), vec![version]));
-        }
-        let versions = self
-            .version_persistence()
-            .list_file_versions(file_id)
-            .await
-            .map_err(|e| Error::InvalidUrl(format!("Failed to list versions: {}", e)))?;
-        Ok((file_id.node_id(), require_versions(url, versions)?))
-    }
-
     /// Cache all live versions for callers explicitly inspecting version history.
     #[cfg(test)]
     pub(crate) async fn cache_url_all_live_versions(
@@ -582,26 +558,61 @@ impl Provider {
         format_provider: &dyn FormatProvider,
         cache_dir: &std::path::Path,
     ) -> Result<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> {
-        self.cache_url_versions(url, format_provider, cache_dir, true)
-            .await
+        let node_path = self.resolve_url_node(url).await?;
+        let mut records = self
+            .discover_node_contents(
+                &[(url.clone(), node_path)],
+                Some(format_provider),
+                Some(cache_dir),
+            )
+            .await?;
+        Ok(records.remove(0))
     }
 
-    /// [`Self::cache_url_contents`] (with a format provider) or the version
-    /// listing alone (pond-native Parquet, without one) for many already
-    /// resolved nodes at once.
+    /// The records a read of each source contributes from: every live record
+    /// of a series, and the current revision of a `FilePhysicalVersion` file.
+    /// With a format provider, missing format sidecars are written first,
+    /// which needs `cache_dir`.
     ///
-    /// The nodes' version histories are read with one batched persistence
-    /// listing instead of one query per node, and no URL is re-resolved from
-    /// the root. Results are in input order.
+    /// This is the one listing of a source's records. Discovery, schema
+    /// selection, lineage and reads take it from here, and it is memoized for
+    /// the transaction's current state, so they see the same records. Nodes
+    /// not yet listed in this state are read with one batched persistence
+    /// listing. Results are in input order.
     pub(crate) async fn discover_node_contents(
         &self,
         sources: &[(Url, tinyfs::NodePath)],
         format_provider: Option<&dyn FormatProvider>,
-        cache_dir: &std::path::Path,
+        cache_dir: Option<&std::path::Path>,
     ) -> Result<Vec<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)>> {
+        type Records = (tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>);
+        let context = self
+            .provider_context
+            .as_ref()
+            .expect("version listing requires ProviderContext");
+        // A listing that wrote format sidecars cannot stand in for one that
+        // did not, so the key records which kind it is.
+        let key = |url: &Url, node_path: &tinyfs::NodePath| {
+            format!(
+                "source-records:{}:{}:{}",
+                url.full_scheme(),
+                format_provider.is_some(),
+                node_path.id()
+            )
+        };
+        let mut discovered: Vec<Option<Records>> = sources
+            .iter()
+            .map(|(url, node_path)| {
+                context
+                    .get_transaction_memo::<Records>(&key(url, node_path))
+                    .map(|records| (*records).clone())
+            })
+            .collect();
         let persisted: Vec<tinyfs::FileID> = sources
             .iter()
-            .map(|(_, node_path)| node_path.id())
+            .zip(&discovered)
+            .filter(|(_, memo)| memo.is_none())
+            .map(|((_, node_path), _)| node_path.id())
             .filter(|id| !id.entry_type().is_dynamic())
             .collect();
         let mut listed = self
@@ -611,34 +622,55 @@ impl Provider {
             .map_err(|e| Error::InvalidUrl(format!("Failed to list versions: {}", e)))?
             .into_iter();
 
-        let mut discovered = Vec::with_capacity(sources.len());
-        for (url, node_path) in sources {
+        for ((url, node_path), slot) in sources.iter().zip(&mut discovered) {
+            if slot.is_some() {
+                continue;
+            }
             let file_id = node_path.id();
+            let format = match format_provider {
+                Some(fp) => Some((
+                    fp,
+                    cache_dir.ok_or_else(|| {
+                        Error::InvalidUrl(format!(
+                            "format source '{url}' requires a format cache directory"
+                        ))
+                    })?,
+                )),
+                None => None,
+            };
             let versions = if file_id.entry_type().is_dynamic() {
                 let version = dynamic_version_info(node_path).await?;
-                if let Some(fp) = format_provider {
+                if let Some((fp, cache_dir)) = format {
                     self.cache_dynamic_version(url, node_path, &version, fp, cache_dir)
                         .await?;
                 }
                 vec![version]
             } else {
-                let versions = require_versions(
+                let mut versions = require_versions(
                     url,
                     listed
                         .next()
                         .expect("batched listing returns one entry per persisted node"),
                 )?;
-                match format_provider {
-                    Some(fp) => {
+                match format {
+                    Some((fp, cache_dir)) => {
                         self.cache_listed_versions(url, file_id, versions, fp, cache_dir, true)
                             .await?
                     }
-                    None => versions,
+                    None => {
+                        retain_file_query_versions(file_id, &mut versions);
+                        versions
+                    }
                 }
             };
-            discovered.push((file_id.node_id(), versions));
+            let records = (file_id.node_id(), versions);
+            context.set_transaction_memo(key(url, node_path), Arc::new(records.clone()))?;
+            *slot = Some(records);
         }
-        Ok(discovered)
+        Ok(discovered
+            .into_iter()
+            .map(|records| records.expect("every source is listed"))
+            .collect())
     }
 
     fn version_persistence(&self) -> &Arc<dyn tinyfs::PersistenceLayer> {
@@ -649,6 +681,7 @@ impl Provider {
             .persistence
     }
 
+    #[cfg(test)]
     async fn cache_url_versions(
         &self,
         url: &Url,
@@ -1191,21 +1224,22 @@ impl Provider {
             }
 
             let matched_url = url.with_path(&node_path.path().to_string_lossy());
-            let (node_id, mut versions) =
-                if let Some(format_provider) = FormatRegistry::get_provider(url.scheme()) {
-                    let Some(cache_dir) = self
-                        .provider_context
-                        .as_ref()
-                        .and_then(|context| context.cache_dir())
-                    else {
-                        return Ok(None);
-                    };
-                    self.cache_url_contents(&matched_url, format_provider.as_ref(), cache_dir)
-                        .await?
-                } else {
-                    self.list_url_versions(&matched_url).await?
-                };
-            retain_file_query_versions(file_id, &mut versions);
+            let format_provider = FormatRegistry::get_provider(url.scheme());
+            let cache_dir = self
+                .provider_context
+                .as_ref()
+                .and_then(|context| context.cache_dir());
+            if format_provider.is_some() && cache_dir.is_none() {
+                return Ok(None);
+            }
+            let (node_id, versions) = self
+                .discover_node_contents(
+                    &[(matched_url, node_path.clone())],
+                    format_provider.as_deref(),
+                    cache_dir,
+                )
+                .await?
+                .remove(0);
             let rule = crate::contribution::ContributionRule::for_scheme(url.scheme());
             for version in versions {
                 let crate::contribution::Contribution::Rows {
@@ -1378,6 +1412,52 @@ mod tests {
         }
         values.sort();
         values
+    }
+
+    #[tokio::test]
+    async fn one_source_listing_narrows_a_version_file_and_follows_writes() {
+        let (fs, context) = create_test_environment().await;
+        let fs = Arc::new(fs);
+        for content in ["one", "two"] {
+            _ = create_file_with_type(
+                &fs,
+                "/v",
+                content.into(),
+                tinyfs::EntryType::FilePhysicalVersion,
+            )
+            .await
+            .unwrap();
+        }
+        let provider = Provider::with_context(fs.clone(), Arc::new(context));
+        let url = Url::parse("file:///v").unwrap();
+        let node = fs.root().await.unwrap().get_node_path("/v").await.unwrap();
+        let sources = [(url, node)];
+        let listed = provider
+            .discover_node_contents(&sources, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed[0].1.iter().map(|v| v.version).collect::<Vec<_>>(),
+            [2]
+        );
+
+        _ = create_file_with_type(
+            &fs,
+            "/v",
+            b"three".to_vec(),
+            tinyfs::EntryType::FilePhysicalVersion,
+        )
+        .await
+        .unwrap();
+        let listed = provider
+            .discover_node_contents(&sources, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed[0].1.iter().map(|v| v.version).collect::<Vec<_>>(),
+            [3],
+            "a write invalidates the transaction's listing"
+        );
     }
 
     #[tokio::test]
