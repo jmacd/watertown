@@ -85,11 +85,10 @@ impl TimeseriesPivotFile {
         // Use context.root() to respect effective_root for cross-pond imports
         let tinyfs_root = self.context.root().await?;
 
-        // Extract filesystem path from URL for pattern matching
-        let pattern_path = self.config.pattern.path();
-
-        // Use collect_matches to find matching files with captured groups
-        let pattern_matches = tinyfs_root.collect_matches(pattern_path).await?;
+        let pattern_matches = crate::sources::require_members(
+            &self.config.pattern,
+            crate::sources::resolve_pattern(&tinyfs_root, &self.config.pattern, None).await?,
+        )?;
 
         if pattern_matches.is_empty() {
             return Err(tinyfs::Error::Other(format!(
@@ -101,9 +100,11 @@ impl TimeseriesPivotFile {
         // Extract site names from captured groups (first wildcard capture)
         let mut matches = Vec::new();
         let mut aliases = BTreeSet::new();
-        for (node_path, captured_groups) in pattern_matches {
-            // Get path string
-            let path_buf = node_path.path();
+        for member in pattern_matches {
+            // The alias and the input path name the matched entry, which may
+            // be a link to the file read.
+            let captured_groups = member.captures;
+            let path_buf = member.matched;
             let path_str = path_buf.to_string_lossy().to_string();
 
             let alias = if !captured_groups.is_empty() {

@@ -19,6 +19,8 @@ use tinyfs::{EntryType, NodePath, ResultExt};
 pub(crate) struct SourceMember {
     /// The file read: the link target when the match is a symbolic link.
     pub node: NodePath,
+    /// The path the pattern matched, which names a link rather than its target.
+    pub matched: std::path::PathBuf,
     /// The glob captures of the matched path.
     pub captures: Vec<String>,
 }
@@ -200,7 +202,11 @@ async fn classify(
             ),
         }));
     }
-    Some(Ok(SourceMember { node, captures }))
+    Some(Ok(SourceMember {
+        node,
+        matched,
+        captures,
+    }))
 }
 
 #[cfg(test)]
