@@ -244,13 +244,17 @@ mod tests {
                 Err(failure) => failures.push(failure.reason),
             }
         }
-        failures.sort();
         // The link reads /in/s; the directory is not a source.
         assert_eq!(members, [series, series]);
         assert_eq!(failures.len(), 2, "{failures:?}");
-        assert!(failures[0].contains("/in/dangling"), "{failures:?}");
         assert!(
-            failures[1].contains("'/in/v' is a FilePhysicalVersion"),
+            failures.iter().any(|f| f.contains("'/in/dangling'")),
+            "{failures:?}"
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("'/in/v' is a FilePhysicalVersion")),
             "{failures:?}"
         );
 
