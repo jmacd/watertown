@@ -20,6 +20,18 @@ sprintr_prototype::attributes! {
     pub requested_by: entity(sprintr_prototype::schema::span) = "watertown.requested_by";
     /// Watertown operation active when this work was created
     pub operation: entity(sprintr_prototype::schema::span) = "watertown.operation";
+    /// DataFusion operator partition active when this work was created
+    pub operator_context: entity(sprintr_prototype::schema::span) = "datafusion.operator_context";
+    /// Name supplied by the physical ExecutionPlan
+    pub operator_name: str = "datafusion.operator.name";
+    /// Child position from the root of the optimized physical plan
+    pub node_path: str = "datafusion.node.path";
+    /// Definition record for this physical plan node
+    pub plan_node: entity(sprintr_prototype::schema::log_record) = "datafusion.plan_node";
+    /// Definition record for the parent node in the optimized plan
+    pub parent_node: entity(sprintr_prototype::schema::log_record) = "datafusion.parent_node";
+    /// Output partition passed to ExecutionPlan::execute
+    pub partition: u64 = "datafusion.partition";
     /// Candidate nonempty versions after version selection
     pub candidates: u64 = "watertown.scan.candidate_versions";
     /// Version inputs retained for the scan

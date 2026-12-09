@@ -94,6 +94,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Check recorded partition stream lifecycle
+        run: cargo test --locked -p utilities --features sprintr recording_plan::tests
+
       - name: Validate typed documentation and build same-revision renderer
         run: |
           cargo test --locked -p cmd --features documentation --lib documentation::tests

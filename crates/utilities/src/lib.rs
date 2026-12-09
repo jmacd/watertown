@@ -15,6 +15,8 @@ pub mod parquet_policy;
 pub mod perf_trace;
 pub mod query_session;
 pub mod recording;
+#[cfg(feature = "sprintr")]
+mod recording_plan;
 pub mod test_helpers;
 
 #[cfg(feature = "sprintr")]
