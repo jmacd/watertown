@@ -354,22 +354,61 @@ async fn captured_reductions_apply_the_same_parquet_cast_as_sql_patterns() {
     )
     .await
     .unwrap();
-    // Same captures and transaction; only the second URL requests a cast.
-    for (scheme, sum) in [("file", 13.0), ("series", 9.0)] {
+    // The scheme's cast decides which entry types a captured site reads, and
+    // a site fails on any match it cannot read instead of skipping it.
+    async fn site_error(directory: &TemporalReduceDirectory, site: &str) -> String {
+        directory
+            .get(site)
+            .await
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+    for scheme in ["file", "series"] {
         config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
         let directory =
             TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
                 .unwrap();
-        assert_eq!(
-            directory.get("notes").await.unwrap().is_some(),
-            scheme == "series"
-        );
-        assert_eq!(
-            daily_max_col(&ctx, config.clone(), "flow.sum")
-                .await
-                .unwrap(),
-            [sum]
-        );
+        let (unreadable, notes_readable) = match scheme {
+            "file" => ("'/logs/weather/a.raw' is a FilePhysicalVersion", false),
+            _ => (
+                "'/logs/weather/snapshot.parquet' is a TablePhysicalVersion",
+                true,
+            ),
+        };
+        let weather = site_error(&directory, "weather").await;
+        assert!(weather.contains(unreadable), "{scheme}: {weather}");
+        let notes = site_error(&directory, "notes").await;
+        assert_eq!(notes.is_empty(), notes_readable, "{scheme}: {notes}");
+    }
+    for (pattern, sum) in [
+        ("series:///logs/*/*.raw", Some(7.0)),
+        ("file:///logs/*/*.raw", None),
+        ("series:///logs/*/*.series", Some(2.0)),
+        ("file:///logs/*/*.series", Some(2.0)),
+    ] {
+        config.in_pattern = crate::Url::parse(pattern).unwrap();
+        match sum {
+            Some(sum) => assert_eq!(
+                daily_max_col(&ctx, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [sum],
+                "{pattern}"
+            ),
+            None => {
+                let directory = TemporalReduceDirectory::new(
+                    config.clone(),
+                    test_context(&ctx, FileID::root()),
+                )
+                .unwrap();
+                let weather = site_error(&directory, "weather").await;
+                assert!(
+                    weather.contains("'/logs/weather/a.raw' is a FilePhysicalVersion"),
+                    "{pattern}: {weather}"
+                );
+            }
+        }
     }
     let cache = tempfile::tempdir().unwrap();
     for scheme in ["file", "table"] {
