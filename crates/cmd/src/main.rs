@@ -313,21 +313,19 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
             time_end,
             query,
             explain,
-        } => {
-            utilities::pond_trace_await!(
-                commands::cat_command(
-                    &ship_context,
-                    &path,
-                    &format,
-                    None,
-                    time_start,
-                    time_end,
-                    query.as_deref(),
-                    explain,
-                ),
-                "pond cat"
-            )
-        }
+        } => utilities::pond_trace_await!(
+            commands::cat_command(
+                &ship_context,
+                &path,
+                &format,
+                None,
+                time_start,
+                time_end,
+                query.as_deref(),
+                explain,
+            ),
+            "pond cat"
+        )?,
 
         // Write commands that use scoped transactions
         Commands::Copy {

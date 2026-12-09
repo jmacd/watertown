@@ -340,7 +340,7 @@ async fn cat_impl(
     let unified_table_provider = utilities::pond_trace_await!(
         provider.create_provider_for_url(&url, &ctx),
         "resolve table provider"
-    )
+    )?
     .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
 
     let _ = ctx.register_table("source", unified_table_provider)?;
@@ -349,7 +349,7 @@ async fn cat_impl(
     debug!("Executing SQL query: {}", effective_sql_query);
 
     let df =
-        utilities::pond_trace_await!(ctx.sql(effective_sql_query), "plan SQL").map_err(|e| {
+        utilities::pond_trace_await!(ctx.sql(effective_sql_query), "plan SQL")?.map_err(|e| {
             anyhow::anyhow!(
                 "Failed to execute SQL query '{}': {}",
                 effective_sql_query,
@@ -357,7 +357,7 @@ async fn cat_impl(
             )
         })?;
 
-    let stream = utilities::pond_trace_await!(df.execute_stream(), "start DataFusion stream")?;
+    let stream = utilities::pond_trace_await!(df.execute_stream(), "start DataFusion stream")??;
 
     // Deregister "source" now that the execution plan holds its own
     // Arc to the table provider -- prevents stale bindings from
@@ -370,7 +370,7 @@ async fn cat_impl(
     utilities::pond_trace_await!(
         handle_stream_output(stream, effective_display, sql_query, output, path),
         "consume query results"
-    )?;
+    )??;
 
     Ok(())
 }

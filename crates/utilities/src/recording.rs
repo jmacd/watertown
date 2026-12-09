@@ -18,6 +18,8 @@ sprintr_prototype::attributes! {
     pub file_version: u64 = "watertown.file.version";
     /// The accepted lookup span that requested this work
     pub requested_by: entity(sprintr_prototype::schema::span) = "watertown.requested_by";
+    /// Watertown operation active when this work was created
+    pub operation: entity(sprintr_prototype::schema::span) = "watertown.operation";
     /// Candidate nonempty versions after version selection
     pub candidates: u64 = "watertown.scan.candidate_versions";
     /// Version inputs retained for the scan
@@ -26,6 +28,17 @@ sprintr_prototype::attributes! {
     pub object: str = "watertown.io.object";
     /// Number of bytes returned by a successful range read
     pub bytes_read: u64 = "watertown.io.bytes_read";
+}
+
+#[cfg(feature = "sprintr")]
+pub fn span_role(
+    span: &sprintr_prototype::Span,
+    role: &'static sprintr_prototype::Attribute<sprintr_prototype::EntityHandle>,
+) -> std::io::Result<sprintr_prototype::EntityContext> {
+    let target = span
+        .export(execution_guid())
+        .ok_or_else(|| std::io::Error::other("operation span start was not accepted"))?;
+    role.context(&target)
 }
 
 #[cfg(feature = "sprintr")]
@@ -53,12 +66,9 @@ pub async fn oplog_lookup<T, E: From<std::io::Error>>(
             file_version = version,
             file = id.to_string().as_str()
         );
-        let target = lookup
-            .export(execution_guid())
-            .ok_or_else(|| std::io::Error::other("oplog lookup span start was not accepted"))?;
         // The binding applies to the work, not to the start or end of its requester.
         return query
-            .instrument(requested_by.context(&target)?)
+            .instrument(span_role(&lookup, &requested_by)?)
             .instrument(lookup)
             .await;
     }
@@ -67,7 +77,8 @@ pub async fn oplog_lookup<T, E: From<std::io::Error>>(
     query.await
 }
 
-/// Await actual work inside a child span when a recording is active.
+/// Await work in an explicitly named operation. The outer I/O result covers
+/// establishing its role; the inner output belongs to the wrapped future.
 #[cfg(feature = "sprintr")]
 #[macro_export]
 macro_rules! pond_trace_await {
@@ -75,9 +86,13 @@ macro_rules! pond_trace_await {
         let work = $future;
         if $crate::sprintr::Context::current().span().is_some() {
             let owner = $crate::sprintr::span!($($message)*);
-            $crate::sprintr::Instrument::instrument(work, owner).await
+            match $crate::recording::span_role(&owner, &$crate::recording::operation) {
+                Ok(role) => Ok($crate::sprintr::Instrument::instrument(
+                    $crate::sprintr::Instrument::instrument(work, role), owner).await),
+                Err(e) => Err(e),
+            }
         } else {
-            work.await
+            Ok(work.await)
         }
     }};
 }
@@ -86,7 +101,7 @@ macro_rules! pond_trace_await {
 #[macro_export]
 macro_rules! pond_trace_await {
     ($future:expr, $($message:tt)*) => {
-        $future.await
+        ::std::io::Result::Ok($future.await)
     };
 }
 

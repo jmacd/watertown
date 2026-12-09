@@ -1510,7 +1510,8 @@ impl TemporalReduceSqlFile {
                     ),
                     "roll up source at {} seconds",
                     utilities::recording::resolution = level.as_secs()
-                )?
+                )
+                .map_other()??
             } else {
                 // Coarser resolution: fold the next-finer resolution's segments+hot.
                 let (finer_digest, finer_provider) =
@@ -1660,9 +1661,11 @@ impl TemporalReduceSqlFile {
     ) -> TinyFSResult<Vec<std::path::PathBuf>> {
         // Event-time frontier: newest output bucket over the input (epoch
         // seconds). Bounded MAX scan, no per-bucket state.
-        let data_bounds = self
-            .output_bucket_bounds_secs(ctx, input_table, in_bucket_col, output_interval)
-            .await?;
+        let data_bounds = utilities::pond_trace_await!(
+            self.output_bucket_bounds_secs(ctx, input_table, in_bucket_col, output_interval),
+            "Find bucket bounds"
+        )
+        .map_other()??;
         let interval_secs = output_interval.as_secs() as i64;
         let watermark = data_bounds
             .map(|(_, hi)| hi)
@@ -1708,7 +1711,11 @@ impl TemporalReduceSqlFile {
                 .map_other_context("rollup sealed segment planning failed")?;
             let name = format!("seg-{:08}.parquet", m.next_seq);
             let seg_file = crate::partial_aggregate_cache::segment_path(res_dir, &name);
-            let (seg_digest, rows) = self.write_merge_to(seal, &seg_file).await?;
+            let (seg_digest, rows) = utilities::pond_trace_await!(
+                self.write_merge_to(seal, &seg_file),
+                "Write sealed segment"
+            )
+            .map_other()??;
             if rows > 0 {
                 let bytes = tokio::fs::metadata(&seg_file).await.map_other()?.len();
                 m.segments.push(crate::partial_aggregate_cache::Segment {
@@ -1741,7 +1748,11 @@ impl TemporalReduceSqlFile {
             )
             .map_other_context("rollup hot-window planning failed")?;
         let hot_file = crate::partial_aggregate_cache::hot_path(res_dir);
-        let (hot_digest, _rows) = self.write_merge_to(hot, &hot_file).await?;
+        let (hot_digest, _rows) = utilities::pond_trace_await!(
+            self.write_merge_to(hot, &hot_file),
+            "Recompute hot window"
+        )
+        .map_other()??;
         m.hot_digest = Some(hot_digest);
         // Fatal, like the identical stat on a just-sealed segment above.
         // `write_merge_to` has just written this path atomically and a zero-row
@@ -2127,6 +2138,7 @@ impl TemporalReduceSqlFile {
                 ),
                 "seal and recompute rollup"
             )
+            .map_other()?
         }
         .await;
         let cleanup = ctx
