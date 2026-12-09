@@ -5133,13 +5133,16 @@ impl InnerState {
         id: FileID,
         name: RecordName,
     ) -> TinyFSResult<Option<FileVersionInfo>> {
-        let mut candidates = self
-            .query_committed_version_metadata(id, Some(name.version))
-            .await?;
-        candidates.extend(
-            self.pending_records_with_number(id, name.version)
-                .map(VersionMetadata::from),
-        );
+        // As in `records_with_number`, a pending number has no committed rows.
+        let mut candidates: Vec<VersionMetadata> = self
+            .pending_records_with_number(id, name.version)
+            .map(VersionMetadata::from)
+            .collect();
+        if candidates.is_empty() {
+            candidates = self
+                .query_committed_version_metadata(id, Some(name.version))
+                .await?;
+        }
         let Some(record) = tinyfs::persistence::select_record(name, candidates, |record| {
             (record.timestamp, record.blake3.as_deref())
         }) else {
@@ -5210,20 +5213,27 @@ impl InnerState {
     }
 
     /// Every record of a file, committed or pending in this transaction,
-    /// that carries a version number. A listing ranks the same set.
+    /// that carries a version number. A listing ranks the same set. Writes
+    /// allocate numbers above the committed maximum
+    /// (`get_next_version_for_node`), so a number pending in this transaction
+    /// has no committed records and needs no committed query.
     async fn records_with_number(&self, id: FileID, version: u64) -> TinyFSResult<Vec<OplogEntry>> {
-        let mut records: Vec<OplogEntry> = self
-            .query_oplog_rows(&format!(
-                "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
+        let pending: Vec<OplogEntry> = self
+            .pending_records_with_number(id, version)
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            return Ok(pending);
+        }
+        self.query_oplog_rows(&format!(
+            "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
                  AND node_id = '{}' AND version = {version}",
-                id.pond_id(),
-                id.part_id(),
-                id.node_id()
-            ))
-            .await
-            .map_err(error_utils::to_tinyfs_error)?;
-        records.extend(self.pending_records_with_number(id, version).cloned());
-        Ok(records)
+            id.pond_id(),
+            id.part_id(),
+            id.node_id()
+        ))
+        .await
+        .map_err(error_utils::to_tinyfs_error)
     }
 
     /// The record `name` names; see [`RecordName`].
