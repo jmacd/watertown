@@ -684,7 +684,7 @@ mod tests {
         };
         let empty_proof =
             r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#;
-        let point_time = r#"{"watertown.oteljson.point_time":"v2"}"#;
+        let point_time = r#"{"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
         let attributes = tinyfs::version_metadata::ATTRIBUTES_KEY;
         for fields in [
             &[][..],
