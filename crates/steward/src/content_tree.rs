@@ -769,10 +769,14 @@ pub(crate) async fn incremental_spine_inputs_v2(
                     row.size,
                     &node,
                 )?;
-                let _ = series_new
+                if series_new
                     .entry(node.clone())
                     .or_default()
-                    .insert(row.version, data);
+                    .insert(row.version, data)
+                    .is_some()
+                {
+                    return Err(repeated_live_version(&node, row.version));
+                }
             }
             EntryType::DirectoryPhysical => {
                 let content = row.content.clone().unwrap_or_default();
@@ -2032,6 +2036,17 @@ impl SeriesMetadataFold {
     }
 }
 
+/// Steward manifests name a series record by its version number, so a series
+/// with two live records sharing a number cannot be represented. Building
+/// fails instead of keeping one record in place of the other.
+fn repeated_live_version(node: &str, version: i64) -> StewardError {
+    StewardError::Content(format!(
+        "series {node} has more than one live record with version {version}; steward \
+         manifests name series records by version number and cannot hold both. \
+         `pond fsck` lists every such file"
+    ))
+}
+
 fn ordered_series_metadata(
     rows: Vec<SeriesVersionMetaRow>,
     node_desc: &str,
@@ -2046,6 +2061,7 @@ fn ordered_series_metadata(
         })
         .collect();
     let mut versions: BTreeMap<i64, SeriesVersionData> = BTreeMap::new();
+    let mut repeated = BTreeSet::new();
     for row in rows {
         let version = row.version;
         let data = series_version_data(
@@ -2062,12 +2078,19 @@ fn ordered_series_metadata(
             row.size,
             node_desc,
         )?;
-        let _ = versions.insert(version, data);
+        if versions.insert(version, data).is_some() {
+            let _ = repeated.insert(version);
+        }
     }
-    Ok(live_series_versions(&ranges)
+    live_series_versions(&ranges)
         .into_iter()
-        .filter_map(|version| versions.get(&version).cloned())
-        .collect())
+        .filter_map(|version| {
+            if repeated.contains(&version) {
+                return Some(Err(repeated_live_version(node_desc, version)));
+            }
+            versions.get(&version).cloned().map(Ok)
+        })
+        .collect()
 }
 
 /// One committed series version row's identity/bookkeeping metadata, excluding
@@ -2885,6 +2908,7 @@ fn fold_rows(
     // Latest-version facts per node, and per-version blobs for series.
     let mut latest: HashMap<NodeKey, NodeFacts> = HashMap::new();
     let mut series_versions: HashMap<NodeKey, BTreeMap<i64, SeriesVersionData>> = HashMap::new();
+    let mut series_repeated: HashMap<NodeKey, BTreeSet<i64>> = HashMap::new();
     // Collapse range of every series row.  A compaction leaves the superseded
     // per-version rows in the table beside a merged row covering them; the
     // superseded versions are pruned after the scan.
@@ -2912,10 +2936,17 @@ fn fold_rows(
                 row.size,
                 &node_desc,
             )?;
-            let _ = series_versions
+            if series_versions
                 .entry(key.clone())
                 .or_default()
-                .insert(row.version, data);
+                .insert(row.version, data)
+                .is_some()
+            {
+                let _ = series_repeated
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(row.version);
+            }
             series_ranges
                 .entry(key.clone())
                 .or_default()
@@ -2955,6 +2986,15 @@ fn fold_rows(
             Some(ranges) => live_series_versions(ranges),
             None => versions.keys().copied().collect(),
         };
+        if let Some(version) = series_repeated
+            .get(key)
+            .and_then(|repeated| ordered.iter().find(|v| repeated.contains(v)))
+        {
+            return Err(repeated_live_version(
+                &format!("{}/{}", key.0, key.1),
+                *version,
+            ));
+        }
         let items: Vec<SeriesVersionData> = ordered
             .into_iter()
             .filter_map(|version| versions.remove(&version))
@@ -3972,6 +4012,61 @@ mod tests {
             !folded.contains(&expect(&superseded_5)),
             "version 5 lies inside run A's range and must be pruned"
         );
+    }
+
+    #[test]
+    fn fold_refuses_live_series_records_sharing_a_version_number() {
+        use tinyfs::{DirectoryEntry, EntryType, FileID};
+        use tlogfs::schema::encode_directory_entries;
+
+        let pond = tinyfs::local_pond_uuid();
+        let dir_id = FileID::root_for(pond);
+        let series_id =
+            FileID::new_in_partition(dir_id.part_id(), EntryType::FilePhysicalSeries, pond);
+        let series_row = |version: i64, timestamp: i64, through: Option<i64>| {
+            let content = format!("blob-{version}-{timestamp}").into_bytes();
+            let mut row =
+                OplogEntry::new_small_file(series_id, timestamp, version, content.clone(), 1);
+            row.collapsed_through = through;
+            let hash = sync_store::content::file_leaf_hash(&content, None, None, None)
+                .expect("file leaf hash");
+            row.logical_leaf_hash = Some(hash.to_hex());
+            row.logical_count = Some(content.len() as i64);
+            row
+        };
+        let dir_content = encode_directory_entries(&[DirectoryEntry::new(
+            "series".to_string(),
+            series_id.node_id(),
+            EntryType::FilePhysicalSeries,
+            1,
+        )])
+        .expect("encode directory");
+        let dir_row = OplogEntry::new_inline(dir_id, 1, 1, dir_content, 1);
+
+        // Two live records with version 2: a manifest cannot hold both.
+        let rows = vec![
+            dir_row.clone(),
+            series_row(1, 1, None),
+            series_row(2, 2, None),
+            series_row(2, 3, None),
+        ];
+        let Err(error) = fold_rows(rows, &pond.to_string(), None) else {
+            panic!("a repeated live version must not fold");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("more than one live record with version 2"),
+            "{error}"
+        );
+
+        // The same repeat inside a merged run's range is superseded and folds.
+        let rows = vec![
+            dir_row,
+            series_row(2, 2, None),
+            series_row(2, 3, None),
+            series_row(5, 5, Some(4)),
+        ];
+        let _ = fold_rows(rows, &pond.to_string(), None).expect("superseded repeat folds");
     }
 
     #[tokio::test]
