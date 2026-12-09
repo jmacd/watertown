@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Caspar Water Company
+# SPDX-License-Identifier: Apache-2.0
+[submodule "sprintr"]
+	path = sprintr
+	url = https://github.com/jmacd/sprintr.git
