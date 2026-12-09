@@ -20,7 +20,7 @@ impl JoinSetTracer for DataFusionTasks {
         if Context::current().span().is_none() {
             return future;
         }
-        Box::pin(future.instrument(span!("DataFusion task").into_owner()))
+        Box::pin(future.instrument(span!("DataFusion task")))
     }
 
     fn trace_block(
@@ -30,7 +30,7 @@ impl JoinSetTracer for DataFusionTasks {
         if Context::current().span().is_none() {
             return work;
         }
-        let owner = span!("DataFusion blocking task").into_owner();
+        let owner = span!("DataFusion blocking task");
         Box::new(move || owner.in_scope(work))
     }
 }
@@ -51,7 +51,7 @@ pub(super) fn record(dest: &Path, work: impl FnOnce() -> Result<()>) -> Result<(
     create_tables(staging.path())?;
     let directory = staging.path().to_owned();
     let sink = BatchSink::new(
-        uuid::Uuid::new_v4().as_u128().try_into()?,
+        utilities::recording::execution_guid(),
         "watertown".into(),
         1024u16.try_into()?,
         (8usize << 20).try_into()?,

@@ -79,6 +79,9 @@ Open the printed loopback address, select a span and choose **Trace waterfall**.
 Open `cold` the same way to compare. The query goes from two buckets/two samples
 to four/four. The **roll up source** span records the decision and the file
 version selection; a retained version is a scan input, not a physical read counter.
+Select a DataFusion task spawned by a committed version lookup and follow
+**watertown.requested_by** in its start record to the exact lookup, including
+the file ID and version. Tasks spawned outside that lookup carry no such link.
 
 ## Guides and reference
 

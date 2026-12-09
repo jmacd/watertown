@@ -5225,15 +5225,16 @@ impl InnerState {
         if !pending.is_empty() {
             return Ok(pending);
         }
-        self.query_oplog_rows(&format!(
+        let sql = format!(
             "SELECT * FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' \
                  AND node_id = '{}' AND version = {version}",
             id.pond_id(),
             id.part_id(),
             id.node_id()
-        ))
-        .await
-        .map_err(error_utils::to_tinyfs_error)
+        );
+        utilities::recording::oplog_lookup(id, version, self.query_oplog_rows(&sql))
+            .await
+            .map_err(error_utils::to_tinyfs_error)
     }
 
     /// The record `name` names; see [`RecordName`].

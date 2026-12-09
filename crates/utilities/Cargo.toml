@@ -16,10 +16,11 @@ keywords.workspace = true
 description.workspace = true
 
 [features]
-sprintr = ["dep:sprintr-prototype"]
+sprintr = ["dep:sprintr-prototype", "dep:uuid"]
 
 [dependencies]
 sprintr-prototype = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 chrono.workspace = true
 arrow.workspace = true
 arrow-array = { workspace = true }
