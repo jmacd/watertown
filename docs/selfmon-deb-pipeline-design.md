@@ -123,13 +123,14 @@ promote latest -> prod).
 
 - `needs: check`; matrix `{amd64: ubuntu-latest, arm64: ubuntu-24.04-arm}`
   (the same runners as `build-container`).
-- Gate like `build-container`: always on `main`/`workflow_dispatch`; on pull
-  requests only when the `build-container` label is present.
+- Gate like `build-container`: always on `main` (push or manual run); on pull
+  requests only when the `build-container` label is present; never from
+  another branch.
 - Steps: checkout; setup Rust (`dtolnay/rust-toolchain@stable`); setup Node 18;
   `apt-get install -y brotli`; `cargo install cargo-deb`; install `oras` from a
   pinned release tarball; `make vendor`; `cargo deb -p cmd`.
 - Tags on `ghcr.io/jmacd/duckpond/pond-deb`:
-  - `main` / `workflow_dispatch`: `latest-<arch>` plus `sha-<short>-<arch>`.
+  - `main`: `latest-<arch>` plus `sha-<short>-<arch>`.
   - `pull_request`: `pr-<n>-<arch>`.
 - Publish with `oras push <pkg>:<tag> target/debian/duckpond_*_<arch>.deb`
   using a Debian media type (e.g. `application/vnd.debian.binary-package`).

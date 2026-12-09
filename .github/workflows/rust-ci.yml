@@ -165,11 +165,14 @@ jobs:
   build-container:
     name: Build & Publish Container (${{ matrix.arch }})
     needs: [check, version]
-    # Run on main/tags always, on PRs only with 'build-container' label
+    # Publish from main (as `latest`), or from a PR with the 'build-container'
+    # label (as `pr-N`). A manual run from another branch only checks and
+    # tests: its image would otherwise be tagged `latest`.
     if: |
       needs.check.result == 'success' && needs.version.result == 'success' && (
-        github.event_name != 'pull_request' ||
-        contains(github.event.pull_request.labels.*.name, 'build-container')
+        github.ref == 'refs/heads/main' ||
+        (github.event_name == 'pull_request' &&
+          contains(github.event.pull_request.labels.*.name, 'build-container'))
       )
     strategy:
       fail-fast: false
@@ -382,12 +385,12 @@ jobs:
   build-deb:
     name: Build & Publish Deb (${{ matrix.arch }})
     needs: [check, version]
-    # Same gate as build-container: always on main/workflow_dispatch, on PRs
-    # only when the 'build-container' label is present.
+    # Same gate as build-container.
     if: |
       needs.check.result == 'success' && needs.version.result == 'success' && (
-        github.event_name != 'pull_request' ||
-        contains(github.event.pull_request.labels.*.name, 'build-container')
+        github.ref == 'refs/heads/main' ||
+        (github.event_name == 'pull_request' &&
+          contains(github.event.pull_request.labels.*.name, 'build-container'))
       )
     strategy:
       fail-fast: false
