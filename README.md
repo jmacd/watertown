@@ -83,6 +83,13 @@ Select a DataFusion task spawned by a committed version lookup and follow
 **watertown.requested_by** in its start record to the exact lookup, including
 the file ID and version. Tasks spawned outside that lookup carry no such link.
 
+In the waterfall use **Label rows by** to switch between the recorded name,
+`watertown.operation` (for example **Find bucket bounds**, **Write sealed
+segment**, or **Recompute hot window**) and `datafusion.operator_context`.
+The latter names the physical operator and output partition active when work
+was spawned. A task outside an observed operator keeps its recorded name.
+Each partition's timeline also links to its node in the optimized plan.
+
 ## Guides and reference
 
 | Task | Tested entry point / reference |
