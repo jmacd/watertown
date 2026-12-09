@@ -348,3 +348,29 @@ repeat_count: 1
 
     Ok(())
 }
+
+/// A `/system` that cannot be resolved is an error, not "no post-commit
+/// configs": skipping post-commit runs would leave their outputs stale with
+/// nothing in the run log.
+#[tokio::test]
+async fn unresolvable_system_dir_fails_post_commit_discovery() -> Result<()> {
+    let temp_dir = tempdir()?;
+    let mut ship = Ship::create_pond(&temp_dir.path().join("pond"), "test-host")
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to initialize pond: {}", e))?;
+
+    let tx = ship
+        .begin_write(&PondUserMetadata::new(vec!["test".to_string()]))
+        .await?;
+    _ = tx
+        .root()
+        .await?
+        .create_symlink_path("/system", "/missing")
+        .await?;
+    let error = tx
+        .commit()
+        .await
+        .expect_err("a dangling /system must fail post-commit discovery");
+    assert!(error.to_string().contains("/missing"), "{error}");
+    Ok(())
+}

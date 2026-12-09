@@ -1144,19 +1144,25 @@ impl<'a> StewardTransactionGuard<'a> {
             .await
             .map_err(|e| StewardError::DataInit(tlogfs::TLogFSError::TinyFS(e)))?;
 
-        // Check if /system/run exists before trying to match
+        // No /system or no /system/run means no configs. Any other failure,
+        // including a dangling link on the way, is an error: skipping
+        // post-commit runs would leave their outputs stale without a trace.
+        const RUN_DIR: &str = "/system/run";
         debug!(
-            "Checking for /system/run directory at txn_seq={}",
+            "Checking for {RUN_DIR} directory at txn_seq={}",
             self.txn_meta.txn_seq
         );
-        match root.resolve_path("/system/run").await {
-            Ok((_wd, _lookup)) => {
-                debug!("Resolved /system/run");
-            }
-            Err(e) => {
-                debug!("Failed to resolve /system/run: {}", e);
+        match root.resolve_path(RUN_DIR).await {
+            Ok((_, tinyfs::Lookup::NotFound(..))) => {
+                debug!("{RUN_DIR} does not exist");
                 return Ok((Vec::new(), Vec::new()));
             }
+            Err(tinyfs::Error::NotFound(missing)) if missing == Path::new(RUN_DIR) => {
+                debug!("/system does not exist");
+                return Ok((Vec::new(), Vec::new()));
+            }
+            Ok(_) => debug!("Resolved {RUN_DIR}"),
+            Err(e) => return Err(StewardError::DataInit(tlogfs::TLogFSError::TinyFS(e))),
         }
 
         // Use collect_matches to find all configs in /system/run/*
