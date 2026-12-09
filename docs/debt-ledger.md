@@ -12,25 +12,17 @@ Watertown line numbers are as of `fc19e338`; caspar.water paths are prefixed
 
 ## 1. Errors that become ordinary results
 
-The owner's rule is that no failure is silent. Each entry below turns an
-operational error into a value that a caller cannot tell apart from a normal
-answer.
+The eight sites first listed here are fixed on `jmacd/more_stable`: steward
+post-commit discovery, tlogfs table opening and SQL source deregistration,
+sync-store publication version and checkpoint history, sitegen's status grid,
+and caspar.water's `measure-pond.sh`. Each now separates the one expected
+absence from every other error and propagates the rest.
 
-| Where | What happens | Failure it allows |
-|---|---|---|
-| `crates/steward/src/guard.rs:1151-1158` | Any error resolving `/system/run` is logged at `debug` and returns no post-commit factories. | An unreadable `/system/run` skips every monitor-report and post-commit run, and `status.json` goes stale with nothing in the run log. |
-| `crates/tlogfs/src/persistence.rs:610-618` | `peek_pond_id` returns `Ok(None)` when the Delta table fails to open or snapshot. | A corrupt or unreachable table reads as "no pond id yet", and the caller falls back to the control-table cache. |
-| `crates/tlogfs/src/persistence.rs:888-894` | A snapshot error becomes empty partition columns and is reported as `LegacyPartitionLayout`. | An I/O failure is diagnosed as an old layout, which points the operator at a migration instead of the real fault. |
-| `crates/tlogfs/src/query/sql_executor.rs:94-95` | The result of deregistering the previous `source` table is discarded. | A failed deregistration leaves a stale binding that a later query in the session can read. |
-| `crates/sync-store/src/publication.rs:356-359` | `version()` returns `0` when the Delta table has no version. | Callers receive a valid-looking version for a table whose state is unknown. |
-| `crates/sync-store/src/tlog/checkpoint.rs:214` | `filter_map(parse_history_line)` drops every malformed history line, at any position. | Corruption in the middle of checkpoint history hides checkpoints, and recovery proceeds from older ones. |
-| `crates/sitegen/src/factory/mod.rs:898-906` | A failed `status_grid` discovery logs `warn` and renders an empty grid. | A broken journal pattern publishes a status page with no units, which reads as "nothing to report". |
-| `caspar.water:config/scripts/measure-pond.sh:136-145` | A failed `pond log` yields transaction sequence `0`; a failed `du` yields size `0`. | Pond measurements record plausible zeros instead of a failure. |
-
-**Resolution:** each site distinguishes the one expected absence (for example
-`NotFound`, or an incomplete trailing line) from every other error and
-propagates the rest. Clippy's `let_underscore_must_use` and a review rule
-against `.ok()` on `Result`s from storage would keep the class from returning.
+What remains is keeping the class from returning. The workspace denies
+`unused_results`, so discarding a `Result` is written `_ = ...` or
+`let _ = ...` and passes review as ordinary code. A lint or review rule that
+flags discarded `Result`s from storage and catalog calls, and `.ok()` on them,
+would catch new copies.
 
 ## 2. Rules with more than one owner
 
