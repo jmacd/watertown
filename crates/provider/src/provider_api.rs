@@ -136,9 +136,9 @@ impl Provider {
 
         // Check for wildcards - caller should expand patterns
         let path = url.path();
-        if path.contains('*') || path.contains('?') {
+        if !crate::sources::is_exact(path) {
             return Err(Error::InvalidUrl(format!(
-                "URL '{}' contains wildcards. Caller must expand patterns using TinyFS collect_matches() and call create_table_provider() for each file.",
+                "URL '{}' contains wildcards. Caller must expand patterns and call create_table_provider() for each file.",
                 url_str
             )));
         }
@@ -417,20 +417,14 @@ impl Provider {
     {
         let url = Url::parse(url_str)?;
         let path = url.path();
-        let has_wildcards = path.contains('*') || path.contains('?');
 
-        if has_wildcards {
-            // Expand pattern
-            let root = self.root().await?;
-            let matches = root.collect_matches(path).await.map_err(|e| {
-                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
-            })?;
-
+        if !crate::sources::is_exact(path) {
+            let matches = self.glob_members(&url).await?;
             if matches.is_empty() {
                 return Err(Error::NoFilesMatched(url_str.to_string()));
             }
 
-            for (node_path, _captures) in &matches {
+            for node_path in &matches {
                 let file_path = node_path.path();
                 let file_url = url.with_path(&file_path.to_string_lossy());
                 let file_url_str = file_url.to_string();
@@ -512,6 +506,21 @@ impl Provider {
     }
 
     /// Resolve a URL's path to the node it names.
+    /// The files a glob URL matches, resolved by [`crate::sources`]: links
+    /// are followed, directories are not sources, and a dangling link is an
+    /// error. Readability is left to the reader.
+    async fn glob_members(&self, url: &Url) -> Result<Vec<tinyfs::NodePath>> {
+        let root = self.root().await?;
+        let matches = crate::sources::resolve_pattern(&root, url, None)
+            .await
+            .map_err(|error| Error::InvalidUrl(error.to_string()))?;
+        Ok(crate::sources::require_members(url, matches)
+            .map_err(|error| Error::InvalidUrl(error.to_string()))?
+            .into_iter()
+            .map(|member| member.node)
+            .collect())
+    }
+
     async fn resolve_url_node(&self, url: &Url) -> Result<tinyfs::NodePath> {
         use tinyfs::Lookup;
 
@@ -836,28 +845,13 @@ impl Provider {
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let url = Url::parse(url_str)?;
-        let path = url.path();
-        let has_wildcards = path.contains('*') || path.contains('?');
-
-        if !has_wildcards {
+        if crate::sources::is_exact(url.path()) {
             // Single file -- delegate directly
             return self
                 .create_table_provider_bounded(url_str, ctx, bounds)
                 .await;
         }
-
-        let matches = self
-            .root()
-            .await?
-            .collect_matches(path)
-            .await
-            .map_err(|e| {
-                Error::InvalidUrl(format!("Pattern expansion failed for '{}': {}", path, e))
-            })?;
-        let files = matches
-            .into_iter()
-            .map(|(node, _)| node)
-            .collect::<Vec<_>>();
+        let files = self.glob_members(&url).await?;
         self.create_provider_for_nodes_bounded(&url, &files, ctx, bounds)
             .await
     }
@@ -979,17 +973,14 @@ impl Provider {
         let Some(context) = self.provider_context.as_ref() else {
             return Ok(None);
         };
-        let root = self.root().await?;
-        let nodes = if url.path().contains('*') || url.path().contains('?') {
-            root.collect_matches(url.path()).await.map_err(|error| {
-                Error::InvalidUrl(format!("Event-time pattern '{}': {error}", url.path()))
-            })?
+        let nodes = if crate::sources::is_exact(url.path()) {
+            vec![self.resolve_url_node(&url).await?]
         } else {
-            vec![(self.resolve_url_node(&url).await?, Vec::new())]
+            self.glob_members(&url).await?
         };
         let mut common = None;
         let mut legacy_nodes = Vec::new();
-        for (node, _) in nodes {
+        for node in nodes {
             let id = node.id();
             let mut legacy = Vec::new();
             let column = if id.entry_type().is_dynamic() && format.is_none() {
@@ -1140,23 +1131,12 @@ impl Provider {
         url_str: &str,
     ) -> Result<Option<tinyfs::QueryLineage>> {
         let url = Url::parse(url_str)?;
-        let root = self.root().await?;
-        let matches = if url.path().contains('*') || url.path().contains('?') {
-            root.collect_matches(url.path()).await.map_err(|error| {
-                Error::InvalidUrl(format!(
-                    "Lineage pattern expansion failed for '{}': {error}",
-                    url.path()
-                ))
-            })?
+        let files = if crate::sources::is_exact(url.path()) {
+            vec![self.resolve_url_node(&url).await?]
         } else {
-            vec![(self.resolve_url_node(&url).await?, Vec::new())]
+            self.glob_members(&url).await?
         };
-        self.query_lineage_for_nodes(
-            &url,
-            matches.into_iter().map(|(node, _)| node).collect(),
-            false,
-        )
-        .await
+        self.query_lineage_for_nodes(&url, files, false).await
     }
 
     pub(crate) async fn query_lineage_for_nodes(

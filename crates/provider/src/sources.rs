@@ -155,7 +155,8 @@ fn entry_types_for(url: &Url, entry_type: EntryType) -> tinyfs::Result<Vec<Entry
     })
 }
 
-fn is_exact(path: &str) -> bool {
+/// Whether a pattern path names one entry rather than a glob.
+pub(crate) fn is_exact(path: &str) -> bool {
     !path.contains('*') && !path.contains('?') && !path.contains('[')
 }
 
