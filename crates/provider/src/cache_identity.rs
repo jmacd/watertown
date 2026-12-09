@@ -55,21 +55,28 @@ macro_rules! recipes {
 
 recipes! {
     /// The oteljson per-file pivot and the contribution proofs used to prune it.
-    OtelJsonRows => "oteljson-rows", "unset";
+    OtelJsonRows => "oteljson-rows",
+        "ed4193fde33a3ffb81d2c54843ca0b1aa414acc9dec6b63e841d13db661b426d";
     /// The jsonlogs proof that every row lies within a version's recorded
     /// microsecond bounds.
-    JsonlogsMicrosProof => "jsonlogs-micros-proof", "unset";
+    JsonlogsMicrosProof => "jsonlogs-micros-proof",
+        "8fc7826b857faa96597cf149bc322d86ace3a845fb6ce8da589b43397b997ef1";
     /// The pump-state classifier.
-    PumpState => "pump-state", "unset";
+    PumpState => "pump-state",
+        "b8404c6623e814e4aeb5143b52b1f34df7be5c15ecd62e5bc6db0b200eae15e8";
     /// Timestamp-local SQL derivation.
-    SqlDerived => "timestamp-local-sql", "unset";
+    SqlDerived => "timestamp-local-sql",
+        "c8f4b62e601aa14a4e9e5247581566df33a306670a3cd6eabf473d9e5c812f43";
     /// The timeseries pivot.
-    TimeseriesPivot => "timeseries-pivot", "unset";
+    TimeseriesPivot => "timeseries-pivot",
+        "dda147962b867f9b6c03bc3003dddeb95f0deec9ff6ec25034f2417068305511";
     /// The timeseries join.
-    TimeseriesJoin => "timeseries-join", "unset";
+    TimeseriesJoin => "timeseries-join",
+        "80b98e5853792af86f4fb464b03ee52ab204bb5d6aa0011d803b2c53ddceb980";
     /// Temporal reduction: its output, segment layout, schema and source
     /// caches, and captured partitions.
-    TemporalReduce => "temporal-reduce", "unset";
+    TemporalReduce => "temporal-reduce",
+        "23e191b9d37c19d823ac083171b5c880dc6f95aced1fe7ee014d1d7ab71db6d1";
 }
 
 impl Recipe {
