@@ -92,8 +92,9 @@ impl Provider {
     /// Uses global format registry to look up format providers by scheme.
     /// Streams data into MemTable.
     ///
-    /// NOTE: Does NOT support wildcard patterns. Callers must expand patterns
-    /// using TinyFS collect_matches() and call this method for each matched file.
+    /// Reads one file. A pattern URL is an error that names
+    /// [`Provider::create_provider_for_url`], which expands the pattern through
+    /// the source resolver.
     ///
     /// # Arguments
     ///
@@ -138,7 +139,7 @@ impl Provider {
         let path = url.path();
         if !crate::sources::is_exact(path) {
             return Err(Error::InvalidUrl(format!(
-                "URL '{}' contains wildcards. Caller must expand patterns and call create_table_provider() for each file.",
+                "URL '{}' contains wildcards; read a pattern with create_provider_for_url(), which expands it through the source resolver",
                 url_str
             )));
         }
@@ -2033,8 +2034,8 @@ mod tests {
             "Error should explain wildcards are not allowed"
         );
         assert!(
-            err_msg.contains("collect_matches()"),
-            "Error should guide to use collect_matches"
+            err_msg.contains("create_provider_for_url()"),
+            "Error should name the pattern reader: {err_msg}"
         );
 
         Ok(())
