@@ -159,19 +159,19 @@ pub async fn assert_active_transaction_read_write(
         "version timestamps must be nondecreasing"
     );
     assert_eq!(
-        root.read_file_version(BYTE_SERIES_PATH, versions[0].version)
+        root.read_file_version(BYTE_SERIES_PATH, versions[0].record_name())
             .await?,
         FIRST_VERSION_CONTENT
     );
     assert_eq!(
-        root.read_file_version(BYTE_SERIES_PATH, versions[1].version)
+        root.read_file_version(BYTE_SERIES_PATH, versions[1].record_name())
             .await?,
         SECOND_VERSION_CONTENT
     );
 
     let mut reader = context
         .persistence
-        .open_file_version(file_id, versions[1].version)
+        .open_file_version(file_id, versions[1].record_name())
         .await?;
     _ = reader
         .seek(SeekFrom::Start(1))
@@ -187,7 +187,7 @@ pub async fn assert_active_transaction_read_write(
     assert_eq!(
         context
             .persistence
-            .read_file_version_range(file_id, versions[1].version, 7..u64::MAX)
+            .read_file_version_range(file_id, versions[1].record_name(), 7..u64::MAX)
             .await?
             .as_ref(),
         b"version",
@@ -196,7 +196,7 @@ pub async fn assert_active_transaction_read_write(
     assert!(
         context
             .persistence
-            .read_file_version_range(file_id, versions[1].version, 15..16)
+            .read_file_version_range(file_id, versions[1].record_name(), 15..16)
             .await
             .is_err(),
         "a range starting beyond EOF must fail"

@@ -810,21 +810,7 @@ fn validate_sql_derived_config(config: &[u8]) -> TinyFSResult<Value> {
             ));
         }
 
-        // Validate scheme is recognized (no fallback for unknown schemes)
-        let scheme = pattern_url.scheme();
-        const BUILTIN_SCHEMES: &[&str] = &["file", "series", "table", "data"];
-        let is_known = BUILTIN_SCHEMES.contains(&scheme)
-            || crate::FormatRegistry::get_provider(scheme).is_some();
-        if !is_known {
-            let mut known: Vec<&str> = BUILTIN_SCHEMES.to_vec();
-            known.extend(crate::FormatRegistry::list_providers());
-            return Err(tinyfs::Error::Other(format!(
-                "Unknown URL scheme '{}' in pattern '{}'. Known schemes: {}",
-                scheme,
-                pattern_url,
-                known.join(", ")
-            )));
-        }
+        crate::SchemeRegistry::check_table_scheme(pattern_url)?;
     }
 
     // Validate query if provided (now optional)
@@ -1058,11 +1044,8 @@ impl SqlDerivedFile {
                 let set = crate::format_cache::glob_cached_set_bounded(
                     cache_dir, scheme, &nodes, &bounds,
                 );
-                if !set.requires_series_reader() {
-                    return self.apply_provider_wrapper(
-                        set.table_provider(datafusion_ctx).await.map_other()?,
-                    );
-                }
+                return self
+                    .apply_provider_wrapper(set.table_provider(datafusion_ctx).await.map_other()?);
             }
 
             let mut table_providers = Vec::with_capacity(queryable_files.len());

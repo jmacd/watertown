@@ -10,6 +10,7 @@ pub mod registry;
 pub mod testing;
 pub mod transform;
 
+mod contribution;
 mod datafusion_functions;
 mod error;
 mod format;
@@ -33,7 +34,7 @@ pub use datafusion_functions::{counter_delta_udwf, register_datafusion_functions
 pub use error::{Error, Result};
 pub use factory::dynamic_dir::{DynamicDirConfig, DynamicDirDirectory, DynamicDirEntry};
 pub use factory::sql_derived::SqlDerivedConfig;
-pub use format::FormatProvider;
+pub use format::{ChunkRows, FormatProvider};
 pub use format_registry::{FORMAT_PROVIDERS, FormatProviderEntry, FormatRegistry};
 pub use provider_api::Provider;
 pub use registry::{
@@ -521,21 +522,19 @@ async fn open_pond_url_bounded(
     mut bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
     let node = root.get_node_path(url.path()).await?;
-    if url.scheme() == "oteljson"
-        && node.id().entry_type() == tinyfs::EntryType::FilePhysicalSeries
+    if node.id().entry_type() == tinyfs::EntryType::FilePhysicalSeries
         && let Some(lo) = bounds.event_time_lo
+        && let Some(rule) = contribution::ContributionRule::for_format_scheme(url.scheme())
     {
-        // The byte reader compares raw maxima. Widen its cutoff just enough
-        // to retain every chunk whose maximum is not a proven OTLP point bound.
+        // The byte reader compares recorded maxima. Widen its cutoff just
+        // enough to retain every version whose recorded maximum the format
+        // does not vouch for as the maximum of its rows.
         let versions = root.list_file_versions(url.path()).await?;
         if let Some(oldest) = versions
             .iter()
             .filter_map(|v| {
                 let hi = format_cache::version_max_event_time(v)?;
-                (v.size > 0
-                    && hi < lo
-                    && format_cache::version_event_time_range("oteljson", v).is_none())
-                .then_some(hi)
+                (v.size > 0 && hi < lo && rule.of(v).max_event_time() != Some(hi)).then_some(hi)
             })
             .min()
         {

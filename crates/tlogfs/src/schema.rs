@@ -445,14 +445,18 @@ pub(crate) fn live_series_indices(rows: &[(i64, CollapseRange)]) -> Vec<usize> {
 /// One content-order sort followed by a linear range-containment sweep.
 #[must_use]
 pub fn live_series_entries(records: &[OplogEntry]) -> Vec<&OplogEntry> {
-    let rows: Vec<(i64, CollapseRange)> = records
+    // Records sharing a version number take their record-name rank order, so
+    // the byte stream does not depend on the order a query returned them in.
+    let mut ranked: Vec<&OplogEntry> = records.iter().collect();
+    tinyfs::persistence::rank_records(&mut ranked, |e| (e.timestamp, e.blake3.as_deref()));
+    let rows: Vec<(i64, CollapseRange)> = ranked
         .iter()
         .map(|e| (e.version, CollapseRange::of(e)))
         .collect();
 
     live_series_indices(&rows)
         .into_iter()
-        .map(|i| &records[i])
+        .map(|i| ranked[i])
         .collect()
 }
 
@@ -1191,6 +1195,27 @@ mod tests {
             (7, CollapseRange::new(7, None, None)),
         ];
         assert_eq!(live_series_indices(&rows), [2, 4, 3]);
+    }
+
+    /// Records sharing a version number read in record-name rank order
+    /// (creation timestamp, then content hash), whatever order a query
+    /// returned them in.
+    #[test]
+    fn live_series_entries_order_records_sharing_a_version_by_rank() {
+        let id = FileID::new_in_partition(
+            FileID::root_for(tinyfs::local_pond_uuid()).part_id(),
+            EntryType::FilePhysicalSeries,
+            tinyfs::local_pond_uuid(),
+        );
+        let entry = |version, timestamp, content: &[u8]| {
+            OplogEntry::new_small_file(id, timestamp, version, content.to_vec(), 0)
+        };
+        let records = [entry(2, 30, b"c"), entry(1, 50, b"a"), entry(2, 10, b"b")];
+        let read: Vec<_> = live_series_entries(&records)
+            .into_iter()
+            .map(|e| e.content.clone().unwrap())
+            .collect();
+        assert_eq!(read, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
     }
 
     /// `live_series_entries` (the `OplogEntry`-based counterpart) must agree

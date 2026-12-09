@@ -105,7 +105,7 @@ async fn test_memory_writer_propagates_store_failure_and_recovers() {
     assert_eq!(versions.len(), 1);
     assert_eq!(
         persistence
-            .read_file_version(id, versions[0].version)
+            .read_file_version(id, versions[0].record_name())
             .await
             .unwrap(),
         b"persisted"
@@ -818,20 +818,23 @@ async fn test_memory_persistence_version_range_and_reader() {
 
     assert_eq!(
         persistence
-            .read_file_version_range(id, 1, 3..7)
+            .read_file_version_range(id, crate::RecordName::first(1), 3..7)
             .await
             .unwrap(),
         b"3456".as_slice()
     );
     assert_eq!(
         persistence
-            .read_file_version_range(id, 1, 8..20)
+            .read_file_version_range(id, crate::RecordName::first(1), 8..20)
             .await
             .unwrap(),
         b"89".as_slice()
     );
 
-    let mut reader = persistence.open_file_version(id, 1).await.unwrap();
+    let mut reader = persistence
+        .open_file_version(id, crate::RecordName::first(1))
+        .await
+        .unwrap();
     _ = reader.seek(std::io::SeekFrom::Start(5)).await.unwrap();
     let mut tail = Vec::new();
     _ = reader.read_to_end(&mut tail).await.unwrap();

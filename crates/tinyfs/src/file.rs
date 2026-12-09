@@ -126,6 +126,19 @@ impl SeriesReadBounds {
         };
         event_time_ok && version_ok
     }
+
+    /// Whether a live version adds rows to this bounded read: a proven-empty
+    /// version never does, and other versions are compared on their maximum
+    /// event time and their read watermark.
+    #[must_use]
+    pub fn retains_version(
+        &self,
+        version: &crate::FileVersionInfo,
+        contribution: crate::version_metadata::Contribution,
+    ) -> bool {
+        contribution != crate::version_metadata::Contribution::Empty
+            && self.retains(contribution.max_event_time(), version.read_watermark())
+    }
 }
 
 /// Trait for writers that can accept file metadata (e.g., temporal bounds from parquet)

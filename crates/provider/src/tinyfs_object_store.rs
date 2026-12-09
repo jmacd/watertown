@@ -57,7 +57,7 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
         &self,
         location: &ObjectPath,
         series_info: &FileSeriesInfo,
-        version_num: Option<u64>,
+        version_num: Option<tinyfs::RecordName>,
     ) -> ObjectStoreResult<ObjectMeta> {
         match version_num {
             Some(version) => {
@@ -65,7 +65,7 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
                 let version_info = series_info
                     .versions
                     .iter()
-                    .find(|v| v.version == version)
+                    .find(|v| v.record_name() == version)
                     .ok_or_else(|| object_store::Error::NotFound {
                         path: location.to_string(),
                         source: format!("Version {} not found", version).into(),
@@ -84,7 +84,7 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
                 let latest_version = series_info
                     .versions
                     .iter()
-                    .max_by_key(|v| v.version)
+                    .max_by_key(|v| v.record_name())
                     .ok_or_else(|| object_store::Error::NotFound {
                         path: location.to_string(),
                         source: "No versions found".into(),
@@ -106,7 +106,10 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
     /// Expected formats:
     /// Parse versioned path to extract series_id and version number using canonical parser
     /// Returns (series_key, version_number) where series_key is for registry lookup
-    fn parse_versioned_path(&self, path: &ObjectPath) -> ObjectStoreResult<(String, Option<u64>)> {
+    fn parse_versioned_path(
+        &self,
+        path: &ObjectPath,
+    ) -> ObjectStoreResult<(String, Option<tinyfs::RecordName>)> {
         let path_str = path.as_ref();
 
         // Use canonical parser for consistency
@@ -290,7 +293,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                 series_info
                     .versions
                     .iter()
-                    .map(|v| v.version)
+                    .map(tinyfs::FileVersionInfo::record_name)
                     .max()
                     .ok_or_else(|| object_store::Error::NotFound {
                         path: location.to_string(),
@@ -434,7 +437,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
 
                             for version_info in versions {
                                 // Filter by prefix before creating path
-                                let version_path = TinyFsPathBuilder::specific_version(&file_id, version_info.version);
+                                let version_path = TinyFsPathBuilder::specific_version(&file_id, version_info.record_name());
                                 if !version_path.starts_with(prefix_str) {
                                     debug!("ObjectStore skipping version {version_path} (doesn't match prefix {prefix_str})");
                                     continue;
@@ -520,7 +523,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
 #[derive(Debug, Clone)]
 struct TinyFsPath {
     file_id: tinyfs::FileID,
-    version: Option<u64>, // None = all versions, Some(n) = specific version n
+    version: Option<tinyfs::RecordName>, // None = all versions, Some(n) = one record
 }
 
 /// Single canonical method to parse all TinyFS path formats
@@ -595,7 +598,7 @@ fn parse_tinyfs_path(path: &str, default_pond_id: uuid7::Uuid) -> Result<TinyFsP
                 )
             })?;
         let version_num = version_str
-            .parse::<u64>()
+            .parse::<tinyfs::RecordName>()
             .map_err(|_| format!("Invalid version number: {}", version_str))?;
         Some(version_num)
     } else {
@@ -658,8 +661,56 @@ mod tests {
             .store_file_version(id, 1, content.clone())
             .await
             .unwrap();
-        let path = ObjectPath::from(TinyFsPathBuilder::specific_version(&id, 1));
+        let path = ObjectPath::from(TinyFsPathBuilder::specific_version(
+            &id,
+            tinyfs::RecordName::first(1),
+        ));
         (TinyFsObjectStore::new(persistence), path, content)
+    }
+
+    #[tokio::test]
+    async fn each_record_sharing_a_version_number_has_its_own_path() {
+        use futures::TryStreamExt;
+
+        let persistence = MemoryPersistence::default();
+        let id = FileID::new_in_partition(
+            PartID::root(),
+            EntryType::TablePhysicalVersion,
+            tinyfs::local_pond_uuid(),
+        );
+        for content in [b"first".to_vec(), b"second".to_vec()] {
+            persistence
+                .store_file_version(id, 1, content)
+                .await
+                .unwrap();
+        }
+        let records = persistence.list_file_versions(id).await.unwrap();
+        let store = TinyFsObjectStore::new(persistence);
+
+        let mut listed: Vec<String> = store
+            .list(Some(&ObjectPath::from(TinyFsPathBuilder::all_versions(
+                &id,
+            ))))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        listed.sort();
+        let mut expected: Vec<String> = records
+            .iter()
+            .map(|r| TinyFsPathBuilder::specific_version(&id, r.record_name()))
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert!(listed[1].ends_with("/version/1_1.parquet"), "{listed:?}");
+
+        let mut contents = Vec::new();
+        for path in &listed {
+            let bytes = store.get(&ObjectPath::from(path.as_str())).await.unwrap();
+            contents.push(bytes.bytes().await.unwrap().to_vec());
+        }
+        contents.sort();
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[tokio::test]

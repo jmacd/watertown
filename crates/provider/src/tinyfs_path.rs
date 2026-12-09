@@ -24,9 +24,10 @@ impl TinyFsPathBuilder {
         )
     }
 
-    /// Create path for specific version: "pond/{pond_id}/part/{part_id}/node/{node_id}/version/{version}.parquet"
+    /// Create path for one record: "pond/{pond_id}/part/{part_id}/node/{node_id}/version/{record}.parquet",
+    /// where `{record}` is `N` for the first record of version `N` and `N_k` otherwise.
     #[must_use]
-    pub fn specific_version(file_id: &FileID, version: u64) -> String {
+    pub fn specific_version(file_id: &FileID, version: tinyfs::RecordName) -> String {
         format!(
             "pond/{}/part/{}/node/{}/version/{}.parquet",
             file_id.pond_id(),
@@ -44,7 +45,7 @@ impl TinyFsPathBuilder {
 
     /// Create tinyfs:// URL for specific version  
     #[must_use]
-    pub fn url_specific_version(file_id: &FileID, version: u64) -> String {
+    pub fn url_specific_version(file_id: &FileID, version: tinyfs::RecordName) -> String {
         format!("tinyfs:///{}", Self::specific_version(file_id, version))
     }
 
@@ -78,7 +79,7 @@ mod tests {
         assert!(path.ends_with("/version/"));
 
         // Test specific_version path
-        let path = TinyFsPathBuilder::specific_version(&file_id, 42);
+        let path = TinyFsPathBuilder::specific_version(&file_id, tinyfs::RecordName::first(42));
         assert!(path.starts_with("pond/"));
         assert!(path.contains("/part/"));
         assert!(path.contains("/node/"));
@@ -88,7 +89,7 @@ mod tests {
         let url = TinyFsPathBuilder::url_all_versions(&file_id);
         assert!(url.starts_with("tinyfs:///pond/"));
 
-        let url = TinyFsPathBuilder::url_specific_version(&file_id, 42);
+        let url = TinyFsPathBuilder::url_specific_version(&file_id, tinyfs::RecordName::first(42));
         assert!(url.starts_with("tinyfs:///pond/"));
         assert!(url.ends_with("/version/42.parquet"));
 

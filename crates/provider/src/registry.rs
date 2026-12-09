@@ -298,6 +298,30 @@ impl SchemeRegistry {
         BUILTIN_SCHEMES
     }
 
+    /// Whether `scheme` is a builtin TinyFS scheme read without a format.
+    #[must_use]
+    pub fn is_builtin(scheme: &str) -> bool {
+        BUILTIN_SCHEMES.contains(&scheme)
+    }
+
+    /// Reject a table pattern whose scheme is neither builtin nor a
+    /// registered format.
+    pub fn check_table_scheme(pattern: &crate::Url) -> tinyfs::Result<()> {
+        let scheme = pattern.scheme();
+        if matches!(
+            Self::classify(scheme),
+            Some(SchemeKind::Builtin | SchemeKind::Format)
+        ) {
+            return Ok(());
+        }
+        let mut known: Vec<&str> = BUILTIN_SCHEMES.to_vec();
+        known.extend(crate::FormatRegistry::list_providers());
+        Err(tinyfs::Error::Other(format!(
+            "Unknown URL scheme '{scheme}' in pattern '{pattern}'. Known schemes: {}",
+            known.join(", ")
+        )))
+    }
+
     /// Classify a scheme name by searching builtins, format providers, and factories.
     ///
     /// Returns `None` if the scheme is not recognized by any registry.

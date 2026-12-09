@@ -341,7 +341,7 @@ async fn version_chunk(
     let metadata = read_metadata(
         Arc::clone(&persistence),
         file_id,
-        version.version,
+        version.record_name(),
         version.size,
     )
     .await?;
@@ -370,7 +370,7 @@ async fn version_chunk(
     let chunk_id = logical_chunk_id(&version, file_id, logical_count)?;
     let url = ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
         &file_id,
-        version.version,
+        version.record_name(),
     ))?;
     Ok(ChunkDescriptor::new(
         chunk_id,
@@ -433,7 +433,7 @@ fn is_blake3_hex(value: &str) -> bool {
 async fn read_metadata(
     persistence: Arc<dyn PersistenceLayer>,
     file_id: FileID,
-    version: u64,
+    version: tinyfs::RecordName,
     size: u64,
 ) -> Result<ParquetMetaData> {
     let fetch = TinyFsMetadataFetch {
@@ -449,7 +449,7 @@ async fn read_metadata(
 struct TinyFsMetadataFetch {
     persistence: Arc<dyn PersistenceLayer>,
     file_id: FileID,
-    version: u64,
+    version: tinyfs::RecordName,
 }
 
 impl MetadataFetch for TinyFsMetadataFetch {

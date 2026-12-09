@@ -284,10 +284,11 @@ impl PersistenceLayer for HostmountPersistence {
             blake3: None,
             entry_type: id.entry_type(),
             extended_metadata: None,
+            occurrence: 0,
         }])
     }
 
-    async fn read_file_version(&self, id: FileID, _version: u64) -> Result<Vec<u8>> {
+    async fn read_file_version(&self, id: FileID, _version: crate::RecordName) -> Result<Vec<u8>> {
         // Always reads the current file content (one "version")
         let registry = self.path_registry.lock().await;
         let path = registry.get(&id).ok_or(Error::IDNotFound(id))?.clone();
@@ -301,7 +302,7 @@ impl PersistenceLayer for HostmountPersistence {
     async fn open_file_version(
         &self,
         id: FileID,
-        _version: u64,
+        _version: crate::RecordName,
     ) -> Result<Pin<Box<dyn crate::AsyncReadSeek>>> {
         let path = self
             .path_registry
@@ -319,7 +320,7 @@ impl PersistenceLayer for HostmountPersistence {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        version: crate::RecordName,
         range: Range<u64>,
     ) -> Result<Bytes> {
         let mut reader = self.open_file_version(id, version).await?;

@@ -671,8 +671,9 @@ impl TemporalReduceSqlFile {
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
         let mut hasher = blake3::Hasher::new();
         _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
-        if self.config.in_pattern.scheme() == "oteljson" {
-            update_schema_hash(&mut hasher, crate::format::oteljson::ROW_RECIPE.as_bytes());
+        if let Some(row_recipe) = crate::FormatRegistry::row_recipe(self.config.in_pattern.scheme())
+        {
+            update_schema_hash(&mut hasher, row_recipe.as_bytes());
         }
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
@@ -1195,7 +1196,7 @@ impl TemporalReduceSqlFile {
         // version files ARE the leaves. Both reach the same place; only the
         // route differs.
         let format_provider = crate::FormatRegistry::get_provider(scheme);
-        let builtin_scheme = matches!(scheme, "file" | "series" | "table" | "data");
+        let builtin_scheme = crate::SchemeRegistry::is_builtin(scheme);
         if format_provider.is_none() && !builtin_scheme {
             return Ok(None);
         }
@@ -1417,13 +1418,7 @@ impl TemporalReduceSqlFile {
                     discovered
                 }
             };
-            // Version-keyed sidecars and freshness maps cannot distinguish
-            // all live records in imported histories with repeated versions.
-            if discovered.source_nodes.is_empty()
-                || discovered.source_nodes.iter().any(|(_, versions)| {
-                    crate::format::oteljson::ambiguous_versions(scheme, versions)
-                })
-            {
+            if discovered.source_nodes.is_empty() {
                 return Ok(None);
             }
             source_nodes.clone_from(&discovered.source_nodes);
@@ -2485,8 +2480,9 @@ impl TemporalReduceSqlFile {
             source_nodes: Vec::with_capacity(listed.len()),
             identities: std::collections::BTreeMap::new(),
         };
+        let rule = crate::contribution::ContributionRule::for_scheme(scheme);
         for (node_path, (source_node_id, versions)) in source_files.iter().zip(listed) {
-            if crate::format::oteljson::known_empty_series(scheme, &versions) {
+            if rule.proves_empty_series(&versions) {
                 continue;
             }
             // Series versions are disjoint chunks. Non-series sources must
@@ -2510,14 +2506,14 @@ impl TemporalReduceSqlFile {
             }
 
             for v in &versions {
-                // This append changes the byte stream, not the OTLP input rows.
-                // Leaving it out of the metric source map permits Plan::Reuse.
-                if crate::format::oteljson::known_empty_version(scheme, v) {
+                // A proven-empty append changes the byte stream, not the input
+                // rows. Leaving it out of the source map permits Plan::Reuse.
+                let Some(range) = source_range(rule.of(v)) else {
                     continue;
-                }
+                };
                 let _ = discovered.identities.insert(
                     crate::provider_api::source_version_key(&source_node_id, v),
-                    source_range(scheme, v),
+                    range,
                 );
             }
             discovered.source_nodes.push((source_node_id, versions));
@@ -2894,8 +2890,8 @@ fn partial_aggregate_cfg_canonical(
         finest_interval.as_secs(),
         filled.time_column
     );
-    if filled.in_pattern.scheme() == "oteljson" {
-        let _ = write!(s, "format={};", crate::format::oteljson::ROW_RECIPE);
+    if let Some(row_recipe) = crate::FormatRegistry::row_recipe(filled.in_pattern.scheme()) {
+        let _ = write!(s, "format={row_recipe};");
     }
     for agg in &filled.aggregations {
         let _ = write!(s, "agg={}:", agg.agg_type.to_sql());
@@ -4165,9 +4161,9 @@ register_dynamic_factory!(
     validate: validate_temporal_reduce_series_config
 );
 
-/// Prefer the newest filename in this output partition. A rotated OTLP file
-/// containing only proven zero-point versions cannot supply metric columns;
-/// a file with even one older sample-bearing (or unclassified) version can.
+/// Prefer the newest filename in this output partition. A rotated file whose
+/// versions are all proven to add no rows cannot supply columns; a file with
+/// even one older row-bearing (or unclassified) version can.
 async fn schema_representative(
     mut files: Vec<tinyfs::NodePath>,
     scheme: &str,
@@ -4175,9 +4171,9 @@ async fn schema_representative(
 ) -> TinyFSResult<Option<tinyfs::NodePath>> {
     let by_name =
         |a: &tinyfs::NodePath, b: &tinyfs::NodePath| a.path.as_os_str().cmp(b.path.as_os_str());
-    if scheme != "oteljson" {
+    let Some(rule) = crate::contribution::ContributionRule::for_format_scheme(scheme) else {
         return Ok(files.into_iter().max_by(by_name));
-    }
+    };
 
     files.sort_unstable_by(by_name);
     while let Some(file) = files.pop() {
@@ -4189,27 +4185,29 @@ async fn schema_representative(
             .persistence
             .list_file_versions(file.id())
             .await?;
-        if !crate::format::oteljson::known_empty_series(scheme, &versions) {
+        if !rule.proves_empty_series(&versions) {
             return Ok(Some(file));
         }
     }
     Ok(None)
 }
 
-/// Event-time range covered by one source version (epoch microseconds, `max`
-/// inclusive), from the bounds tlogfs records on a series version.
+/// Event-time range covered by one source version's rows (epoch
+/// microseconds, `max` inclusive), or `None` for a version proven to add none.
 ///
-/// A version without recorded bounds gets the whole axis. That is not a special
+/// A version without both bounds gets the whole axis. That is not a special
 /// case to test for later: it makes any dirty range containing it unbounded, so
 /// the build falls back to reading everything -- correct, merely not pruned.
 fn source_range(
-    scheme: &str,
-    v: &tinyfs::FileVersionInfo,
-) -> crate::partial_aggregate_cache::SourceRange {
-    match crate::format_cache::version_event_time_range(scheme, v) {
-        Some((min_us, max_us)) => crate::partial_aggregate_cache::SourceRange { min_us, max_us },
-        _ => crate::partial_aggregate_cache::SourceRange::UNKNOWN,
+    contribution: crate::contribution::Contribution,
+) -> Option<crate::partial_aggregate_cache::SourceRange> {
+    if contribution == crate::contribution::Contribution::Empty {
+        return None;
     }
+    Some(match contribution.range() {
+        Some((min_us, max_us)) => crate::partial_aggregate_cache::SourceRange { min_us, max_us },
+        None => crate::partial_aggregate_cache::SourceRange::UNKNOWN,
+    })
 }
 
 /// Oldest event time (epoch µs) touched by the difference between the cached

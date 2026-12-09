@@ -69,7 +69,7 @@ pub(crate) async fn verify(
             .expect("proof key is serializable");
         let key = blake3::hash(&key).to_hex().to_string();
         if !previous.contains(&key) {
-            let bytes = persistence.read_file_version(id, v.version).await?;
+            let bytes = persistence.read_file_version(id, v.record_name()).await?;
             if blake3::hash(&bytes).to_hex().as_str() != hash {
                 return Err(Error::InvalidUrl(format!(
                     "content digest mismatch: {id} v{}",

@@ -400,25 +400,7 @@ fn validate_timeseries_pivot_config(config: &[u8]) -> TinyFSResult<Value> {
         TimeseriesPivotConfig,
     >(config, "Invalid timeseries-pivot config")?;
 
-    // Validate scheme is recognized (no fallback for unknown schemes)
-    let scheme = cfg.pattern.scheme();
-    const KNOWN_SCHEMES: &[&str] = &[
-        "file",
-        "series",
-        "table",
-        "data",
-        "csv",
-        "excelhtml",
-        "oteljson",
-    ];
-    if !KNOWN_SCHEMES.contains(&scheme) {
-        return Err(tinyfs::Error::Other(format!(
-            "Unknown URL scheme '{}' in pattern '{}'. Known schemes: {}",
-            scheme,
-            cfg.pattern,
-            KNOWN_SCHEMES.join(", ")
-        )));
-    }
+    crate::SchemeRegistry::check_table_scheme(&cfg.pattern)?;
 
     if cfg.columns.is_empty() {
         return Err(tinyfs::Error::Other(

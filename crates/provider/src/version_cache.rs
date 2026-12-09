@@ -175,7 +175,13 @@ impl SidecarDir {
     /// Path of one version's sidecar.
     #[must_use]
     pub fn sidecar_path(&self, node_id: &tinyfs::NodeID, version: &FileVersionInfo) -> PathBuf {
-        let key = version_key(node_id, version);
+        // One sidecar per live record: a repeated record is a separate
+        // member of the scan, not a second reference to the same file.
+        let key = format!(
+            "{}{}",
+            version_key(node_id, version),
+            version.occurrence_suffix()
+        );
         let name = match self.naming {
             SidecarNaming::NodeOwned => format!("v{}_{}.parquet", version.version, key),
             SidecarNaming::NodeScoped => {
@@ -1056,6 +1062,7 @@ mod tests {
             blake3: blake3.map(str::to_string),
             entry_type: EntryType::FilePhysicalSeries,
             extended_metadata: None,
+            occurrence: 0,
         }
     }
 

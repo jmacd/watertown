@@ -39,7 +39,7 @@ pub struct Provider {
     /// Optional root WD that respects effective_root (cross-pond imports).
     /// When set, path resolution uses this instead of fs.root().
     root_wd: Option<tinyfs::WD>,
-    legacy_otel_schemas: crate::format::oteljson::LegacySchemas,
+    format_state: crate::format::FormatReaderState,
 }
 
 impl Provider {
@@ -51,7 +51,7 @@ impl Provider {
             fs,
             provider_context: None,
             root_wd: None,
-            legacy_otel_schemas: Default::default(),
+            format_state: Default::default(),
         }
     }
 
@@ -66,7 +66,7 @@ impl Provider {
             fs,
             provider_context: Some(provider_context),
             root_wd: None,
-            legacy_otel_schemas: Default::default(),
+            format_state: Default::default(),
         }
     }
 
@@ -165,8 +165,7 @@ impl Provider {
             return self.create_host_parquet_table_provider(&url).await;
         }
 
-        // Check if this is a builtin TinyFS type (file, series, table, data)
-        if matches!(scheme, "file" | "series" | "table" | "data") {
+        if crate::SchemeRegistry::is_builtin(scheme) {
             // Explicit `+series`/`+table` cast over a node that is not natively
             // queryable (a data archetype, e.g. a git-ingested FileDynamic
             // Parquet file) reinterprets its bytes as Parquet.  This is the pond
@@ -458,17 +457,12 @@ impl Provider {
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let root = self.root().await?;
         if bounds != tinyfs::SeriesReadBounds::NONE
-            && url.scheme() == "oteljson"
             && root.get_node_path(url.path()).await?.entry_type()
                 == tinyfs::EntryType::FilePhysicalSeries
+            && let Some(batch) = format_provider
+                .read_bounded_series(&root, url, &bounds, &self.format_state)
+                .await?
         {
-            let batch = crate::format::oteljson::bounded_series_batch(
-                &root,
-                url,
-                &bounds,
-                &self.legacy_otel_schemas,
-            )
-            .await?;
             return Ok(Arc::new(MemTable::try_new(
                 batch.schema(),
                 vec![vec![batch]],
@@ -509,11 +503,6 @@ impl Provider {
         let (node_id, versions) = self
             .cache_url_contents(url, format_provider, cache_dir)
             .await?;
-        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
-            return self
-                .create_memtable_from_url(url, format_provider, bounds)
-                .await;
-        }
 
         // Bounds prune the query's selected versions, not the file's history.
         crate::format_cache::listing_table_from_cache_bounded(
@@ -756,11 +745,6 @@ impl Provider {
         let path = url.path();
         let node_id = file_id.node_id();
 
-        if crate::format::oteljson::ambiguous_versions(scheme, &versions) {
-            // Neither write nor trust sidecars populated by a version-only
-            // lookup: the bytes might not belong to the named record.
-            return Ok(versions);
-        }
         // Reconcile, not merely check: `versions` is this node's complete live
         // set, so this is the one place that can also retire the sidecars of
         // versions a collapse superseded. Without it the cache only ever grew.
@@ -789,10 +773,10 @@ impl Provider {
             );
 
             for version in &uncached {
-                // Read this specific version's raw bytes
+                // Read this listed record's raw bytes
                 let bytes = self
                     .version_persistence()
-                    .read_file_version(file_id, version.version)
+                    .read_file_version(file_id, version.record_name())
                     .await
                     .map_err(|e| {
                         Error::InvalidUrl(format!(
@@ -897,7 +881,7 @@ impl Provider {
         let scheme = url.scheme();
 
         // For external formats with cache: glob-cache path
-        if !matches!(scheme, "file" | "series" | "table" | "data")
+        if !crate::SchemeRegistry::is_builtin(scheme)
             && let Some(ref provider_context) = self.provider_context
             && let Some(cache_dir) = provider_context.cache_dir()
         {
@@ -917,17 +901,15 @@ impl Provider {
 
             let set =
                 crate::format_cache::glob_cached_set_bounded(cache_dir, scheme, &nodes, &bounds);
-            if !set.requires_series_reader() {
-                log::debug!(
-                    "[OK] Glob cache ListingTable for {} files (pattern '{}')",
-                    files.len(),
-                    url,
-                );
-                return set.table_provider(ctx).await;
-            }
+            log::debug!(
+                "[OK] Glob cache ListingTable for {} files (pattern '{}')",
+                files.len(),
+                url,
+            );
+            return set.table_provider(ctx).await;
         }
 
-        // Fallback: individual providers + typed same-scope combine.
+        // Without a format cache: individual providers + typed same-scope combine.
         let mut table_providers = Vec::with_capacity(files.len());
         for file in files {
             let path = file.path();
@@ -991,7 +973,7 @@ impl Provider {
             return Ok(None);
         }
         let format = FormatRegistry::get_provider(url.scheme());
-        if format.is_none() && !matches!(url.scheme(), "file" | "series" | "table" | "data") {
+        if format.is_none() && !crate::SchemeRegistry::is_builtin(url.scheme()) {
             return Ok(None);
         }
         let Some(context) = self.provider_context.as_ref() else {
@@ -1037,7 +1019,9 @@ impl Provider {
                         .map_err(|error| {
                             Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
                         })?;
-                if crate::format::oteljson::known_empty_series(url.scheme(), &versions) {
+                if crate::contribution::ContributionRule::for_scheme(url.scheme())
+                    .proves_empty_series(&versions)
+                {
                     continue; // This file contributes no rows to the common axis.
                 }
                 let mut column = None;
@@ -1183,10 +1167,9 @@ impl Provider {
     ) -> Result<Option<tinyfs::QueryLineage>> {
         files.sort_by_key(tinyfs::NodePath::path);
         files.dedup_by_key(|node| node.id());
-        let recipe = if url.scheme() == "oteljson" {
-            format!("{}:pattern:{url}", crate::format::oteljson::ROW_RECIPE)
-        } else {
-            format!("pattern:{url}")
+        let recipe = match FormatRegistry::row_recipe(url.scheme()) {
+            Some(row_recipe) => format!("{row_recipe}:pattern:{url}"),
+            None => format!("pattern:{url}"),
         };
         let mut lineage = tinyfs::QueryLineage::new(recipe);
         lineage.timestamp_local = true;
@@ -1243,17 +1226,14 @@ impl Provider {
                     self.list_url_versions(&matched_url).await?
                 };
             retain_file_query_versions(file_id, &mut versions);
-            if crate::format::oteljson::ambiguous_versions(url.scheme(), &versions) {
-                return Ok(None);
-            }
+            let rule = crate::contribution::ContributionRule::for_scheme(url.scheme());
             for version in versions {
-                if crate::format::oteljson::known_empty_version(url.scheme(), &version) {
+                let crate::contribution::Contribution::Rows {
+                    min_event_time,
+                    max_event_time,
+                } = rule.of(&version)
+                else {
                     continue;
-                }
-                let (min_event_time, max_event_time) = if url.scheme() == "oteljson" {
-                    crate::format_cache::version_event_time_range(url.scheme(), &version).unzip()
-                } else {
-                    version.event_times()
                 };
                 lineage.leaves.push(tinyfs::QuerySourceLeaf {
                     identity: source_version_key(&node_id, &version),
@@ -1266,9 +1246,10 @@ impl Provider {
     }
 }
 
-/// A repeated append contributes again even when its chunk hash already exists.
+/// A repeated append contributes again even when its chunk hash already
+/// exists, and a repeated record contributes once per occurrence.
 pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersionInfo) -> String {
-    match &v.blake3 {
+    let key = match &v.blake3 {
         Some(hash)
             if matches!(
                 v.entry_type,
@@ -1279,7 +1260,8 @@ pub(crate) fn source_version_key(node_id: &tinyfs::NodeID, v: &tinyfs::FileVersi
         }
         Some(hash) => format!("{node_id}:{hash}"),
         None => format!("{node_id}:v{}", v.version),
-    }
+    };
+    key + &v.occurrence_suffix()
 }
 
 fn retain_file_query_versions(
@@ -1315,6 +1297,7 @@ async fn dynamic_version_info(node_path: &tinyfs::NodePath) -> Result<tinyfs::Fi
         blake3: None,
         entry_type: metadata.entry_type,
         extended_metadata: None,
+        occurrence: 0,
     })
 }
 
@@ -1701,7 +1684,7 @@ mod tests {
             assert_eq!(
                 context
                     .persistence
-                    .read_file_version(id, old_version.version)
+                    .read_file_version(id, old_version.record_name())
                     .await
                     .unwrap(),
                 old

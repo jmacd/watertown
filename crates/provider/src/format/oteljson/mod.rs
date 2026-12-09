@@ -27,48 +27,15 @@ use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::{Gauge, number_data_point};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
+use tinyfs::version_metadata::Contribution;
 use tokio::io::AsyncRead;
 
 /// Distinguish derived results by pivot semantics and the proofs used for pruning.
 /// The immutable per-version sidecars themselves have not changed format.
-pub(crate) const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
-
-pub(crate) fn has_point_time_bounds(version: &tinyfs::FileVersionInfo) -> bool {
-    matches!(
-        version.otlp_contribution(),
-        tinyfs::version_metadata::Contribution::Range(..)
-    )
-}
-
-pub(crate) fn known_empty_version(scheme: &str, version: &tinyfs::FileVersionInfo) -> bool {
-    scheme == "oteljson"
-        && version.otlp_contribution() == tinyfs::version_metadata::Contribution::Empty
-}
-
-/// A point-read takes only a version number, not an individual record ID.
-/// Check before filtering: even a skipped leaf may be the one it returns.
-pub(crate) fn ambiguous_versions(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
-    if scheme != "oteljson" || versions.iter().is_sorted_by(|a, b| a.version < b.version) {
-        return false;
-    }
-    let mut seen = HashSet::new();
-    versions
-        .iter()
-        .filter(|v| v.entry_type == tinyfs::EntryType::FilePhysicalSeries)
-        .any(|v| !seen.insert(v.version))
-}
-
-pub(crate) fn known_empty_series(scheme: &str, versions: &[tinyfs::FileVersionInfo]) -> bool {
-    scheme == "oteljson"
-        && versions.iter().any(|v| v.size > 0)
-        && versions
-            .iter()
-            .filter(|v| v.size > 0)
-            .all(|v| known_empty_version(scheme, v))
-}
+const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
 
 /// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
 /// unknown fields, so check the envelope shape before accepting its defaults.
@@ -290,13 +257,13 @@ async fn scan_metrics(
 fn version_reader(
     root: &tinyfs::WD,
     url: &Url,
-    versions: Vec<u64>,
+    records: Vec<tinyfs::FileVersionInfo>,
 ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
     let root = root.clone();
     let path = url.path().to_owned();
     let chunks = async_stream::stream! {
-        for version in versions {
-            yield root.read_file_version(&path, version).await
+        for record in records {
+            yield root.read_file_version(&path, record.record_name()).await
                 .map(bytes::Bytes::from).map_err(std::io::Error::other);
         }
     };
@@ -308,6 +275,10 @@ fn version_reader(
 
 type VersionDigest = (u64, Option<String>);
 
+fn digest(record: &tinyfs::FileVersionInfo) -> VersionDigest {
+    (record.version, record.blake3.clone())
+}
+
 struct LegacySchema {
     versions: Vec<VersionDigest>,
     schema: MetricSchema,
@@ -316,17 +287,18 @@ struct LegacySchema {
 /// One schema per unindexed file and URL, for this reader's lifetime. Only
 /// an unchanged prefix ending at a record boundary can be extended.
 #[derive(Default)]
-pub(crate) struct LegacySchemas(tokio::sync::Mutex<HashMap<String, Arc<LegacySchema>>>);
+struct LegacySchemas(tokio::sync::Mutex<HashMap<String, Arc<LegacySchema>>>);
 
 impl LegacySchemas {
     async fn discover(
         &self,
         root: &tinyfs::WD,
         url: &Url,
-        versions: Vec<VersionDigest>,
-        retained: &[u64],
+        records: Vec<tinyfs::FileVersionInfo>,
+        retained: &[tinyfs::FileVersionInfo],
         retained_schema: &MetricSchema,
     ) -> Result<Arc<LegacySchema>> {
+        let versions: Vec<VersionDigest> = records.iter().map(digest).collect();
         let key = url.to_string();
         let cacheable = versions.iter().all(|(_, hash)| hash.is_some());
         let previous = self.0.lock().await.get(&key).cloned().filter(|old| {
@@ -340,14 +312,14 @@ impl LegacySchemas {
             return Ok(old.clone());
         }
         let start = previous.as_ref().map_or(0, |old| old.versions.len());
-        let suffix: Vec<_> = versions[start..].iter().map(|(v, _)| *v).collect();
-        let mut schema = if suffix == retained {
+        let suffix = &records[start..];
+        let mut schema = if suffix.iter().map(digest).eq(retained.iter().map(digest)) {
             MetricSchema {
                 names: retained_schema.names.clone(),
                 at_boundary: retained_schema.at_boundary,
             }
         } else {
-            scan_metrics(version_reader(root, url, suffix)?, |_| {}).await?
+            scan_metrics(version_reader(root, url, suffix.to_vec())?, |_| {}).await?
         };
         if let Some(old) = previous {
             schema.names.extend(old.schema.names.iter().cloned());
@@ -360,50 +332,26 @@ impl LegacySchemas {
     }
 }
 
-pub(crate) async fn bounded_series_batch(
+async fn bounded_series_batch(
     root: &tinyfs::WD,
     url: &Url,
     bounds: &tinyfs::SeriesReadBounds,
     legacy_schemas: &LegacySchemas,
 ) -> Result<RecordBatch> {
     let mut versions = root.list_file_versions(url.path()).await?;
-    if ambiguous_versions("oteljson", &versions) {
-        // The backend's series reader concatenates the actual live records in
-        // byte order. A version-number lookup can instead return a sibling.
-        let reader = crate::open_pond_url_bounded(root, url, *bounds).await?;
-        let mut observations = Vec::new();
-        let mut names = scan_metrics(reader, |obs| observations.extend(obs))
-            .await?
-            .names;
-        if versions.iter().any(|v| {
-            v.size > 0
-                && !known_empty_version("oteljson", v)
-                && !crate::format_cache::retains_otel_chunk(
-                    bounds,
-                    v,
-                    crate::format_cache::version_event_time_range("oteljson", v),
-                )
-        }) {
-            let full =
-                crate::open_pond_url_bounded(root, url, tinyfs::SeriesReadBounds::NONE).await?;
-            names.extend(scan_metrics(full, |_| {}).await?.names);
-        }
-        let names = names.into_iter().collect::<Vec<_>>();
-        return build_record_batch(create_arrow_schema(&names), &observations, &names);
-    }
-    versions.sort_by_key(crate::format_cache::otel_chunk_order);
+    versions.sort_by_key(crate::format_cache::byte_stream_order);
     let mut retained = Vec::new();
     let mut unindexed = Vec::new();
     let mut need_legacy_schema = false;
     let mut names = BTreeSet::new();
     for version in versions {
-        if version.size == 0 || known_empty_version("oteljson", &version) {
+        let contribution = version.otlp_contribution();
+        if version.size == 0 || contribution == Contribution::Empty {
             continue;
         }
-        let range = crate::format_cache::version_event_time_range("oteljson", &version);
-        let keep = crate::format_cache::retains_otel_chunk(bounds, &version, range);
+        let keep = bounds.retains_version(&version, contribution);
         if keep {
-            retained.push(version.version);
+            retained.push(version.clone());
         }
         if let Some(columns) = version
             .attributes()
@@ -411,7 +359,7 @@ pub(crate) async fn bounded_series_batch(
         {
             names.extend(columns.map(str::to_owned));
         } else {
-            unindexed.push((version.version, version.blake3));
+            unindexed.push(version);
             need_legacy_schema |= !keep;
         }
     }
@@ -425,7 +373,7 @@ pub(crate) async fn bounded_series_batch(
         .await?
     };
     if need_legacy_schema
-        || (!unindexed.is_empty() && unindexed.iter().map(|(v, _)| v).eq(&retained))
+        || (!unindexed.is_empty() && unindexed.iter().map(digest).eq(retained.iter().map(digest)))
     {
         // Indexed runs start and end at newlines. The remaining bytes may
         // span version boundaries and must still be decoded as a stream.
@@ -503,6 +451,33 @@ impl FormatProvider for OtelJsonProvider {
         "oteljson"
     }
 
+    fn contribution(&self, version: &tinyfs::FileVersionInfo) -> Contribution {
+        version.otlp_contribution()
+    }
+
+    fn row_recipe(&self) -> Option<&'static str> {
+        Some(ROW_RECIPE)
+    }
+
+    async fn read_bounded_series(
+        &self,
+        root: &tinyfs::WD,
+        url: &Url,
+        bounds: &tinyfs::SeriesReadBounds,
+        state: &crate::format::FormatReaderState,
+    ) -> Result<Option<RecordBatch>> {
+        let legacy_schemas = state.get::<LegacySchemas>();
+        Ok(Some(
+            bounded_series_batch(root, url, bounds, &legacy_schemas).await?,
+        ))
+    }
+
+    fn chunk_rows(&self) -> crate::format::ChunkRows {
+        crate::format::ChunkRows::PivotByTimestamp {
+            schema: create_arrow_schema,
+        }
+    }
+
     fn event_time_axis(
         &self,
         attributes: &tinyfs::LogicalAttributes,
@@ -558,6 +533,7 @@ mod tests {
             size: 23,
             blake3: None,
             extended_metadata: None,
+            occurrence: 0,
         };
         for raw in [
             reversed.to_owned(),
@@ -575,7 +551,7 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(
-                known_empty_version("oteljson", &version),
+                OtelJsonProvider.contribution(&version) == Contribution::Empty,
                 raw == reversed,
                 "{raw}"
             );
@@ -608,7 +584,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!known_empty_version("oteljson", &version));
+        assert_ne!(OtelJsonProvider.contribution(&version), Contribution::Empty);
     }
 
     #[tokio::test]

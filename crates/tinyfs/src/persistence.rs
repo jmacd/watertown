@@ -28,6 +28,10 @@ pub struct FileVersionInfo {
     pub entry_type: EntryType,
     /// Extended metadata for this version
     pub extended_metadata: Option<crate::VersionMetadata>,
+    /// This record's rank among the listed records of its file that share
+    /// its version number; see [`RecordName`]. Zero unless the file repeats
+    /// a version number.
+    pub occurrence: u32,
 }
 
 impl FileVersionInfo {
@@ -42,6 +46,119 @@ impl FileVersionInfo {
     pub fn attributes(&self) -> Option<&crate::LogicalAttributes> {
         self.extended_metadata.as_ref()?.attributes.as_ref()
     }
+
+    /// The name a read uses to address this record.
+    #[must_use]
+    pub fn record_name(&self) -> RecordName {
+        RecordName {
+            version: self.version,
+            occurrence: self.occurrence,
+        }
+    }
+
+    /// Distinguishes the key of an artifact derived from this record (a
+    /// sidecar, a source identity) from those of other records with the
+    /// same version number. Empty for the first occurrence, so keys of
+    /// unrepeated records do not change.
+    #[must_use]
+    pub fn occurrence_suffix(&self) -> String {
+        match self.occurrence {
+            0 => String::new(),
+            n => format!("_{n}"),
+        }
+    }
+}
+
+/// Names one live record of a file. A file can hold several live records
+/// with the same version number (an imported history can repeat one); they
+/// are told apart by their rank among the file's records with that number,
+/// ordered by creation timestamp and then content hash ([`rank_records`]).
+/// Records equal in all three hold the same bytes. Written `N` for the first
+/// record of version `N` and `N_k` for the others. `_` is a character
+/// object-store paths and URLs carry without percent-encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RecordName {
+    pub version: u64,
+    pub occurrence: u32,
+}
+
+impl RecordName {
+    /// The first record of a version number, which is its only record unless
+    /// the file repeats the number.
+    #[must_use]
+    pub const fn first(version: u64) -> Self {
+        Self {
+            version,
+            occurrence: 0,
+        }
+    }
+}
+
+impl std::fmt::Display for RecordName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.occurrence {
+            0 => write!(f, "{}", self.version),
+            k => write!(f, "{}_{k}", self.version),
+        }
+    }
+}
+
+impl std::str::FromStr for RecordName {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let invalid = || format!("invalid record name {s:?}");
+        let (version, occurrence) = match s.split_once('_') {
+            Some((version, occurrence)) => (version, occurrence.parse().map_err(|_| invalid())?),
+            None => (s, 0),
+        };
+        Ok(Self {
+            version: version.parse().map_err(|_| invalid())?,
+            occurrence,
+        })
+    }
+}
+
+/// Order records that share a version number by creation timestamp and then
+/// content hash: the order [`RecordName::occurrence`] counts in. The order does
+/// not depend on listing or query order, and a record added later ranks after
+/// the existing ones.
+pub fn rank_records<T>(records: &mut [T], key: impl Fn(&T) -> (i64, Option<&str>)) {
+    records.sort_by(|a, b| key(a).cmp(&key(b)));
+}
+
+/// Set each listed record's occurrence. Backends call this on every listing
+/// of one file's live records.
+pub fn number_occurrences(versions: &mut [FileVersionInfo]) {
+    let mut order: Vec<usize> = (0..versions.len()).collect();
+    order.sort_by(|&a, &b| {
+        let key = |v: &FileVersionInfo| (v.version, v.timestamp, v.blake3.clone());
+        key(&versions[a]).cmp(&key(&versions[b]))
+    });
+    let mut previous = None;
+    let mut rank = 0;
+    for index in order {
+        let version = versions[index].version;
+        rank = if previous == Some(version) {
+            rank + 1
+        } else {
+            0
+        };
+        previous = Some(version);
+        versions[index].occurrence = rank;
+    }
+}
+
+/// The record `name` names among `candidates`, the records carrying its
+/// version number.
+pub fn select_record<T>(
+    name: RecordName,
+    candidates: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> (i64, Option<&str>),
+) -> Option<T> {
+    let mut candidates: Vec<T> = candidates.into_iter().collect();
+    rank_records(&mut candidates, key);
+    candidates.into_iter().nth(name.occurrence as usize)
 }
 
 /// One request's resolved immutable file version.
@@ -76,7 +193,7 @@ impl<P: PersistenceLayer + ?Sized> ResolvedFileVersion for DeferredFileVersion<'
             coherence.ensure_open()?;
         }
         self.persistence
-            .open_file_version(self.id, self.info.version)
+            .open_file_version(self.id, self.info.record_name())
             .await
     }
 
@@ -85,7 +202,7 @@ impl<P: PersistenceLayer + ?Sized> ResolvedFileVersion for DeferredFileVersion<'
             coherence.ensure_open()?;
         }
         self.persistence
-            .read_file_version_range(self.id, self.info.version, range)
+            .read_file_version_range(self.id, self.info.record_name(), range)
             .await
     }
 }
@@ -223,12 +340,16 @@ pub trait PersistenceLayer: Send + Sync {
     /// Backends should override this when they can avoid enumerating retained
     /// history. The default preserves compatibility but is not suitable for
     /// history-independent query execution.
-    async fn file_version_info(&self, id: FileID, version: u64) -> Result<Option<FileVersionInfo>> {
+    async fn file_version_info(
+        &self,
+        id: FileID,
+        record: RecordName,
+    ) -> Result<Option<FileVersionInfo>> {
         Ok(self
             .list_file_versions(id)
             .await?
             .into_iter()
-            .find(|info| info.version == version))
+            .find(|info| info.record_name() == record))
     }
 
     /// Resolve metadata and body access for one exact version.
@@ -240,12 +361,12 @@ pub trait PersistenceLayer: Send + Sync {
     async fn resolve_file_version(
         &self,
         id: FileID,
-        version: u64,
+        record: RecordName,
     ) -> Result<Option<Box<dyn ResolvedFileVersion + '_>>> {
         if let Some(coherence) = self.coherence_state() {
             coherence.ensure_open()?;
         }
-        let Some(info) = self.file_version_info(id, version).await? else {
+        let Some(info) = self.file_version_info(id, record).await? else {
             return Ok(None);
         };
         Ok(Some(Box::new(DeferredFileVersion {
@@ -255,15 +376,14 @@ pub trait PersistenceLayer: Send + Sync {
         })))
     }
 
-    /// Read content of a specific version of a file
-    /// If version is None, reads the latest version
-    async fn read_file_version(&self, id: FileID, version: u64) -> Result<Vec<u8>>;
+    /// Read the content of one record of a file.
+    async fn read_file_version(&self, id: FileID, record: RecordName) -> Result<Vec<u8>>;
 
-    /// Open a streaming, seekable reader for a specific logical file version.
+    /// Open a streaming, seekable reader for one record of a file.
     async fn open_file_version(
         &self,
         id: FileID,
-        version: u64,
+        record: RecordName,
     ) -> Result<Pin<Box<dyn crate::AsyncReadSeek>>>;
 
     /// Read a byte range from a specific logical file version.
@@ -273,7 +393,7 @@ pub trait PersistenceLayer: Send + Sync {
     async fn read_file_version_range(
         &self,
         id: FileID,
-        version: u64,
+        record: RecordName,
         range: Range<u64>,
     ) -> Result<Bytes>;
 
@@ -292,6 +412,69 @@ mod tests {
     use crate::Error;
 
     #[test]
+    fn record_names_round_trip_through_their_written_form() {
+        for (text, name) in [
+            ("7", crate::RecordName::first(7)),
+            (
+                "7_2",
+                crate::RecordName {
+                    version: 7,
+                    occurrence: 2,
+                },
+            ),
+        ] {
+            assert_eq!(text.parse::<crate::RecordName>().unwrap(), name);
+            assert_eq!(name.to_string(), text);
+        }
+        for invalid in ["", "x", "7_", "7_x", "_1", "7~2"] {
+            assert!(invalid.parse::<crate::RecordName>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn occurrences_rank_records_sharing_a_number_independently_of_listing_order() {
+        let record = |version, timestamp, hash: &str| super::FileVersionInfo {
+            version,
+            timestamp,
+            size: 1,
+            blake3: Some(hash.into()),
+            entry_type: crate::EntryType::FilePhysicalSeries,
+            extended_metadata: None,
+            occurrence: 9,
+        };
+        let listed = [
+            record(1, 5, "a"),
+            record(2, 7, "b"),
+            record(2, 3, "c"),
+            record(2, 3, "a"),
+        ];
+        let ranks = |records: &mut [super::FileVersionInfo]| {
+            super::number_occurrences(records);
+            let mut ranks: Vec<_> = records
+                .iter()
+                .map(|r| {
+                    (
+                        r.version,
+                        r.timestamp,
+                        r.blake3.clone().unwrap(),
+                        r.occurrence,
+                    )
+                })
+                .collect();
+            ranks.sort();
+            ranks
+        };
+        let mut forward = listed.clone();
+        let mut reversed = listed;
+        reversed.reverse();
+        assert_eq!(ranks(&mut forward), ranks(&mut reversed));
+        assert_eq!(
+            ranks(&mut forward).iter().map(|r| r.3).collect::<Vec<_>>(),
+            [0, 0, 1, 2]
+        );
+    }
+
+    #[test]
     fn version_ranges_are_clamped_and_validated() {
         assert_eq!(validate_file_version_range(2..8, 10).unwrap(), 2..8);
         assert_eq!(validate_file_version_range(8..20, 10).unwrap(), 8..10);
@@ -303,6 +486,42 @@ mod tests {
         assert_eq!(
             validate_file_version_range(std::ops::Range { start: 8, end: 7 }, 10,),
             Err(Error::invalid_range(8, 7, 10))
+        );
+    }
+
+    #[tokio::test]
+    async fn records_sharing_a_version_number_read_by_name() {
+        let persistence = crate::MemoryPersistence::default();
+        let id = crate::FileID::new_in_partition(
+            crate::FileID::root().part_id(),
+            crate::EntryType::FilePhysicalVersion,
+            crate::local_pond_uuid(),
+        );
+        for content in [b"first".to_vec(), b"second".to_vec()] {
+            persistence
+                .store_file_version(id, 1, content)
+                .await
+                .expect("store");
+        }
+        let records = persistence.list_file_versions(id).await.expect("list");
+        let mut read = std::collections::BTreeMap::new();
+        for record in &records {
+            let content = persistence
+                .read_file_version(id, record.record_name())
+                .await
+                .expect("read");
+            _ = read.insert(record.occurrence, content);
+        }
+        assert_eq!(read.keys().copied().collect::<Vec<_>>(), [0, 1]);
+        let mut contents: Vec<_> = read.values().cloned().collect();
+        contents.sort();
+        assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
+        assert_eq!(
+            persistence
+                .read_file_version(id, crate::RecordName::first(1))
+                .await
+                .expect("first"),
+            read[&0]
         );
     }
 
@@ -320,7 +539,7 @@ mod tests {
             .expect("store");
         persistence.reset_metrics();
         let resolved = persistence
-            .resolve_file_version(id, 1)
+            .resolve_file_version(id, crate::RecordName::first(1))
             .await
             .expect("resolve")
             .unwrap();
@@ -338,12 +557,12 @@ mod tests {
         assert_eq!(persistence.metrics().bytes_read, 3);
 
         let ranged = persistence
-            .resolve_file_version(id, 1)
+            .resolve_file_version(id, crate::RecordName::first(1))
             .await
             .expect("range handle")
             .unwrap();
         let streamed = persistence
-            .resolve_file_version(id, 1)
+            .resolve_file_version(id, crate::RecordName::first(1))
             .await
             .expect("stream handle")
             .unwrap();
@@ -367,7 +586,7 @@ mod tests {
         );
         assert!(
             persistence
-                .resolve_file_version(id, 1)
+                .resolve_file_version(id, crate::RecordName::first(1))
                 .await
                 .err()
                 .expect("closed resolution")

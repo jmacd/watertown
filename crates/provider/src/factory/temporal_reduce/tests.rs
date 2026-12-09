@@ -3862,6 +3862,7 @@ fn a_source_set_missing_a_live_sidecar_aborts_the_build() {
         blake3: Some(hash.to_string()),
         entry_type: EntryType::FilePhysicalSeries,
         extended_metadata: None,
+        occurrence: 0,
     };
     let versions = vec![mk(1, "aaa"), mk(2, "bbb")];
     let nodes = vec![(node_id, versions.clone())];

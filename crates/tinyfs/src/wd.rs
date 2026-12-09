@@ -640,11 +640,11 @@ impl WD {
         }
     }
 
-    /// Read a specific version of a file:series at the specified path
+    /// Read one record of the file at the specified path
     pub async fn read_file_version<P: AsRef<Path>>(
         &self,
         path: P,
-        version: u64,
+        version: crate::RecordName,
     ) -> Result<Vec<u8>> {
         let (_, lookup) = self.resolve_path(path).await?;
         match lookup {
