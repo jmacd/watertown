@@ -3312,6 +3312,24 @@ async fn peek_pond_id_returns_local_id_for_fresh_pond() {
     );
 }
 
+/// A table whose log cannot be read is not an absent table: identity and
+/// history readers report it instead of answering "no pond" or "no history".
+#[tokio::test]
+async fn unreadable_delta_log_is_an_error_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("data");
+    let log = path.join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(log.join(format!("{:020}.json", 0)), b"not a delta commit\n").unwrap();
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
+    );
+}
+
 /// D5.7a.2: a write commit returns the Delta version assigned by the
 /// FinalizedCommit, NOT a pre-commit version + 1 arithmetic guess.
 #[tokio::test]
