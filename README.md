@@ -77,9 +77,10 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
 
 Open the printed loopback address, select a log message in **Timeline**, and
 choose **Trace waterfall** in **Record details**. The map highlights the
-message's span in amber and marks its timestamp with a dashed line. Use
-**Zoom to selected span** to inspect nearby work, drag a box to zoom into
-another region, or Shift-drag to pan. **Whole trace** restores the overview.
+message's span in amber and marks its timestamp with a dashed line. Scroll or
+drag the canvas to pan; pinch or Ctrl-scroll to zoom at the pointer. **Full
+screen** expands the canvas, **Whole trace** fits every row, and **Zoom to
+selected span** brings you back to the marked work.
 Open `cold` the same way to compare. The query goes from two buckets/two samples
 to four/four. The **roll up source** span records the decision and the file
 version selection; a retained version is a scan input, not a physical read counter.
