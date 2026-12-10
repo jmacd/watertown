@@ -512,12 +512,18 @@ fn series_version_retained(
 /// location is missing or holds no Delta log. Every other open failure is an
 /// error, so an unreadable table is never mistaken for an absent one.
 async fn open_existing_table(url: Url) -> Result<Option<DeltaTable>, TLogFSError> {
-    match deltalake::open_table(url).await {
+    match deltalake::open_table(url.clone()).await {
         Ok(table) => Ok(Some(table)),
-        Err(
-            deltalake::DeltaTableError::NotATable(_)
-            | deltalake::DeltaTableError::InvalidTableLocation(_),
-        ) => Ok(None),
+        Err(deltalake::DeltaTableError::NotATable(_)) => Ok(None),
+        Err(error @ deltalake::DeltaTableError::InvalidTableLocation(_)) => {
+            // Delta uses this error for every local canonicalization failure.
+            if let Ok(path) = url.to_file_path()
+                && matches!(tokio::fs::try_exists(path).await, Ok(false))
+            {
+                return Ok(None);
+            }
+            Err(error.into())
+        }
         Err(error) => Err(error.into()),
     }
 }

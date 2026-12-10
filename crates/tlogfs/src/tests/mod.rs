@@ -3264,6 +3264,21 @@ async fn peek_pond_id_returns_none_for_missing_path() {
 }
 
 #[tokio::test]
+async fn invalid_delta_path_is_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("not-a-directory");
+    std::fs::write(&parent, b"").unwrap();
+    let path = parent.join("data");
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn peek_pond_id_returns_none_for_empty_table() {
     // create_empty() builds the Delta schema + _delta_log but writes no
     // Add actions (used by restoration scaffolds awaiting bundles).
