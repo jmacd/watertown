@@ -295,6 +295,8 @@ Resolve once per site and transaction: the contributing records, the decision fo
 
 The exact-source error names `temporal-reduce` as the glob-capable alternative; alternatively, one factory accepts both forms. Split the production code of `temporal_reduce/mod.rs` along the plan's seams: configuration and membership, plan, SQL generation, directories, and factory registration. **Done when:** the error names the alternative and each new module holds one of those responsibilities.
 
+**Status (branch `jmacd/more_stable2`):** `temporal-reduce-series` now directs wildcard inputs to `temporal-reduce`. In the [factory directory](../crates/provider/src/factory/temporal_reduce/), `mod.rs` registers both factories; `config.rs` validates configuration, `membership.rs` resolves sources and their schemas, `plan.rs` builds query providers, `rollup.rs` maintains the incremental segments, `sql.rs` constructs aggregate expressions, and `directory.rs` exposes sites and resolutions. The split preserves the existing query and cache behavior.
+
 ## Process changes
 
 - **Ship correctness apart from optimization.** Archiving the envelope and advancing the offset fixed the stall, and a version without a proof is read in full and gives the right answer. That fix could have merged first; the warm-rollup work would follow in its own PR and pass the harness before merging.
