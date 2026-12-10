@@ -239,6 +239,9 @@ impl ExecutionPlan for ObservedExec {
             schema: stream.schema(),
             active,
             live: Some((stream, owner)),
+            plan: Arc::clone(&self.inner),
+            number: p,
+            failed: false,
         }))
     }
 }
@@ -247,19 +250,80 @@ struct PartitionStream {
     schema: SchemaRef,
     active: Context,
     live: Option<(SendableRecordBatchStream, Span)>,
+    plan: Arc<dyn ExecutionPlan>,
+    number: usize,
+    failed: bool,
+}
+
+fn report_metrics(plan: &dyn ExecutionPlan, number: usize, outcome: &str) {
+    use crate::recording::{metric_name, metric_value, stream_outcome};
+    use datafusion::physical_plan::metrics::MetricValue;
+    let Some(metrics) = plan.metrics() else {
+        return;
+    };
+    let mut totals = std::collections::BTreeMap::<&str, u64>::new();
+    for metric in metrics.iter().filter(|m| m.partition() == Some(number)) {
+        let value = metric.value();
+        let (name, count) = match value {
+            MetricValue::OutputRows(_)
+            | MetricValue::ElapsedCompute(_)
+            | MetricValue::SpillCount(_)
+            | MetricValue::SpilledBytes(_) => (value.name(), value.as_usize()),
+            MetricValue::Count { name, count }
+                if matches!(
+                    name.as_ref(),
+                    "bytes_scanned" | "row_groups_pruned_dynamic_filter"
+                ) =>
+            {
+                (name.as_ref(), count.value())
+            }
+            MetricValue::PruningMetrics {
+                name,
+                pruning_metrics,
+            } if name.starts_with("row_groups_pruned_") => {
+                (name.as_ref(), pruning_metrics.pruned())
+            }
+            _ => continue,
+        };
+        let n = totals.entry(name).or_default();
+        *n = n
+            .checked_add(count as u64)
+            .expect("partition metric overflow");
+    }
+    for (name, value) in totals {
+        info!(
+            "{} = {} ({})",
+            metric_name = name,
+            metric_value = value,
+            stream_outcome = outcome
+        );
+    }
 }
 
 impl PartitionStream {
-    fn close(&mut self) {
+    fn close(&mut self, exhausted: bool) {
         if let Some((stream, owner)) = self.live.take() {
-            self.active.in_scope(|| drop(stream));
+            self.active.in_scope(|| {
+                drop(stream);
+                report_metrics(
+                    self.plan.as_ref(),
+                    self.number,
+                    if self.failed {
+                        "failed"
+                    } else if exhausted {
+                        "complete"
+                    } else {
+                        "partial"
+                    },
+                );
+            });
             owner.end();
         }
     }
 }
 impl Drop for PartitionStream {
     fn drop(&mut self) {
-        self.close();
+        self.close(false);
     }
 }
 impl RecordBatchStream for PartitionStream {
@@ -275,8 +339,10 @@ impl Stream for PartitionStream {
             return Poll::Ready(None);
         };
         let result = this.active.in_scope(|| stream.as_mut().poll_next(cx));
-        if matches!(result, Poll::Ready(None)) {
-            this.close();
+        match result {
+            Poll::Ready(None) => this.close(true),
+            Poll::Ready(Some(Err(_))) => this.failed = true,
+            _ => {}
         }
         result
     }
@@ -337,6 +403,11 @@ mod tests {
                     let schema = Arc::new(Schema::empty());
                     let inner = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), inner));
                     let mut stream = PartitionStream {
+                        plan: Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                            Arc::clone(&schema),
+                        )),
+                        number: 0,
+                        failed: false,
                         schema,
                         active,
                         live: Some((inner, owner)),

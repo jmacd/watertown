@@ -34,6 +34,12 @@ sprintr_prototype::attributes! {
     pub partition: u64 = "datafusion.partition";
     /// Tokio's task ID observed on the executing worker, not on the submitting task
     pub tokio_task_id: str = "tokio.task.id";
+    /// DataFusion's metric or pruning counter name
+    pub metric_name: str = "datafusion.metric.name";
+    /// Sum of reported counter values for this plan node's output partition at close
+    pub metric_value: u64 = "datafusion.metric.value";
+    /// Whether the stream reached a clean end, failed, or was dropped early
+    pub stream_outcome: str = "datafusion.stream.outcome";
     /// Candidate nonempty versions after version selection
     pub candidates: u64 = "watertown.scan.candidate_versions";
     /// Version inputs retained for the scan

@@ -90,6 +90,23 @@ The latter names the physical operator and output partition active when work
 was spawned. A task outside an observed operator keeps its recorded name.
 Each partition's timeline also links to its node in the optimized plan.
 
+To include DataFusion's own diagnostics in the recording, add
+`POND_SPRINTR_LOG=datafusion_physical_plan=debug` to the example environment.
+`RUST_LOG` still controls stderr independently. Add
+`,datafusion_optimizer::optimizer=debug` for optimizer decisions; this can
+produce thousands of records, including plan or query text. In **Frequency →
+callsite**, select a source location to read its individual messages. These
+are `log` facade events, not Tokio scheduler events. A polled DataFusion task
+also records its Tokio task ID when available.
+
+On a partition timeline, `datafusion.metric.name` and `datafusion.metric.value`
+report the operator's output rows, elapsed compute (nanoseconds), spills, scan
+bytes and row groups pruned when those counters exist. Counts aggregate labels
+within that operator partition; elapsed compute is not wall time for the whole
+query. A stream closed before EOF is marked `partial`, or `failed` if it
+returned an error. These are snapshots of DataFusion's counters, not counters
+to sum across the plan or successive executions.
+
 ## Guides and reference
 
 | Task | Tested entry point / reference |
