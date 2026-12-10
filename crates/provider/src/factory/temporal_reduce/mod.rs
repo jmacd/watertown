@@ -4063,7 +4063,7 @@ fn validate_temporal_reduce_series_config(config: &[u8]) -> TinyFSResult<Value> 
     >(config, "Invalid temporal-reduce-series config")?;
     if series_config.in_pattern.path().contains(['*', '?']) {
         return Err(tinyfs::Error::Other(
-            "temporal-reduce-series requires one exact logical source URL".to_owned(),
+            "temporal-reduce-series requires one exact logical source URL; use temporal-reduce for glob patterns".to_owned(),
         ));
     }
     if series_config.aggregations.is_empty() {

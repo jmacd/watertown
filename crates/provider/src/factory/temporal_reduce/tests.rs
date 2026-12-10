@@ -1252,12 +1252,11 @@ output_aliases:
     let wildcard = std::str::from_utf8(valid)
         .unwrap()
         .replace("series:///usage/rate", "series:///usage/*");
-    assert!(
-        FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
-            .unwrap_err()
-            .to_string()
-            .contains("one exact logical source URL")
-    );
+    let error = FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("one exact logical source URL"), "{error}");
+    assert!(error.contains("use temporal-reduce for glob"), "{error}");
 
     let duplicate = std::str::from_utf8(valid).unwrap().replace(
         "pump_minutes.sum: pump_minutes",
