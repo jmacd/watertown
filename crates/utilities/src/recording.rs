@@ -32,6 +32,8 @@ sprintr_prototype::attributes! {
     pub parent_node: entity(sprintr_prototype::schema::log_record) = "datafusion.parent_node";
     /// Output partition passed to ExecutionPlan::execute
     pub partition: u64 = "datafusion.partition";
+    /// Tokio's task ID observed on the executing worker, not on the submitting task
+    pub tokio_task_id: str = "tokio.task.id";
     /// Candidate nonempty versions after version selection
     pub candidates: u64 = "watertown.scan.candidate_versions";
     /// Version inputs retained for the scan

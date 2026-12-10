@@ -34,7 +34,12 @@ fn main() -> Result<()> {
     let original_args: Vec<String> = std::env::args().collect();
 
     // Initialize env_logger from RUST_LOG; default to `info` when RUST_LOG is not set
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut stderr =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    #[cfg(feature = "sprintr")]
+    let log_capture = recording::init_logger(stderr.build())?;
+    #[cfg(not(feature = "sprintr"))]
+    stderr.init();
 
     log::debug!("Main function started");
     let cli = Cli::parse();
@@ -42,7 +47,9 @@ fn main() -> Result<()> {
 
     if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
         #[cfg(feature = "sprintr")]
-        return recording::record(std::path::Path::new(&dir), || dispatch(cli, original_args));
+        return recording::record(std::path::Path::new(&dir), log_capture, || {
+            dispatch(cli, original_args)
+        });
         #[cfg(not(feature = "sprintr"))]
         anyhow::bail!("POND_SPRINTR_DIR={dir:?} requires a pond built with --features sprintr");
     }

@@ -10,7 +10,80 @@ use sprintr_otap::{
     recording::{create_tables, write_partition},
 };
 use sprintr_prototype::{Context, Instrument, span};
+use std::sync::{Arc, Mutex, RwLock};
 use std::{any::Any, fs, path::Path};
+
+pub(super) struct LogCapture {
+    active: RwLock<bool>,
+    filter: env_filter::Filter,
+    bridge: sprintr_prototype::log_bridge::LogBridge,
+    failure: Mutex<Option<String>>,
+}
+
+struct Outputs {
+    stderr: env_logger::Logger,
+    capture: Arc<LogCapture>,
+}
+
+impl log::Log for Outputs {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        self.stderr.enabled(m)
+            || (!sprintr_prototype::otap::is_writing()
+                && self.capture.filter.enabled(m)
+                && *self.capture.active.read().expect("capture gate poisoned"))
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        self.stderr.log(r);
+        if sprintr_prototype::otap::is_writing() || !self.capture.filter.matches(r) {
+            return;
+        }
+        let active = self.capture.active.read().expect("capture gate poisoned");
+        if *active && let Err(e) = self.capture.bridge.record(r) {
+            _ = self
+                .capture
+                .failure
+                .lock()
+                .expect("capture error mutex poisoned")
+                .get_or_insert_with(|| e.to_string());
+        }
+    }
+    fn flush(&self) {
+        self.stderr.flush();
+    }
+}
+
+pub(super) fn init_logger(stderr: env_logger::Logger) -> Result<Option<Arc<LogCapture>>> {
+    let mut max = stderr.filter();
+    if std::env::var_os("POND_SPRINTR_DIR").is_some()
+        && let Some(spec) = std::env::var_os("POND_SPRINTR_LOG")
+    {
+        let spec = spec
+            .to_str()
+            .filter(|s| !s.is_empty())
+            .context("POND_SPRINTR_LOG must be a nonempty UTF-8 filter")?;
+        let filter = env_filter::Builder::new()
+            .try_parse(spec)
+            .context("invalid POND_SPRINTR_LOG")?
+            .build();
+        max = max.max(filter.filter());
+        let capture = Arc::new(LogCapture {
+            active: RwLock::new(false),
+            filter,
+            bridge: Default::default(),
+            failure: Mutex::default(),
+        });
+        log::set_boxed_logger(Box::new(Outputs {
+            stderr,
+            capture: Arc::clone(&capture),
+        }))?;
+        log::set_max_level(max);
+        Ok(Some(capture))
+    } else {
+        log::set_boxed_logger(Box::new(stderr))?;
+        log::set_max_level(max);
+        Ok(None)
+    }
+}
 
 struct DataFusionTasks;
 type Output = Box<dyn Any + Send>;
@@ -20,7 +93,14 @@ impl JoinSetTracer for DataFusionTasks {
         if Context::current().span().is_none() {
             return future;
         }
-        Box::pin(future.instrument(span!("DataFusion task")))
+        let owner = span!("DataFusion task");
+        Box::pin(
+            async move {
+                record_tokio_id();
+                future.await
+            }
+            .instrument(owner),
+        )
     }
 
     fn trace_block(
@@ -31,11 +111,29 @@ impl JoinSetTracer for DataFusionTasks {
             return work;
         }
         let owner = span!("DataFusion blocking task");
-        Box::new(move || owner.in_scope(work))
+        Box::new(move || {
+            owner.in_scope(|| {
+                record_tokio_id();
+                work()
+            })
+        })
     }
 }
 
-pub(super) fn record(dest: &Path, work: impl FnOnce() -> Result<()>) -> Result<()> {
+fn record_tokio_id() {
+    if let Some(id) = tokio::task::try_id() {
+        sprintr_prototype::info!(
+            "running on Tokio task {}",
+            utilities::recording::tokio_task_id = id.to_string().as_str()
+        );
+    }
+}
+
+pub(super) fn record(
+    dest: &Path,
+    log_capture: Option<Arc<LogCapture>>,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     anyhow::ensure!(
         !dest.try_exists()?,
         "recording destination already exists: {}",
@@ -59,8 +157,21 @@ pub(super) fn record(dest: &Path, work: impl FnOnce() -> Result<()>) -> Result<(
     )?;
     set_join_set_tracer(&DataFusionTasks)?;
     let recorder = Logger::new(sink, (256usize << 10).try_into()?).start_process()?;
+    if let Some(logs) = &log_capture {
+        *logs.active.write().expect("capture gate poisoned") = true;
+    }
     let command = span!("pond").in_scope(work);
+    let failure = log_capture.and_then(|logs| {
+        *logs.active.write().expect("capture gate poisoned") = false;
+        logs.failure
+            .lock()
+            .expect("capture error mutex poisoned")
+            .take()
+    });
     let publish = recorder.finish().and_then(|()| {
+        if let Some(message) = failure {
+            return Err(std::io::Error::other(message));
+        }
         // Reserve the requested name exclusively, then replace our empty
         // directory with the completed recording on the same filesystem.
         fs::create_dir(dest)?;

@@ -28,7 +28,7 @@ path = "src/bin/docs-export.rs"
 required-features = ["documentation"]
 
 [features]
-sprintr = ["dep:sprintr-otap", "dep:sprintr-prototype", "utilities/sprintr"]
+sprintr = ["dep:sprintr-otap", "dep:sprintr-prototype", "dep:env_filter", "utilities/sprintr"]
 documentation = ["dep:schemars", "dep:jsonschema", "provider/documentation", "sitegen/documentation", "exec-factory/documentation", "gitpond/documentation", "hydrovu/documentation"]
 
 # Debian package built by `cargo deb -p cmd` on the watertown repo
@@ -83,7 +83,8 @@ assets = [
 
 [dependencies]
 sprintr-otap = { workspace = true, optional = true }
-sprintr-prototype = { workspace = true, optional = true }
+sprintr-prototype = { workspace = true, optional = true, features = ["log-bridge"] }
+env_filter = { version = "2", optional = true }
 schemars = { workspace = true, optional = true }
 jsonschema = { version = "0.33", default-features = false, optional = true }
 anyhow = { workspace = true }
