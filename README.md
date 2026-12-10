@@ -76,11 +76,12 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
 ```
 
 Open the printed loopback address, select a log message in **Timeline**, and
-choose **Trace waterfall** in **Record details**. The map highlights the
-message's span in amber and marks its timestamp with a dashed line. Scroll or
-drag the canvas to pan; pinch or Ctrl-scroll to zoom at the pointer. **Full
-screen** expands the canvas, **Whole trace** fits every row, and **Zoom to
-selected span** brings you back to the marked work.
+choose **Trace waterfall** in **Record details**. Time runs down the canvas.
+Shared entities occupy type columns on the right, aligned to their recorded
+timestamps; definitions published before the trace root appear above it.
+Select an event and follow **captured stack**, **statement**, or a Watertown
+context role. Zoom in on a stack to read each captured frame. Drag to pan,
+pinch or Ctrl-scroll to zoom, and use **Whole trace** to return to the overview.
 Open `cold` the same way to compare. The query goes from two buckets/two samples
 to four/four. The **roll up source** span records the decision and the file
 version selection; a retained version is a scan input, not a physical read counter.
@@ -88,7 +89,7 @@ Select a DataFusion task spawned by a committed version lookup and follow
 **watertown.requested_by** in its start record to the exact lookup, including
 the file ID and version. Tasks spawned outside that lookup carry no such link.
 
-In the waterfall use **Label rows by** to switch between the recorded name,
+In **Span lanes**, use **Label rows by** to switch between the recorded name,
 `watertown.operation` (for example **Find bucket bounds**, **Write sealed
 segment**, or **Recompute hot window**) and `datafusion.operator_context`.
 The latter names the physical operator and output partition active when work
