@@ -10,6 +10,7 @@ pub mod registry;
 pub mod testing;
 pub mod transform;
 
+mod cache_identity;
 mod contribution;
 mod datafusion_functions;
 mod error;
@@ -21,6 +22,7 @@ mod provider_api;
 pub mod query_foundation_adapter;
 pub mod series_append;
 pub mod size_tier;
+mod sources;
 mod sql_transform;
 mod table_creation;
 mod table_provider_options;

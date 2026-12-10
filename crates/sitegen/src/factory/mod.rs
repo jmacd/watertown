@@ -841,7 +841,8 @@ async fn run_format_provider_export(
 /// shortcode renders nothing in that case.  An empty `Vec` means the
 /// feature *is* configured but discovery turned up zero files
 /// (e.g. journal-ingest hasn't run yet); the shortcode renders an
-/// empty-state.
+/// empty-state.  A failed discovery or unit query fails the build, so
+/// the grid never omits a unit it could not read.
 async fn run_status_grid_queries(
     config: &SiteConfig,
     root: &tinyfs::WD,
@@ -896,16 +897,11 @@ async fn run_status_grid_queries(
             .await
             .map(|matches| matches.into_iter().map(|(node, _)| node).collect())
     };
-    let matches = match matches_result {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(
-                "status_grid: collect_matches('{}') failed: {}",
-                path_pattern, e
-            );
-            return Ok(Some(Vec::new()));
-        }
-    };
+    let matches = matches_result.map_err(|e| {
+        tinyfs::Error::Other(format!(
+            "status_grid: discovery of '{path_pattern}' failed: {e}"
+        ))
+    })?;
     info!(
         "Sitegen status-grid discovery summary: pattern={:?} mode={} \
          discovery_patterns={} matches={} elapsed_s={:.3}",
@@ -997,13 +993,8 @@ async fn run_status_grid_queries(
             )
             .await
         };
-        let mut status = match status_res {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("status_grid: unit '{}' failed: {}", unit, e);
-                continue;
-            }
-        };
+        let mut status = status_res
+            .map_err(|e| tinyfs::Error::Other(format!("status_grid: unit '{unit}' failed: {e}")))?;
 
         // Enrich with perf-series data when configured.  Failures are
         // logged at warn level and leave the perf fields as None,

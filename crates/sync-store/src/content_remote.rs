@@ -441,9 +441,10 @@ impl ContentRemote {
         self.publication.compare_and_swap(expectation, next).await
     }
 
-    /// Current dedicated publication-table version.
+    /// Current dedicated publication-table version, `None` only for a table
+    /// that was never loaded.
     #[must_use]
-    pub fn publication_version(&self) -> u64 {
+    pub fn publication_version(&self) -> Option<u64> {
         self.publication.version()
     }
 

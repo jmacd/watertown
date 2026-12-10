@@ -352,10 +352,10 @@ impl PublicationTable {
         Ok(next)
     }
 
-    /// Current Delta version.
+    /// Current Delta version, `None` only for a table that was never loaded.
     #[must_use]
-    pub fn version(&self) -> u64 {
-        self.table.version().unwrap_or(0)
+    pub fn version(&self) -> Option<u64> {
+        self.table.version()
     }
 
     /// Number of active Parquet files, useful for isolation/cost tests.

@@ -62,6 +62,7 @@
 //! Use `timeseries-join` for heterogeneous-schema merging, which performs proper
 //! per-file schema discovery and alignment.
 
+use crate::cache_identity::Recipe;
 use crate::factory::sql_derived::{SqlDerivedConfig, SqlDerivedFile};
 use crate::register_dynamic_factory;
 use async_trait::async_trait;
@@ -418,54 +419,32 @@ impl TemporalReduceConfig {
         }
         let mut sites = CapturedSites::new();
         let mut seen = std::collections::HashSet::new();
-        let mut types =
-            SqlDerivedFile::lookup_entry_types(&self.in_pattern, EntryType::TablePhysicalSeries)?;
-        types.extend(SqlDerivedFile::lookup_entry_types(
-            &self.in_pattern,
-            EntryType::TableDynamic,
-        )?);
-        if self.in_pattern.entry_type() == Some("table") || self.in_pattern.full_scheme() == "file"
+        let types = source_entry_types(&self.in_pattern)?;
+        // The partition name comes from the matched path; membership and
+        // deduplication use the file a link actually reads. A match that
+        // cannot be a source fails its own partition.
+        for matched in
+            crate::sources::resolve_pattern(&root, &self.in_pattern, Some(&types)).await?
         {
-            types.extend(SqlDerivedFile::lookup_entry_types(
-                &self.in_pattern,
-                EntryType::TablePhysicalVersion,
-            )?);
-        }
-        for (node, captures) in root
-            .collect_matches(pattern)
-            .await
-            .map_other_context(format!("failed to resolve source pattern '{pattern}'"))?
-        {
+            let captures = match &matched {
+                Ok(member) => &member.captures,
+                Err(failure) => &failure.captures,
+            };
             let mut site = self.out_pattern.clone();
             for (i, capture) in captures.iter().enumerate() {
                 site = site.replace(&format!("${i}"), capture);
             }
-            // The partition name comes from the matched link; membership and
-            // deduplication use the file the link actually reads.
-            let node = if node.id().entry_type() == EntryType::Symlink {
-                match root.get_node_path(&node.path).await {
-                    Ok(target) => target,
-                    Err(error) => {
-                        _ = sites.insert(
-                            site,
-                            Err(format!(
-                                "failed to resolve captured source link '{}': {error}",
-                                node.path.display()
-                            )),
-                        );
-                        continue;
+            match matched {
+                Ok(member) => {
+                    if seen.insert((site.clone(), member.node.id()))
+                        && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
+                    {
+                        files.push(member.node);
                     }
                 }
-            } else {
-                node
-            };
-            if !types.contains(&node.id().entry_type()) {
-                continue;
-            }
-            if seen.insert((site.clone(), node.id()))
-                && let Ok(files) = sites.entry(site).or_insert_with(|| Ok(Vec::new()))
-            {
-                files.push(node);
+                Err(failure) => {
+                    _ = sites.insert(site, Err(failure.reason));
+                }
             }
         }
         let sites = Arc::new(sites);
@@ -655,8 +634,7 @@ impl TemporalReduceSqlFile {
         cache_dir: &std::path::Path,
         lineage: &tinyfs::QueryLineage,
     ) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-schema:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut hasher, self.source_url().as_bytes());
         if let Some(partition) = &self.partition {
             update_schema_hash(&mut hasher, partition.key.as_bytes());
@@ -664,13 +642,12 @@ impl TemporalReduceSqlFile {
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         update_schema_hash(&mut hasher, lineage.recipe_identity.as_bytes());
         cache_dir
-            .join("temporal-reduce-schema")
+            .join("temporal-reduce-lineage-schema")
             .join(format!("{}.json", hasher.finalize().to_hex()))
     }
 
     fn source_schema_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-source-schema:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         if let Some(row_recipe) = crate::FormatRegistry::row_recipe(self.config.in_pattern.scheme())
         {
             update_schema_hash(&mut hasher, row_recipe.as_bytes());
@@ -678,13 +655,12 @@ impl TemporalReduceSqlFile {
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         update_schema_hash(&mut hasher, self.config.time_column.as_bytes());
         cache_dir
-            .join("temporal-reduce-schema")
+            .join("temporal-reduce-source-schema")
             .join(format!("{}.json", hasher.finalize().to_hex()))
     }
 
     fn source_identity_cache_path(&self, cache_dir: &std::path::Path) -> std::path::PathBuf {
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:temporal-reduce-source-identity:v1");
+        let mut hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut hasher, self.source_key().as_bytes());
         cache_dir
             .join("temporal-reduce-sources")
@@ -709,7 +685,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read source identity cache '{}'", path.display()))?;
         let record: SourceIdentityCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse source identity cache '{}'", path.display()))?;
-        if record.format != "source-identity-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported source identity cache format '{}' in '{}'",
                 record.format,
@@ -726,7 +702,7 @@ impl TemporalReduceSqlFile {
         sources: &std::collections::BTreeMap<String, crate::partial_aggregate_cache::SourceRange>,
     ) -> TinyFSResult<()> {
         let record = SourceIdentityCache {
-            format: "source-identity-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             snapshot: snapshot.to_owned(),
             sources: sources.clone(),
         };
@@ -776,7 +752,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read source schema cache '{}'", path.display()))?;
         let record: SourceSchemaCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse source schema cache '{}'", path.display()))?;
-        if record.format != "source-schema-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported source schema cache format '{}' in '{}'",
                 record.format,
@@ -799,7 +775,7 @@ impl TemporalReduceSqlFile {
         columns: &[String],
     ) -> TinyFSResult<()> {
         let record = SourceSchemaCache {
-            format: "source-schema-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             snapshot: snapshot.to_owned(),
             columns: columns.to_vec(),
         };
@@ -857,7 +833,7 @@ impl TemporalReduceSqlFile {
             .map_other_context(format!("read lineage schema cache '{}'", path.display()))?;
         let record: LineageSchemaCache = serde_json::from_slice(&bytes)
             .map_other_context(format!("parse lineage schema cache '{}'", path.display()))?;
-        if record.format != "lineage-schema-v1" {
+        if record.format != Recipe::TemporalReduce.identity() {
             return Err(tinyfs::Error::Other(format!(
                 "unsupported lineage schema cache format '{}' in '{}'",
                 record.format,
@@ -897,7 +873,7 @@ impl TemporalReduceSqlFile {
                 )
             })?;
         let record = LineageSchemaCache {
-            format: "lineage-schema-v1".to_owned(),
+            format: Recipe::TemporalReduce.identity().to_owned(),
             leaves: sorted_lineage_leaves(lineage.leaves.clone()),
             columns,
         };
@@ -1310,12 +1286,12 @@ impl TemporalReduceSqlFile {
         let finest_manifest =
             crate::partial_aggregate_cache::read_verified_segment_manifest(&finest_res_dir)
                 .map_other()?;
-        // A pre-upgrade snapshot hit could reuse an old map that lost repeated chunks.
+        // A snapshot recorded under another reduction identity never matches.
         let source_snapshot = context
             .persistence
             .snapshot_identity()
             .await?
-            .map(|snapshot| format!("series-versions-v2:{snapshot}"));
+            .map(|snapshot| format!("{}:{snapshot}", Recipe::TemporalReduce.identity()));
 
         // A stable persistence-snapshot identity covers both source membership
         // and every retained version. If it still matches the finest compatible
@@ -2472,7 +2448,7 @@ impl TemporalReduceSqlFile {
             sources.push((file_url, node_path.clone()));
         }
         let listed = provider_api
-            .discover_node_contents(&sources, format_provider, cache_dir)
+            .discover_node_contents(&sources, format_provider, Some(cache_dir))
             .await
             .map_other()?;
 
@@ -2574,10 +2550,16 @@ impl TemporalReduceSqlFile {
         if let Some(file) = context.get_transaction_memo::<Option<tinyfs::NodePath>>(&key) {
             return Ok(file.as_ref().clone());
         }
+        let provider = crate::Provider::with_context(
+            Arc::new(context.filesystem()),
+            Arc::new(context.clone()),
+        )
+        .with_root(self.context.root().await?);
         let file = schema_representative(
             self.resolve_source_files().await?,
-            self.config.in_pattern.scheme(),
-            &self.context,
+            &self.config.in_pattern,
+            &provider,
+            context.cache_dir(),
         )
         .await?;
         context.set_transaction_memo(key, Arc::new(file.clone()))?;
@@ -2587,46 +2569,17 @@ impl TemporalReduceSqlFile {
     async fn resolve_source_files_uncached(&self) -> TinyFSResult<Vec<tinyfs::NodePath>> {
         let url = crate::Url::parse(&self.pattern_url)
             .map_other_context(format!("Invalid pattern URL '{}'", self.pattern_url))?;
-        let tinyfs_path = url.path().to_string();
-
-        let tinyfs_root = self
+        let root = self
             .context
             .root()
             .await
             .map_other_context("Failed to get root")?;
-
-        let is_exact =
-            !tinyfs_path.contains('*') && !tinyfs_path.contains('?') && !tinyfs_path.contains('[');
-
-        let matches: Vec<tinyfs::NodePath> = if is_exact {
-            match tinyfs_root.resolve_path(&tinyfs_path).await {
-                Ok((_wd, tinyfs::Lookup::Found(np))) => vec![np],
-                Ok(_) | Err(tinyfs::Error::NotFound(_)) => Vec::new(),
-                Err(error) => return Err(error),
-            }
-        } else {
-            tinyfs_root
-                .collect_matches(&tinyfs_path)
-                .await
-                .map_other_context(format!("Failed to resolve pattern '{}'", tinyfs_path))?
-                .into_iter()
-                .map(|(np, _captures)| np)
-                .collect()
-        };
-
-        use std::collections::HashSet;
-        let mut seen = HashSet::new();
-        let mut files = Vec::new();
-        for np in matches {
-            let file_id = np.id();
-            if !file_id.entry_type().is_file() {
-                continue;
-            }
-            if seen.insert(file_id.node_id()) {
-                files.push(np);
-            }
-        }
-        Ok(files)
+        let types = source_entry_types(&url)?;
+        let matches = crate::sources::resolve_pattern(&root, &url, Some(&types)).await?;
+        Ok(crate::sources::require_members(&url, matches)?
+            .into_iter()
+            .map(|member| member.node)
+            .collect())
     }
 
     async fn ensure_inner(&self) -> TinyFSResult<()> {
@@ -2835,8 +2788,7 @@ impl tinyfs::QueryableFile for TemporalReduceSqlFile {
             .map_other_context("temporal-reduce lineage config")?;
         let recipe =
             serde_json::to_vec(&config).map_other_context("temporal-reduce lineage recipe")?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:temporal-reduce-lineage:v1");
+        let mut recipe_hasher = Recipe::TemporalReduce.hasher();
         update_schema_hash(&mut recipe_hasher, &recipe);
         update_schema_hash(&mut recipe_hasher, &self.duration.as_micros().to_le_bytes());
         update_schema_hash(&mut recipe_hasher, self.source_path.as_bytes());
@@ -3755,7 +3707,7 @@ impl TemporalReduceDirectory {
             self.parsed_resolutions.clone(),
         );
         if self.config.out_pattern.contains('$') {
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = Recipe::TemporalReduce.hasher();
             if let Some(root) = self.context.effective_root() {
                 update_schema_hash(&mut hasher, root.id().to_string().as_bytes());
             }
@@ -3763,7 +3715,7 @@ impl TemporalReduceDirectory {
                 update_schema_hash(&mut hasher, value.as_bytes());
             }
             site_directory.partition = Some(Arc::new(CapturedPartition {
-                key: format!("partition:v3:{}", hasher.finalize().to_hex()),
+                key: format!("partition:{}", hasher.finalize().to_hex()),
                 name: site_name.clone(),
             }));
         }
@@ -4161,30 +4113,44 @@ register_dynamic_factory!(
     validate: validate_temporal_reduce_series_config
 );
 
+/// The entry types a temporal-reduce source pattern reads: series sources,
+/// and tables when the pattern reads tables or raw files.
+fn source_entry_types(url: &crate::Url) -> TinyFSResult<Vec<EntryType>> {
+    let mut requested = vec![EntryType::TablePhysicalSeries, EntryType::TableDynamic];
+    if url.entry_type() == Some("table") || url.full_scheme() == "file" {
+        requested.push(EntryType::TablePhysicalVersion);
+    }
+    crate::sources::readable_entry_types(url, &requested)
+}
+
 /// Prefer the newest filename in this output partition. A rotated file whose
 /// versions are all proven to add no rows cannot supply columns; a file with
 /// even one older row-bearing (or unclassified) version can.
 async fn schema_representative(
     mut files: Vec<tinyfs::NodePath>,
-    scheme: &str,
-    context: &crate::FactoryContext,
+    url: &crate::Url,
+    provider: &crate::Provider,
+    cache_dir: Option<&std::path::Path>,
 ) -> TinyFSResult<Option<tinyfs::NodePath>> {
     let by_name =
         |a: &tinyfs::NodePath, b: &tinyfs::NodePath| a.path.as_os_str().cmp(b.path.as_os_str());
-    let Some(rule) = crate::contribution::ContributionRule::for_format_scheme(scheme) else {
+    let Some(rule) = crate::contribution::ContributionRule::for_format_scheme(url.scheme()) else {
         return Ok(files.into_iter().max_by(by_name));
     };
+    // Sidecars are written when a cache exists; the listing is the same.
+    let format = cache_dir.and(crate::FormatRegistry::get_provider(url.scheme()));
 
     files.sort_unstable_by(by_name);
     while let Some(file) = files.pop() {
         if file.id().entry_type() != EntryType::FilePhysicalSeries {
             return Ok(Some(file));
         }
-        let versions = context
-            .context
-            .persistence
-            .list_file_versions(file.id())
-            .await?;
+        let file_url = url.with_path(&file.path().to_string_lossy());
+        let (_, versions) = provider
+            .discover_node_contents(&[(file_url, file.clone())], format.as_deref(), cache_dir)
+            .await
+            .map_other()?
+            .remove(0);
         if !rule.proves_empty_series(&versions) {
             return Ok(Some(file));
         }

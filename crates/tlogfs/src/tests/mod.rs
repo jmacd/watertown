@@ -3264,6 +3264,21 @@ async fn peek_pond_id_returns_none_for_missing_path() {
 }
 
 #[tokio::test]
+async fn invalid_delta_path_is_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("not-a-directory");
+    std::fs::write(&parent, b"").unwrap();
+    let path = parent.join("data");
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn peek_pond_id_returns_none_for_empty_table() {
     // create_empty() builds the Delta schema + _delta_log but writes no
     // Add actions (used by restoration scaffolds awaiting bundles).
@@ -3309,6 +3324,24 @@ async fn peek_pond_id_returns_local_id_for_fresh_pond() {
         got.as_deref(),
         Some(pond_id.as_str()),
         "peek_pond_id should return the bootstrap row's pond_id"
+    );
+}
+
+/// A table whose log cannot be read is not an absent table: identity and
+/// history readers report it instead of answering "no pond" or "no history".
+#[tokio::test]
+async fn unreadable_delta_log_is_an_error_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("data");
+    let log = path.join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(log.join(format!("{:020}.json", 0)), b"not a delta commit\n").unwrap();
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
     );
 }
 

@@ -69,8 +69,7 @@ impl PumpStateConfig {
         let value = serde_json::to_value(self).map_other_context("pump-state recipe identity")?;
         let bytes = serde_json::to_vec(&value)
             .map_other_context("pump-state recipe identity serialization")?;
-        let mut hasher = blake3::Hasher::new();
-        _ = hasher.update(b"watertown:pump-state-series:v1");
+        let mut hasher = crate::cache_identity::Recipe::PumpState.hasher();
         _ = hasher.update(&(bytes.len() as u64).to_le_bytes());
         _ = hasher.update(&bytes);
         Ok(hasher.finalize().to_hex().to_string())
@@ -1135,6 +1134,10 @@ ORDER BY d.ts
             .await
             .unwrap();
         assert_eq!(rows(&typed_batches), rows(&oracle));
+        crate::cache_identity::assert_golden(
+            crate::cache_identity::Recipe::PumpState,
+            &crate::cache_identity::render_batches(&typed_batches),
+        );
         assert_eq!(
             provider_context
                 .plan_visibility_metrics()

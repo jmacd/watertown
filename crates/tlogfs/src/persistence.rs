@@ -508,6 +508,26 @@ fn series_version_retained(
     bounds.retains(max_event_time, version)
 }
 
+/// Open the Delta table at `url`, or `None` when no table exists there: the
+/// location is missing or holds no Delta log. Every other open failure is an
+/// error, so an unreadable table is never mistaken for an absent one.
+async fn open_existing_table(url: Url) -> Result<Option<DeltaTable>, TLogFSError> {
+    match deltalake::open_table(url.clone()).await {
+        Ok(table) => Ok(Some(table)),
+        Err(deltalake::DeltaTableError::NotATable(_)) => Ok(None),
+        Err(error @ deltalake::DeltaTableError::InvalidTableLocation(_)) => {
+            // Delta uses this error for every local canonicalization failure.
+            if let Ok(path) = url.to_file_path()
+                && matches!(tokio::fs::try_exists(path).await, Ok(false))
+            {
+                return Ok(None);
+            }
+            Err(error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl OpLogPersistence {
     /// Get the Delta table for query operations
     #[must_use]
@@ -583,7 +603,8 @@ impl OpLogPersistence {
     /// when the table holds at least one Add action and we can
     /// identify the local pond's id.
     ///
-    /// Returns `Ok(None)` when no Delta table exists at `path`, when
+    /// A table that exists but cannot be opened or snapshotted is an
+    /// error. Returns `Ok(None)` when no Delta table exists at `path`, when
     /// the table exists but has no Add actions yet (a restoration
     /// scaffold awaiting its first bundle), or when the table is
     /// present but lacks a `partition.pond_id` column (a pre-D5
@@ -607,15 +628,10 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url).await {
-            Ok(t) => t,
-            Err(_) => return Ok(None),
+        let Some(table) = open_existing_table(url).await? else {
+            return Ok(None);
         };
-
-        let snapshot = match table.snapshot() {
-            Ok(s) => s,
-            Err(_) => return Ok(None),
-        };
+        let snapshot = table.snapshot()?;
 
         let batch = snapshot.add_actions_table(true)?;
         if batch.num_rows() == 0 {
@@ -695,8 +711,9 @@ impl OpLogPersistence {
     /// though its physical commit is version 1; callers that need to
     /// reproduce that convention should special-case the bootstrap.
     ///
-    /// Returns an empty vec if the table is missing, unreadable, or
-    /// carries no `pond_txn` commits.
+    /// Returns an empty vec if no table exists at `path` or it carries
+    /// no `pond_txn` commits; a table that exists but cannot be read is
+    /// an error.
     pub async fn reconstruct_txn_history<P: AsRef<Path>>(
         path: P,
     ) -> Result<Vec<ReconstructedTxn>, TLogFSError> {
@@ -707,9 +724,8 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url).await {
-            Ok(t) => t,
-            Err(_) => return Ok(Vec::new()),
+        let Some(table) = open_existing_table(url).await? else {
+            return Ok(Vec::new());
         };
 
         let Some(latest) = table.version() else {
@@ -880,16 +896,16 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url.clone()).await {
-            Ok(existing_table) => {
+        let table = match open_existing_table(url.clone()).await? {
+            Some(existing_table) => {
                 debug!("Found existing table at {}", path_str);
                 // D5: refuse to open tables with the pre-D5 partition layout.
                 // Pre-D5: partition_columns = ["part_id"]; D5+: ["pond_id", "part_id"].
                 let part_cols: Vec<String> = existing_table
-                    .snapshot()
-                    .ok()
-                    .map(|s| s.metadata().partition_columns().to_vec())
-                    .unwrap_or_default();
+                    .snapshot()?
+                    .metadata()
+                    .partition_columns()
+                    .to_vec();
                 if part_cols.as_slice() != ["pond_id".to_string(), "part_id".to_string()] {
                     return Err(TLogFSError::LegacyPartitionLayout {
                         path: path.as_ref().to_path_buf(),
@@ -924,9 +940,8 @@ impl OpLogPersistence {
                         .await?
                 }
             }
-            Err(open_err) => {
-                debug!("no existing table at {}, will create: {open_err}", path_str);
-                // Table doesn't exist, create it
+            None => {
+                debug!("no existing table at {}, will create", path_str);
                 // Configure stats collection to skip the binary 'content' column to avoid warnings
                 let config: HashMap<String, Option<String>> = vec![(
                     "delta.dataSkippingStatsColumns".to_string(),

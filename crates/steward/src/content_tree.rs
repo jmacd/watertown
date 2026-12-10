@@ -665,24 +665,12 @@ pub(crate) async fn in_txn_spine_inputs(
     })
 }
 
-/// One node's live child listing, as recomputed incrementally.  A directory's
-/// `tree_hash` is `encode_tree` over `(name, entry_type, child_hash)` for its
-/// content children, so those three fields are all the incremental fold needs.
-#[derive(Clone)]
-#[cfg(any())]
-#[allow(dead_code)]
-struct ChildLite {
-    node_id: String,
-    name: String,
-    entry_type: EntryType,
-}
-
 /// Whether the expensive full-fold verification oracle runs on every
 /// content-changing commit.
 ///
 /// The oracle recomputes both commit roots with a full `O(n)`
 /// [`in_txn_spine_inputs`] fold and asserts they match the `O(change)`
-/// [`incremental_spine_inputs`] result (step 4b). It is an explicit diagnostic,
+/// [`incremental_spine_inputs_v2`] result (step 4b). It is an explicit diagnostic,
 /// enabled in any build only by `POND_VERIFY_FOLD` (any value other than empty,
 /// `0`, or `false`). Ordinary debug/test execution must retain production's
 /// bounded local-cost shape rather than hiding a full fold behind build mode.
@@ -769,10 +757,14 @@ pub(crate) async fn incremental_spine_inputs_v2(
                     row.size,
                     &node,
                 )?;
-                let _ = series_new
+                if series_new
                     .entry(node.clone())
                     .or_default()
-                    .insert(row.version, data);
+                    .insert(row.version, data)
+                    .is_some()
+                {
+                    return Err(repeated_live_version(&node, row.version));
+                }
             }
             EntryType::DirectoryPhysical => {
                 let content = row.content.clone().unwrap_or_default();
@@ -1360,368 +1352,6 @@ fn insert_local_object(
     Ok(())
 }
 
-/// Compute the two commit roots incrementally along the touched path only,
-/// using the pond's previously committed node manifest as the child-hash
-/// baseline (design `docs/incremental-content-tree-design.md` Section 10,
-/// step 4b).
-///
-/// The prior manifest records every node's `child_hash`, parent, name, and
-/// type, so it fully describes the committed tree.  This transaction's
-/// changeset (`uncommitted`) replaces the listings of modified directories and
-/// the content hashes of touched leaves; every directory on the root-to-change
-/// path then has its `tree_hash` recomputed bottom-up, while untouched subtrees
-/// keep their cached `child_hash`.  The result is byte-identical to a full
-/// [`fold_rows`] of the post-commit live state, which the guard verifies against
-/// this on every commit when the explicit `POND_VERIFY_FOLD` diagnostic is set.
-///
-/// `prior_manifest_bytes` is `None` only at genesis (no index node yet), when
-/// there is no baseline to build on and the full fold in [`in_txn_spine_inputs`]
-/// runs instead.
-///
-/// # Errors
-///
-/// Returns an error if the prior manifest cannot be decoded, a touched series'
-/// committed versions cannot be read, a referenced child has no known hash, or
-/// a tree/manifest cannot be encoded.
-#[cfg(any())]
-#[allow(dead_code)]
-pub(crate) async fn incremental_spine_inputs(
-    committed_table: deltalake::DeltaTable,
-    prior_manifest_bytes: Option<Vec<u8>>,
-    uncommitted: Vec<OplogEntry>,
-    local_pond_id: &str,
-) -> Result<SpineInputs, StewardError> {
-    let Some(prior_bytes) = prior_manifest_bytes else {
-        // Genesis: no committed manifest exists to build on, so fold the whole
-        // (small) initial tree once.
-        return in_txn_spine_inputs(committed_table, uncommitted, local_pond_id).await;
-    };
-    let prior = decode_manifest(&prior_bytes).map_err(StewardError::Content)?;
-
-    // Baseline drawn from the prior manifest: every node's current child_hash,
-    // type, parent, and each directory's content-child listing.
-    let mut child_hash: HashMap<String, ObjectHash> = HashMap::new();
-    // Node metadata per node, seeded from the prior manifest and replaced for
-    // every node this transaction touched.  Carried alongside `child_hash`
-    // because a metadata-only change leaves the content hash untouched.
-    let mut child_versions: HashMap<String, Vec<VersionMeta>> = HashMap::new();
-    let mut etype_of: HashMap<String, EntryType> = HashMap::new();
-    let mut parent_of: HashMap<String, String> = HashMap::new();
-    let mut dir_children: HashMap<String, Vec<ChildLite>> = HashMap::new();
-    for e in &prior {
-        let _ = child_hash.insert(e.node_id.clone(), e.child_hash);
-        let _ = child_versions.insert(e.node_id.clone(), e.versions.clone());
-        let _ = etype_of.insert(e.node_id.clone(), e.entry_type);
-        if e.node_id == ROOT_UUID {
-            continue;
-        }
-        let _ = parent_of.insert(e.node_id.clone(), e.parent_node_id.clone());
-        dir_children
-            .entry(e.parent_node_id.clone())
-            .or_default()
-            .push(ChildLite {
-                node_id: e.node_id.clone(),
-                name: e.name.clone(),
-                entry_type: e.entry_type,
-            });
-    }
-
-    // Split this transaction's changeset into the latest directory snapshot,
-    // the latest leaf row, and the accumulated series version blobs per node.
-    let mut dir_rows: HashMap<String, (i64, Vec<u8>)> = HashMap::new();
-    let mut leaf_latest: HashMap<String, OplogEntry> = HashMap::new();
-    let mut series_new: HashMap<String, BTreeMap<i64, SeriesVersionData>> = HashMap::new();
-    let mut series_ranges: HashMap<String, Vec<(i64, CollapseRange)>> = HashMap::new();
-    let mut changed: BTreeSet<String> = BTreeSet::new();
-    for row in uncommitted {
-        // Foreign-pond rows (cross-pond mount subtrees) are never folded into
-        // this pond's tree: the fold skips a mount point and everything under
-        // it, so the changeset must ignore those rows too.
-        if row.pond_id != local_pond_id {
-            continue;
-        }
-        let node = row.node_id.to_string();
-        let _ = changed.insert(node.clone());
-        let _ = etype_of.insert(node.clone(), row.file_type);
-        match row.file_type {
-            EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries => {
-                let data = series_version_data(
-                    row.version,
-                    row.timestamp,
-                    &row.blake3,
-                    row.content.clone(),
-                    row.min_event_time,
-                    row.max_event_time,
-                    row.extended_attributes.as_ref(),
-                    &row.logical_leaf_hash,
-                    row.logical_count,
-                    &row.series_schema_fingerprint,
-                    row.size,
-                    &node,
-                )?;
-                let _ = series_new
-                    .entry(node.clone())
-                    .or_default()
-                    .insert(row.version, data);
-                series_ranges
-                    .entry(node)
-                    .or_default()
-                    .push((row.version, CollapseRange::of(&row)));
-            }
-            EntryType::DirectoryPhysical => {
-                let content = row.content.clone().unwrap_or_default();
-                let slot = dir_rows
-                    .entry(node)
-                    .or_insert((row.version, content.clone()));
-                if row.version >= slot.0 {
-                    *slot = (row.version, content);
-                }
-            }
-            _ => {
-                let win = leaf_latest
-                    .get(&node)
-                    .is_none_or(|prev| row.version >= prev.version);
-                if win {
-                    let _ = leaf_latest.insert(node, row);
-                }
-            }
-        }
-    }
-
-    // New content hash of every touched leaf, dispatching on kind exactly as
-    // `hash_child` does.
-    for (node, row) in &leaf_latest {
-        let hash = match row.file_type {
-            EntryType::FilePhysicalVersion | EntryType::TablePhysicalVersion => {
-                row_blob_hash(&row.blake3, row.content.as_deref())
-            }
-            EntryType::Symlink => ObjectHash::of_bytes(row.content.as_deref().unwrap_or(&[])),
-            EntryType::DirectoryDynamic | EntryType::FileDynamic | EntryType::TableDynamic => {
-                let factory = row.factory.as_deref().ok_or_else(|| {
-                    StewardError::DeltaLake(format!(
-                        "dynamic node {node} is missing its factory type"
-                    ))
-                })?;
-                recipe_hash(factory, row.content.as_deref().unwrap_or(&[]))
-            }
-            other => {
-                return Err(StewardError::DeltaLake(format!(
-                    "unexpected leaf entry type {other:?} for node {node}"
-                )));
-            }
-        };
-        let _ = child_hash.insert(node.clone(), hash);
-        let _ = child_versions.insert(node.clone(), vec![row_version_meta(row)?]);
-    }
-
-    // New content hash of every touched series: its committed version blobs
-    // followed by this transaction's appended versions, pruned by range
-    // containment and ordered oldest content first, exactly as [`fold_rows`]
-    // does, then folded into one watertown.series.v3 manifest.
-    for (node, appended) in &series_new {
-        let (mut versions, mut ranges) =
-            read_series_committed(committed_table.clone(), local_pond_id, node).await?;
-        for (version, data) in appended {
-            let _ = versions.insert(*version, data.clone());
-        }
-        // This transaction's rows shadow the committed rows of the same version.
-        if let Some(new_ranges) = series_ranges.get(node) {
-            ranges.retain(|(v, _)| !new_ranges.iter().any(|(nv, _)| nv == v));
-            ranges.extend(new_ranges.iter().copied());
-        }
-        let ordered: Vec<SeriesVersionData> = live_series_versions(&ranges)
-            .into_iter()
-            .filter_map(|version| versions.get(&version).cloned())
-            .collect();
-        let entry_type = *etype_of.get(node).ok_or_else(|| {
-            StewardError::DeltaLake(format!(
-                "incremental fold: series node {node} has no known entry type"
-            ))
-        })?;
-        let (manifest, meta) = build_series_manifest(entry_type, &ordered)?;
-        let _ = child_hash.insert(node.clone(), manifest.hash());
-        let _ = child_versions.insert(node.clone(), vec![meta]);
-    }
-
-    // Replace the listing of every modified directory, skipping the entries the
-    // fold also skips: cross-pond mounts and the two reserved nodes.
-    for (node, (_, content)) in &dir_rows {
-        let entries = decode_directory_entries(content)
-            .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
-        let mut kids: Vec<ChildLite> = Vec::with_capacity(entries.len());
-        for de in entries {
-            let child_pond = de
-                .pond_id
-                .clone()
-                .unwrap_or_else(|| local_pond_id.to_string());
-            if child_pond != local_pond_id {
-                continue;
-            }
-            let cid = de.child_node_id.to_string();
-            if cid == tinyfs::INDEX_NODE_UUID || cid == tinyfs::LOG_NODE_UUID {
-                continue;
-            }
-            let _ = parent_of.insert(cid.clone(), node.clone());
-            let _ = etype_of.insert(cid.clone(), de.entry_type);
-            kids.push(ChildLite {
-                node_id: cid,
-                name: de.name,
-                entry_type: de.entry_type,
-            });
-        }
-        let _ = dir_children.insert(node.clone(), kids);
-    }
-
-    // Every directory on a root-to-change path must be re-hashed: a directory
-    // whose own listing changed, plus every ancestor of any touched node.
-    let mut dirty: BTreeSet<String> = BTreeSet::new();
-    for node in &changed {
-        if dir_rows.contains_key(node) {
-            let _ = dirty.insert(node.clone());
-        }
-        let mut cursor = parent_of.get(node).cloned();
-        while let Some(dir) = cursor {
-            let newly = dirty.insert(dir.clone());
-            cursor = parent_of.get(&dir).cloned();
-            if !newly {
-                // This directory (and therefore its ancestors) is already dirty.
-                break;
-            }
-        }
-    }
-    // A content-changing commit always alters the root tree.
-    let _ = dirty.insert(ROOT_UUID.to_string());
-
-    // Recompute dirty directories deepest-first, so each parent reads the fresh
-    // child_hash of any dirty child before it is itself hashed.
-    let mut depth_memo: HashMap<String, usize> = HashMap::new();
-    let mut order: Vec<String> = dirty.iter().cloned().collect();
-    order.sort_by_key(|d| std::cmp::Reverse(node_depth(d, &parent_of, &mut depth_memo)));
-    for dir in order {
-        let kids = dir_children.get(&dir).cloned().unwrap_or_default();
-        let mut tree_entries: Vec<TreeEntry> = Vec::with_capacity(kids.len());
-        for kid in kids {
-            let ch = child_hash.get(&kid.node_id).ok_or_else(|| {
-                StewardError::DeltaLake(format!(
-                    "incremental fold: child {} of directory {dir} has no known hash",
-                    kid.node_id
-                ))
-            })?;
-            let versions = child_versions
-                .get(&kid.node_id)
-                .cloned()
-                .unwrap_or_default();
-            tree_entries.push(TreeEntry::new(kid.name, kid.entry_type, *ch, versions));
-        }
-        let encoded = encode_tree(&tree_entries).map_err(StewardError::Content)?;
-        let _ = child_hash.insert(dir, ObjectHash::of_bytes(&encoded));
-    }
-
-    let root_tree_hash = *child_hash.get(ROOT_UUID).ok_or_else(|| {
-        StewardError::DeltaLake("incremental fold produced no root tree hash".to_string())
-    })?;
-
-    // Rebuild the manifest by walking the live tree from the root, so deleted
-    // (now-unreachable) subtrees drop out and only live nodes are recorded.
-    let mut manifest: Vec<ManifestEntry> = Vec::with_capacity(prior.len());
-    manifest.push(ManifestEntry::bare(
-        ROOT_UUID.to_string(),
-        String::new(),
-        String::new(),
-        EntryType::DirectoryPhysical,
-        root_tree_hash,
-    ));
-    let mut stack = vec![ROOT_UUID.to_string()];
-    let mut seen: HashSet<String> = HashSet::new();
-    while let Some(dir) = stack.pop() {
-        if !seen.insert(dir.clone()) {
-            continue;
-        }
-        for kid in dir_children.get(&dir).cloned().unwrap_or_default() {
-            let ch = child_hash.get(&kid.node_id).ok_or_else(|| {
-                StewardError::DeltaLake(format!(
-                    "incremental fold: live child {} has no known hash",
-                    kid.node_id
-                ))
-            })?;
-            manifest.push(ManifestEntry::new(
-                kid.node_id.clone(),
-                dir.clone(),
-                kid.name,
-                kid.entry_type,
-                *ch,
-                child_versions
-                    .get(&kid.node_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            ));
-            if kid.entry_type == EntryType::DirectoryPhysical {
-                stack.push(kid.node_id);
-            }
-        }
-    }
-
-    let records = manifest
-        .iter()
-        .cloned()
-        .map(|entry| {
-            let children = dir_children
-                .get(&entry.node_id)
-                .into_iter()
-                .flatten()
-                .map(|child| {
-                    ManifestRecordChild::new(
-                        child.node_id.clone(),
-                        child.name.clone(),
-                        child.entry_type,
-                    )
-                })
-                .collect();
-            ManifestRecord::new(entry, children).map_err(StewardError::Content)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (manifest_root, manifest_objects) =
-        build_manifest_map(&records).map_err(StewardError::Content)?;
-    Ok(SpineInputs {
-        index_bytes: encode_manifest_root(manifest_root),
-        root_tree_hash,
-        manifest_root,
-        manifest_changes: Vec::new(),
-        introduced_objects: manifest_objects
-            .keys()
-            .copied()
-            .map(|hash| ObjectDescriptor::new(hash, ContentObjectKind::ManifestNode))
-            .collect(),
-        introduced_packs: Vec::new(),
-        object_bytes: manifest_objects,
-        pack_bytes: BTreeMap::new(),
-    })
-}
-
-/// Depth of a node below the root (root = 0), memoized across a fold.  A node
-/// whose parent chain does not reach the root (a detached fragment) is treated
-/// as maximally deep so it is recomputed before any real ancestor.
-#[cfg(any())]
-#[allow(dead_code)]
-fn node_depth(
-    node: &str,
-    parent_of: &HashMap<String, String>,
-    memo: &mut HashMap<String, usize>,
-) -> usize {
-    if node == ROOT_UUID {
-        return 0;
-    }
-    if let Some(d) = memo.get(node) {
-        return *d;
-    }
-    let depth = match parent_of.get(node) {
-        Some(parent) => node_depth(parent, parent_of, memo).saturating_add(1),
-        None => usize::MAX,
-    };
-    let _ = memo.insert(node.to_string(), depth);
-    depth
-}
-
 /// Disk-backed inline-content source shared by every series repacked in one
 /// maintenance run.
 ///
@@ -2032,6 +1662,17 @@ impl SeriesMetadataFold {
     }
 }
 
+/// Steward manifests name a series record by its version number, so a series
+/// with two live records sharing a number cannot be represented. Building
+/// fails instead of keeping one record in place of the other.
+fn repeated_live_version(node: &str, version: i64) -> StewardError {
+    StewardError::Content(format!(
+        "series {node} has more than one live record with version {version}; steward \
+         manifests name series records by version number and cannot hold both. \
+         `pond fsck` lists every such file"
+    ))
+}
+
 fn ordered_series_metadata(
     rows: Vec<SeriesVersionMetaRow>,
     node_desc: &str,
@@ -2046,6 +1687,7 @@ fn ordered_series_metadata(
         })
         .collect();
     let mut versions: BTreeMap<i64, SeriesVersionData> = BTreeMap::new();
+    let mut repeated = BTreeSet::new();
     for row in rows {
         let version = row.version;
         let data = series_version_data(
@@ -2062,12 +1704,19 @@ fn ordered_series_metadata(
             row.size,
             node_desc,
         )?;
-        let _ = versions.insert(version, data);
+        if versions.insert(version, data).is_some() {
+            let _ = repeated.insert(version);
+        }
     }
-    Ok(live_series_versions(&ranges)
+    live_series_versions(&ranges)
         .into_iter()
-        .filter_map(|version| versions.get(&version).cloned())
-        .collect())
+        .filter_map(|version| {
+            if repeated.contains(&version) {
+                return Some(Err(repeated_live_version(node_desc, version)));
+            }
+            versions.get(&version).cloned().map(Ok)
+        })
+        .collect()
 }
 
 /// One committed series version row's identity/bookkeeping metadata, excluding
@@ -2885,6 +2534,7 @@ fn fold_rows(
     // Latest-version facts per node, and per-version blobs for series.
     let mut latest: HashMap<NodeKey, NodeFacts> = HashMap::new();
     let mut series_versions: HashMap<NodeKey, BTreeMap<i64, SeriesVersionData>> = HashMap::new();
+    let mut series_repeated: HashMap<NodeKey, BTreeSet<i64>> = HashMap::new();
     // Collapse range of every series row.  A compaction leaves the superseded
     // per-version rows in the table beside a merged row covering them; the
     // superseded versions are pruned after the scan.
@@ -2912,10 +2562,17 @@ fn fold_rows(
                 row.size,
                 &node_desc,
             )?;
-            let _ = series_versions
+            if series_versions
                 .entry(key.clone())
                 .or_default()
-                .insert(row.version, data);
+                .insert(row.version, data)
+                .is_some()
+            {
+                let _ = series_repeated
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(row.version);
+            }
             series_ranges
                 .entry(key.clone())
                 .or_default()
@@ -2955,6 +2612,15 @@ fn fold_rows(
             Some(ranges) => live_series_versions(ranges),
             None => versions.keys().copied().collect(),
         };
+        if let Some(version) = series_repeated
+            .get(key)
+            .and_then(|repeated| ordered.iter().find(|v| repeated.contains(v)))
+        {
+            return Err(repeated_live_version(
+                &format!("{}/{}", key.0, key.1),
+                *version,
+            ));
+        }
         let items: Vec<SeriesVersionData> = ordered
             .into_iter()
             .filter_map(|version| versions.remove(&version))
@@ -3972,6 +3638,61 @@ mod tests {
             !folded.contains(&expect(&superseded_5)),
             "version 5 lies inside run A's range and must be pruned"
         );
+    }
+
+    #[test]
+    fn fold_refuses_live_series_records_sharing_a_version_number() {
+        use tinyfs::{DirectoryEntry, EntryType, FileID};
+        use tlogfs::schema::encode_directory_entries;
+
+        let pond = tinyfs::local_pond_uuid();
+        let dir_id = FileID::root_for(pond);
+        let series_id =
+            FileID::new_in_partition(dir_id.part_id(), EntryType::FilePhysicalSeries, pond);
+        let series_row = |version: i64, timestamp: i64, through: Option<i64>| {
+            let content = format!("blob-{version}-{timestamp}").into_bytes();
+            let mut row =
+                OplogEntry::new_small_file(series_id, timestamp, version, content.clone(), 1);
+            row.collapsed_through = through;
+            let hash = sync_store::content::file_leaf_hash(&content, None, None, None)
+                .expect("file leaf hash");
+            row.logical_leaf_hash = Some(hash.to_hex());
+            row.logical_count = Some(content.len() as i64);
+            row
+        };
+        let dir_content = encode_directory_entries(&[DirectoryEntry::new(
+            "series".to_string(),
+            series_id.node_id(),
+            EntryType::FilePhysicalSeries,
+            1,
+        )])
+        .expect("encode directory");
+        let dir_row = OplogEntry::new_inline(dir_id, 1, 1, dir_content, 1);
+
+        // Two live records with version 2: a manifest cannot hold both.
+        let rows = vec![
+            dir_row.clone(),
+            series_row(1, 1, None),
+            series_row(2, 2, None),
+            series_row(2, 3, None),
+        ];
+        let Err(error) = fold_rows(rows, &pond.to_string(), None) else {
+            panic!("a repeated live version must not fold");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("more than one live record with version 2"),
+            "{error}"
+        );
+
+        // The same repeat inside a merged run's range is superseded and folds.
+        let rows = vec![
+            dir_row,
+            series_row(2, 2, None),
+            series_row(2, 3, None),
+            series_row(5, 5, Some(4)),
+        ];
+        let _ = fold_rows(rows, &pond.to_string(), None).expect("superseded repeat folds");
     }
 
     #[tokio::test]

@@ -525,194 +525,26 @@ impl SqlDerivedFile {
         FileHandle::new(Arc::new(tokio::sync::Mutex::new(Box::new(self))))
     }
 
-    pub(super) fn lookup_entry_types(
-        url: &crate::Url,
-        entry_type: EntryType,
-    ) -> TinyFSResult<Vec<EntryType>> {
-        // Validate scheme matches entry_type
-        let scheme = url.scheme();
-        let expected_scheme = match entry_type {
-            EntryType::TablePhysicalSeries | EntryType::TableDynamic => "series",
-            EntryType::TablePhysicalVersion => "table",
-            _ => {
-                return Err(tinyfs::Error::Other(format!(
-                    "Unsupported entry_type {:?} for URL pattern",
-                    entry_type
-                )));
-            }
-        };
-
-        // Allow: exact match, "file" scheme (uses EntryType), or format providers
-        let is_format_provider = crate::FormatRegistry::get_provider(scheme).is_some();
-        if scheme != expected_scheme && scheme != "file" && !is_format_provider {
-            return Err(tinyfs::Error::Other(format!(
-                "URL scheme '{}' doesn't match entry_type {:?} (expected '{}', 'file', or format provider)",
-                scheme, entry_type, expected_scheme
-            )));
-        }
-
-        // For format providers, look for raw file types instead of the requested table types.
-        // The format provider will convert them to the appropriate queryable type.
-        // We may need to search multiple entry types: e.g., logfile-ingest creates
-        // FilePhysicalSeries, while `pond copy --format=data` creates FilePhysicalVersion.
-        Ok(if is_format_provider {
-            match entry_type {
-                EntryType::TablePhysicalSeries => vec![
-                    EntryType::FilePhysicalVersion,
-                    EntryType::FilePhysicalSeries,
-                ],
-                EntryType::TableDynamic => vec![EntryType::FileDynamic],
-                EntryType::TablePhysicalVersion => vec![EntryType::FilePhysicalVersion],
-                _ => vec![entry_type],
-            }
-        } else if url.entry_type().is_some()
-            && matches!(
-                entry_type,
-                EntryType::TablePhysicalSeries
-                    | EntryType::TableDynamic
-                    | EntryType::TablePhysicalVersion
-            )
-        {
-            // Explicit `+series`/`+table` cast: a data-archetype node that holds
-            // Parquet bytes can be reinterpreted as a series/table. Accept data
-            // files as candidates in addition to the requested series/table type;
-            // the table-provider layer performs the actual cast.
-            // See docs/url-entry-type-casting.md.
-            vec![
-                entry_type,
-                EntryType::FileDynamic,
-                EntryType::FilePhysicalVersion,
-            ]
-        } else {
-            vec![entry_type]
-        })
-    }
-
-    /// Resolve URL pattern to QueryableFile instances.
-    pub async fn resolve_pattern_to_queryable_files(
+    /// The files a pattern of this view reads: every match must be a file the
+    /// mode's scheme reads (see [`crate::sources`]).
+    async fn resolve_pattern_members(
         &self,
         url: &crate::Url,
-        entry_type: EntryType,
+        requested: &[EntryType],
     ) -> TinyFSResult<Vec<tinyfs::NodePath>> {
-        let lookup_entry_types = Self::lookup_entry_types(url, entry_type)?;
-        let tinyfs_path = url.path();
-
-        // STEP 1: Get root from FactoryContext (respects effective_root
-        // for cross-pond imports where "/" means the foreign root).
-        let tinyfs_root = self
+        let readable = crate::sources::readable_entry_types(url, requested)?;
+        // The root respects effective_root for cross-pond imports, where "/"
+        // means the foreign root.
+        let root = self
             .context
             .root()
             .await
             .map_other_context("Failed to get root")?;
-
-        // Check if path is exact (no wildcards) - use resolve_path() for single targets
-        let is_exact_path =
-            !tinyfs_path.contains('*') && !tinyfs_path.contains('?') && !tinyfs_path.contains('[');
-
-        debug!(
-            "resolve_pattern_to_queryable_files: url='{}', tinyfs_path='{}', is_exact_path={}",
-            url, tinyfs_path, is_exact_path
-        );
-
-        // STEP 2: Use collect_matches to get NodePath instances
-        let matches = if is_exact_path {
-            // Use resolve_path() for exact paths to handle dynamic nodes correctly
-            match tinyfs_root.resolve_path(tinyfs_path).await {
-                Ok((_wd, tinyfs::Lookup::Found(node_path))) => {
-                    vec![(node_path, HashMap::new())] // Empty captured groups for exact matches
-                }
-                Ok((_wd, tinyfs::Lookup::NotFound(_, _))) => {
-                    return Err(tinyfs::Error::Other(format!(
-                        "Exact path '{}' not found",
-                        tinyfs_path
-                    )));
-                }
-                Ok((_wd, tinyfs::Lookup::Empty(_))) => {
-                    return Err(tinyfs::Error::Other(format!(
-                        "Exact path '{}' points to empty directory",
-                        tinyfs_path
-                    )));
-                }
-                Err(e) => {
-                    return Err(tinyfs::Error::Other(format!(
-                        "Failed to resolve exact path '{}': {}",
-                        tinyfs_path, e
-                    )));
-                }
-            }
-        } else {
-            // Use collect_matches() for glob patterns - returns Vec<(NodePath, Vec<String>)>
-            let pattern_matches = tinyfs_root
-                .collect_matches(tinyfs_path)
-                .await
-                .map_other_context(format!("Failed to resolve pattern '{}'", tinyfs_path))?;
-
-            // Convert Vec<(NodePath, Vec<String>)> to Vec<(NodePath, HashMap<String, String>)>
-            pattern_matches
-                .into_iter()
-                .map(|(path, captures)| {
-                    let mut capture_map = HashMap::new();
-                    for (i, capture) in captures.into_iter().enumerate() {
-                        _ = capture_map.insert(i.to_string(), capture);
-                    }
-                    (path, capture_map)
-                })
-                .collect()
-        };
-
-        let matches_count = matches.len();
-        debug!(
-            "resolve_pattern_to_queryable_files: found {matches_count} matches for url '{}'",
-            url
-        );
-
-        // STEP 3: Extract files - check entry_type directly from FileID (no metadata fetch needed)
-        use std::collections::HashSet;
-        let mut seen = HashSet::new();
-        let mut queryable_files = Vec::new();
-
-        for (node_path, _captured) in matches {
-            let file_id = node_path.id();
-            let actual_entry_type = file_id.entry_type();
-
-            debug!(
-                "[SEARCH] Checking file at path '{}': file_id={}, actual_entry_type={:?}, lookup_entry_types={:?}",
-                node_path.path().display(),
-                file_id,
-                actual_entry_type,
-                lookup_entry_types
-            );
-
-            // Check if this node matches any of the lookup entry types
-            if lookup_entry_types.contains(&actual_entry_type) {
-                // For FileSeries, deduplicate by full FileID. For FileTable, use only node_id.
-                let dedup_key = match entry_type {
-                    EntryType::TablePhysicalSeries | EntryType::TableDynamic => file_id,
-                    _ => FileID::new_from_ids(
-                        file_id.part_id(),
-                        file_id.node_id(),
-                        file_id.pond_id(),
-                    ),
-                };
-                if seen.insert(dedup_key) {
-                    let entry_type_str = format!("{entry_type:?}");
-                    let path_str = node_path.path().display().to_string();
-                    debug!(
-                        "Successfully extracted file with entry_type '{entry_type_str}' at path '{path_str}'"
-                    );
-                    queryable_files.push(node_path.clone());
-                } else {
-                    let path_str = node_path.path().display().to_string();
-                    debug!("Deduplication: Skipping duplicate file at path '{path_str}'");
-                }
-            }
-        }
-
-        let file_count = queryable_files.len();
-        debug!(
-            "resolve_pattern_to_queryable_files: returning {file_count} files after deduplication"
-        );
-        Ok(queryable_files)
+        let matches = crate::sources::resolve_pattern(&root, url, Some(&readable)).await?;
+        Ok(crate::sources::require_members(url, matches)?
+            .into_iter()
+            .map(|member| member.node)
+            .collect())
     }
 
     /// Get the effective SQL query with table name substitution
@@ -1252,45 +1084,12 @@ impl SqlDerivedFile {
             pattern_name, pattern, entry_types
         );
 
-        let mut queryable_files = Vec::new();
-        for entry_type in &entry_types {
-            match self
-                .resolve_pattern_to_queryable_files(pattern, *entry_type)
-                .await
-            {
-                Ok(files) => {
-                    debug!(
-                        "[SEARCH] SQL-DERIVED: Found {} files for pattern '{}' with entry_type {:?}",
-                        files.len(),
-                        pattern,
-                        entry_type
-                    );
-                    queryable_files.extend(files);
-                }
-                Err(e) => {
-                    debug!(
-                        "[SEARCH] SQL-DERIVED: No files found for pattern '{}' with entry_type {:?}: {}",
-                        pattern, entry_type, e
-                    );
-                }
-            }
-        }
+        let queryable_files = self.resolve_pattern_members(pattern, &entry_types).await?;
         debug!(
-            "[OK] SQL-DERIVED: Pattern '{}' resolved to {} total files across all entry types",
+            "[OK] SQL-DERIVED: Pattern '{}' resolved to {} files",
             pattern,
             queryable_files.len()
         );
-
-        // Dedup across entry types by FileID.  Normally a node has exactly one
-        // stored type so the per-entry-type searches are disjoint, but a
-        // data-archetype node matched under a +series/+table cast is accepted by
-        // every series/table entry-type search (see
-        // docs/url-entry-type-casting.md), so it can appear more than once.
-        {
-            use std::collections::HashSet;
-            let mut seen = HashSet::new();
-            queryable_files.retain(|np| seen.insert(np.id()));
-        }
 
         if queryable_files.is_empty() {
             return Ok(None);
@@ -1809,8 +1608,7 @@ impl tinyfs::QueryableFile for SqlDerivedFile {
 
         let recipe = serde_json::to_vec(&self.config)
             .map_err(|error| tinyfs::Error::Other(format!("SQL lineage recipe: {error}")))?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:timestamp-local-sql-lineage:v1");
+        let mut recipe_hasher = crate::cache_identity::Recipe::SqlDerived.hasher();
         update_lineage_hash(&mut recipe_hasher, &recipe);
 
         let root = self.context.root().await?;
@@ -2686,6 +2484,10 @@ query: ""
         assert_eq!(
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             3
+        );
+        crate::cache_identity::assert_golden(
+            crate::cache_identity::Recipe::SqlDerived,
+            &crate::cache_identity::render_batches(&batches),
         );
         assert_eq!(
             provider_context.plan_visibility_metrics(),

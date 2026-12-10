@@ -240,18 +240,14 @@ pub struct Segment {
     pub bytes: u64,
 }
 
-/// On-disk format of the segment + hot files. Bumped when their column
-/// layout or the manifest's build semantics change so an older cache is
-/// discarded and rebuilt rather than misread. `segments-v3` stores the
-/// *mergeable partials* (sum/count/min/max) with output columns reconstructed at
-/// read time, keys the finest resolution on source CONTENT (`sources`) rather
-/// than on per-version partial filenames, and may derive a coarser resolution by
-/// folding the next-finer resolution's segments (`source_digest`). `segments-v4`
-/// records the typed reduction layout introduced with query-foundation; it must
-/// not share a directory with `segments-v3` SQL output whose timestamp unit can
-/// differ. Older caches carry a different (or empty) `format` and are wiped +
-/// rebuilt.
-pub const SEALED_FORMAT: &str = "segments-v4";
+/// On-disk format of the segment + hot files: the temporal-reduce identity,
+/// whose golden test renders the segment layout and the reduced output. A
+/// manifest written under any other identity is wiped and rebuilt rather
+/// than misread. Segments store the *mergeable partials* (sum/count/min/max)
+/// with output columns reconstructed at read time, key the finest resolution
+/// on source CONTENT (`sources`), and may derive a coarser resolution by
+/// folding the next-finer resolution's segments (`source_digest`).
+pub const SEALED_FORMAT: &str = crate::cache_identity::Recipe::TemporalReduce.identity();
 
 /// Manifest describing the segment cache for one output resolution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

@@ -354,22 +354,61 @@ async fn captured_reductions_apply_the_same_parquet_cast_as_sql_patterns() {
     )
     .await
     .unwrap();
-    // Same captures and transaction; only the second URL requests a cast.
-    for (scheme, sum) in [("file", 13.0), ("series", 9.0)] {
+    // The scheme's cast decides which entry types a captured site reads, and
+    // a site fails on any match it cannot read instead of skipping it.
+    async fn site_error(directory: &TemporalReduceDirectory, site: &str) -> String {
+        directory
+            .get(site)
+            .await
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+    for scheme in ["file", "series"] {
         config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
         let directory =
             TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
                 .unwrap();
-        assert_eq!(
-            directory.get("notes").await.unwrap().is_some(),
-            scheme == "series"
-        );
-        assert_eq!(
-            daily_max_col(&ctx, config.clone(), "flow.sum")
-                .await
-                .unwrap(),
-            [sum]
-        );
+        let (unreadable, notes_readable) = match scheme {
+            "file" => ("'/logs/weather/a.raw' is a FilePhysicalVersion", false),
+            _ => (
+                "'/logs/weather/snapshot.parquet' is a TablePhysicalVersion",
+                true,
+            ),
+        };
+        let weather = site_error(&directory, "weather").await;
+        assert!(weather.contains(unreadable), "{scheme}: {weather}");
+        let notes = site_error(&directory, "notes").await;
+        assert_eq!(notes.is_empty(), notes_readable, "{scheme}: {notes}");
+    }
+    for (pattern, sum) in [
+        ("series:///logs/*/*.raw", Some(7.0)),
+        ("file:///logs/*/*.raw", None),
+        ("series:///logs/*/*.series", Some(2.0)),
+        ("file:///logs/*/*.series", Some(2.0)),
+    ] {
+        config.in_pattern = crate::Url::parse(pattern).unwrap();
+        match sum {
+            Some(sum) => assert_eq!(
+                daily_max_col(&ctx, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [sum],
+                "{pattern}"
+            ),
+            None => {
+                let directory = TemporalReduceDirectory::new(
+                    config.clone(),
+                    test_context(&ctx, FileID::root()),
+                )
+                .unwrap();
+                let weather = site_error(&directory, "weather").await;
+                assert!(
+                    weather.contains("'/logs/weather/a.raw' is a FilePhysicalVersion"),
+                    "{pattern}: {weather}"
+                );
+            }
+        }
     }
     let cache = tempfile::tempdir().unwrap();
     for scheme in ["file", "table"] {
@@ -5027,4 +5066,147 @@ async fn test_sealed_read_uses_sort_preserving_merge() {
             rows
         );
     }
+}
+
+/// The temporal-reduce identity's golden: the output of two captured sites at
+/// two resolutions, the layout of every Parquet file in the cache, and the
+/// columns and source time ranges the schema and source caches hold. Node ids
+/// are random, so only content is rendered.
+#[tokio::test]
+async fn reduction_matches_the_declared_recipe() {
+    use crate::cache_identity::{Recipe, assert_golden, render_batches};
+    use std::collections::BTreeSet;
+
+    let persistence = tinyfs::MemoryPersistence::default();
+    let fs = tinyfs::FS::new(persistence.clone()).await.unwrap();
+    _ = fs
+        .root()
+        .await
+        .unwrap()
+        .create_dir_path("/ingest")
+        .await
+        .unwrap();
+    for day in 1..=4 {
+        append_day_series(&fs, "/ingest/north.csv", day).await;
+    }
+    for day in 2..=3 {
+        append_day_series(&fs, "/ingest/south.csv", day).await;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_context = reduce_ctx(&persistence, tmp.path());
+    let config = TemporalReduceConfig {
+        in_pattern: crate::Url::parse("csv:///ingest/*.csv").unwrap(),
+        out_pattern: "$0".to_string(),
+        time_column: "timestamp".to_string(),
+        group_by: Vec::new(),
+        resolutions: vec!["1d".to_string(), "2d".to_string()],
+        aggregations: vec![
+            agg(AggregationType::Avg, &["temperature"]),
+            agg(AggregationType::Min, &["temperature"]),
+            agg(AggregationType::Max, &["temperature"]),
+            agg(AggregationType::Count, &["temperature"]),
+        ],
+        output_aliases: None,
+        transforms: None,
+        allowed_lateness: Some("1d".to_string()),
+        seal_target_bytes: Some(0),
+        max_live_segments: None,
+    };
+    let handle =
+        TemporalReduceDirectory::new(config, test_context(&provider_context, FileID::root()))
+            .unwrap()
+            .create_handle();
+
+    let mut sites = Vec::new();
+    let mut entries = handle.entries().await.unwrap();
+    while let Some(entry) = entries.next().await {
+        sites.push(entry.unwrap().name);
+    }
+    sites.sort();
+    let mut rendered = String::new();
+    for site in sites {
+        let site_node = handle.get(&site).await.unwrap().unwrap();
+        let NodeType::Directory(site_dir) = &site_node.node_type else {
+            panic!("expected a directory for {site}");
+        };
+        for resolution in ["1d", "2d"] {
+            let node = site_dir
+                .get(&format!("res={resolution}.series"))
+                .await
+                .unwrap()
+                .unwrap();
+            let NodeType::File(file) = &node.node_type else {
+                panic!("expected a file for {site} res={resolution}");
+            };
+            let file = file.get_file().await;
+            let guard = file.lock().await;
+            let table = guard
+                .as_queryable()
+                .expect("temporal-reduce output is queryable")
+                .as_table_provider(node.id, &provider_context)
+                .await
+                .unwrap();
+            drop(guard);
+            let batches = provider_context
+                .datafusion_session
+                .read_table(table)
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            rendered.push_str(&format!(
+                "== {site} res={resolution}\n{}",
+                render_batches(&batches)
+            ));
+        }
+    }
+
+    let mut layouts = BTreeSet::new();
+    for path in walk_find(tmp.path(), &|name| name.ends_with(".parquet")) {
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(&path).unwrap(),
+        )
+        .unwrap();
+        _ = layouts.insert(
+            reader
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| format!("{}: {}", field.name(), field.data_type()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    rendered.push_str("== parquet layouts\n");
+    for layout in layouts {
+        rendered.push_str(&format!("{layout}\n"));
+    }
+
+    let mut records = BTreeSet::new();
+    for dir in [
+        "temporal-reduce-source-schema",
+        "temporal-reduce-lineage-schema",
+        "temporal-reduce-sources",
+    ] {
+        for path in walk_find(&tmp.path().join(dir), &|name| name.ends_with(".json")) {
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let ranges = record
+                .get("sources")
+                .and_then(Value::as_object)
+                .map(|sources| {
+                    let mut ranges = sources.values().map(Value::to_string).collect::<Vec<_>>();
+                    ranges.sort();
+                    ranges
+                });
+            _ = records.insert(format!(
+                "{dir}: columns={:?} ranges={ranges:?}",
+                record.get("columns").map(Value::to_string)
+            ));
+        }
+    }
+    rendered.push_str("== cache records\n");
+    for record in records {
+        rendered.push_str(&format!("{record}\n"));
+    }
+    assert_golden(Recipe::TemporalReduce, &rendered);
 }
