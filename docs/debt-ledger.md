@@ -18,7 +18,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 |---|---|
 | Fixed | The eight cases in §1 now report failures instead of returning ordinary-looking results. [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236) fixed the platform cases and [jmacd/caspar.water#83](https://github.com/jmacd/caspar.water/pull/83) fixed the measurement script. |
 | Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
-| Open | A guard against discarded errors (§1), a stable segment-cache key (§2), persisted-format checks (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
+| On `jmacd/more_stable3` | **Segment-cache names (§2).** A Rust upgrade alone can no longer change the configuration hash. On the first read after upgrading from the old key, each affected rollup rebuilds its segments once. |
+| Open | A guard against discarded errors (§1), persisted-format checks (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -41,7 +42,7 @@ would catch new copies.
 |---|---|---|
 | `provider::sources`; sitegen exports, reports, status-grid journals, content and static assets; monitor inputs | A glob over `north.csv` and `south.csv` can name two outputs even if both are links to the same file. A table union should read the target once. | [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) shares file resolution while preserving matched names and captures for named outputs. Missing exact sources, dangling file links and wrong table types are errors. Both `pond show` scans map directory IDs to paths; they and the node-list/copy visitors stay on TinyFS. |
 | `caspar.water:config/scripts/run.sh:85-95` | Inline Python re-derives the monitor's overall-state rule (alarm over unknown over healthy) and rewrites `generated_at`. | Blocked with the status copies (section 7); both leave together. |
-| `crates/provider/src/partial_aggregate_cache.rs:79-85` | `cfg_hash` uses `std::collections::hash_map::DefaultHasher`, whose algorithm Rust may change between releases. A change re-keys every segment namespace, recomputes all history once, and leaks the old directories, which is the failure `cfg_canonical_string_is_pinned` exists to prevent. | Hash with blake3, as every other cache key does. |
+| [`partial_aggregate_cache::cfg_hash`](../crates/provider/src/partial_aggregate_cache.rs) | Rust's `DefaultHasher` could change the directory name for an unchanged reduction, forcing a rebuild. | On `jmacd/more_stable3`, the directory name uses the full BLAKE3 hash of the same configuration bytes. `merged_dir_naming_is_pinned` checks the resulting path. Old 16-digit cache directories are left untouched; new reads use the 64-digit key. Pond data, query results, and format sidecars are unchanged. |
 
 ## 3. Persisted formats versioned by hand
 
