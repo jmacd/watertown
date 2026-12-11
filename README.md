@@ -79,9 +79,10 @@ Open the printed loopback address, select a log message in **Timeline**, and
 choose **Trace waterfall** in **Record details**. Time runs down the canvas.
 Shared entities occupy type columns on the right, aligned to their recorded
 timestamps; definitions published before the trace root appear above it.
-Select an event and follow **captured stack**, **statement**, or a Watertown
-context role. Zoom in on a stack to read each captured frame. Drag to pan,
-pinch or Ctrl-scroll to zoom, and use **Whole trace** to return to the overview.
+Opening from an event centers it at detail scale. **Selection details** shows
+the message and its context; **Show stack** reveals every captured frame in
+one click. Scroll to zoom at the pointer or drag to pan. Use **Whole trace**
+for the overview and **Zoom to selection** to find that event again.
 Open `cold` the same way to compare. The query goes from two buckets/two samples
 to four/four. The **roll up source** span records the decision and the file
 version selection; a retained version is a scan input, not a physical read counter.
