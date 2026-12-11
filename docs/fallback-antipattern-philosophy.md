@@ -20,6 +20,12 @@ Before writing code, check for these anti-patterns:
 
 **Rule of thumb**: If you're adding a fallback, ask "What API change would make this unnecessary?"
 
+### Reviewing storage and catalog reads
+
+When a change opens a table, resolves a source, reads a stored record, or changes the catalog, follow its `Result` to the caller. Flag `_ = operation()`, `let _ = operation()`, `.ok()`, and defaults such as `.unwrap_or(false)` when they hide an error. `_ = operation()?` is different: the error propagates and only the success value is discarded.
+
+An empty result needs a specific reason, such as `Ok(None)` or the storage API's documented not-found error. Permission failures and corrupt records must retain their diagnostics. When cleanup runs during `Drop` and cannot return an error, log the failed operation and its target. For a temporary SQL binding use `provider::TemporaryTable`: finish it before reporting success, and use `finish_with` when both query and cleanup errors belong in the result.
+
 ## The Fallback → Architectural Debt Cascade
 
 ### The Pattern We Discovered

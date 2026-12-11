@@ -1105,7 +1105,7 @@ async fn evaluate_stale_or_below_any_column_check(
             ))
         })?;
 
-    let Some((table_name, table_ref)) = register_monitor_source(
+    let Some(table) = register_monitor_source(
         &config.id,
         &config.source,
         root,
@@ -1126,7 +1126,7 @@ async fn evaluate_stale_or_below_any_column_check(
         let primary_samples = query_samples(
             &config.id,
             &provider_context.datafusion_session,
-            &table_name,
+            table.name(),
             &config.timestamp_column,
             &config.value_column,
             period_start,
@@ -1142,7 +1142,7 @@ async fn evaluate_stale_or_below_any_column_check(
             let mut samples = query_samples(
                 &config.id,
                 &provider_context.datafusion_session,
-                &table_name,
+                table.name(),
                 &config.timestamp_column,
                 column,
                 period_start,
@@ -1157,13 +1157,7 @@ async fn evaluate_stale_or_below_any_column_check(
     }
     .await;
 
-    let (primary_samples, threshold_samples) = finish_monitor_query(
-        &config.id,
-        result,
-        provider_context
-            .datafusion_session
-            .deregister_table(table_ref),
-    )?;
+    let (primary_samples, threshold_samples) = finish_monitor_query(&config.id, table, result)?;
 
     Ok(classify_stale_or_below_any_column(
         config,
@@ -1249,7 +1243,7 @@ async fn collect_rate_samples(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> tinyfs::Result<Vec<RateSample>> {
-    let Some((table_name, table_ref)) = register_monitor_source(
+    let Some(table) = register_monitor_source(
         &config.id,
         &config.measurement.source,
         root,
@@ -1263,20 +1257,14 @@ async fn collect_rate_samples(
     let result = query_rate_samples(
         &config.id,
         &provider_context.datafusion_session,
-        &table_name,
+        table.name(),
         &config.measurement.timestamp,
         &config.measurement.column,
         period_start,
         period_end,
     )
     .await;
-    finish_monitor_query(
-        &config.id,
-        result,
-        provider_context
-            .datafusion_session
-            .deregister_table(table_ref),
-    )
+    finish_monitor_query(&config.id, table, result)
 }
 
 async fn collect_condition_samples(
@@ -1286,7 +1274,7 @@ async fn collect_condition_samples(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> tinyfs::Result<Vec<ConditionSample>> {
-    let Some((table_name, table_ref)) = register_monitor_source(
+    let Some(table) = register_monitor_source(
         &config.id,
         &config.condition.source,
         root,
@@ -1300,29 +1288,23 @@ async fn collect_condition_samples(
     let result = query_condition_samples(
         &config.id,
         &provider_context.datafusion_session,
-        &table_name,
+        table.name(),
         &config.condition.timestamp,
         &config.condition.predicate.column,
         period_start,
         period_end,
     )
     .await;
-    finish_monitor_query(
-        &config.id,
-        result,
-        provider_context
-            .datafusion_session
-            .deregister_table(table_ref),
-    )
+    finish_monitor_query(&config.id, table, result)
 }
 
-async fn register_monitor_source(
+async fn register_monitor_source<'a>(
     check_id: &str,
     source: &str,
     root: &tinyfs::WD,
-    provider_context: &tinyfs::ProviderContext,
+    provider_context: &'a tinyfs::ProviderContext,
     period_start: DateTime<Utc>,
-) -> tinyfs::Result<Option<(String, TableReference)>> {
+) -> tinyfs::Result<Option<provider::TemporaryTable<'a>>> {
     let matcher_provider = provider::Provider::with_context(
         Arc::new(provider_context.filesystem()),
         Arc::new(provider_context.clone()),
@@ -1366,38 +1348,27 @@ async fn register_monitor_source(
 
     let query_id = MONITOR_QUERY_ID.fetch_add(1, Ordering::Relaxed);
     let table_name = format!("monitor_{query_id}");
-    let table_ref = TableReference::bare(table_name.as_str());
-    provider_context
-        .datafusion_session
-        .register_table(table_ref.clone(), table_provider)
-        .map_err(|error| {
-            tinyfs::Error::Other(format!(
-                "monitor check '{check_id}' failed to register source: {error}"
-            ))
-        })?;
-    Ok(Some((table_name, table_ref)))
+    provider::TemporaryTable::register(
+        &provider_context.datafusion_session,
+        &table_name,
+        table_provider,
+    )
+    .map(Some)
+    .map_err(|error| {
+        tinyfs::Error::Other(format!(
+            "monitor check '{check_id}' failed to register source: {error}"
+        ))
+    })
 }
 
 fn finish_monitor_query<T>(
     check_id: &str,
+    table: provider::TemporaryTable<'_>,
     result: tinyfs::Result<T>,
-    deregister_result: datafusion::common::Result<
-        Option<Arc<dyn datafusion::datasource::TableProvider>>,
-    >,
 ) -> tinyfs::Result<T> {
-    let deregister_result = deregister_result.map_err(|error| {
-        tinyfs::Error::Other(format!(
-            "monitor check '{check_id}' failed to deregister source: {error}"
-        ))
-    });
-    match (result, deregister_result) {
-        (Ok(value), Ok(_)) => Ok(value),
-        (Err(error), Ok(_)) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Err(query_error), Err(deregister_error)) => Err(tinyfs::Error::Other(format!(
-            "{query_error}; additionally failed to deregister monitor source: {deregister_error}"
-        ))),
-    }
+    table.finish_with(result, |message| {
+        tinyfs::Error::Other(format!("monitor check '{check_id}': {message}"))
+    })
 }
 
 async fn collect_samples(
@@ -1407,7 +1378,7 @@ async fn collect_samples(
     period_start: DateTime<Utc>,
     period_end: DateTime<Utc>,
 ) -> tinyfs::Result<Vec<Sample>> {
-    let Some((table_name, table_ref)) = register_monitor_source(
+    let Some(table) = register_monitor_source(
         config.id(),
         config.source(),
         root,
@@ -1421,20 +1392,14 @@ async fn collect_samples(
     let result = query_samples(
         config.id(),
         &provider_context.datafusion_session,
-        &table_name,
+        table.name(),
         config.timestamp_column(),
         config.value_column(),
         period_start,
         period_end,
     )
     .await;
-    finish_monitor_query(
-        config.id(),
-        result,
-        provider_context
-            .datafusion_session
-            .deregister_table(table_ref),
-    )
+    finish_monitor_query(config.id(), table, result)
 }
 
 /// Whether the registered source carries every column a check reads.

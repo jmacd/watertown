@@ -469,9 +469,9 @@ impl TemporalReduceSqlFile {
                     sanitized_id,
                     level.as_secs()
                 );
-                let _ = ctx
-                    .register_table(finer_table.as_str(), finer_provider)
-                    .map_other()?;
+                let registration =
+                    crate::TemporaryTable::register(ctx, &finer_table, finer_provider)
+                        .map_other()?;
                 let out = self
                     .build_level_from_finer(
                         ctx,
@@ -488,8 +488,7 @@ impl TemporalReduceSqlFile {
                         policy,
                     )
                     .await;
-                let _ = ctx.deregister_table(finer_table.as_str()).map_other()?;
-                out?
+                registration.finish_with(out, tinyfs::Error::Other)?
             };
             finer_rebuilt = built.rebuilt;
             finer_changed = built.changed;
@@ -1008,13 +1007,6 @@ impl TemporalReduceSqlFile {
             .iter()
             .map(|f| f.name().clone())
             .collect();
-        if ctx.table_exist(source_table).unwrap_or(false) {
-            _ = ctx.deregister_table(source_table).map_other()?;
-        }
-        _ = ctx
-            .register_table(source_table, provider.clone())
-            .map_other()?;
-
         let partials_view = format!("{}_partials", source_table);
         let missing = pieces
             .partials
@@ -1042,14 +1034,10 @@ impl TemporalReduceSqlFile {
                 partials.logical_plan().clone(),
                 Some("typed temporal-reduce source partials".to_owned()),
             ));
-        if ctx.table_exist(&partials_view).unwrap_or(false) {
-            _ = ctx.deregister_table(&partials_view).map_other()?;
-        }
-        let build = async {
-            _ = ctx
-                .register_table(&partials_view, partials_provider)
-                .map_other_context("rollup source partial view")?;
-            self.seal_and_recompute(
+        let registration = crate::TemporaryTable::register(ctx, &partials_view, partials_provider)
+            .map_other_context("rollup source partial view")?;
+        let build = self
+            .seal_and_recompute(
                 ctx,
                 pieces,
                 ts,
@@ -1060,22 +1048,8 @@ impl TemporalReduceSqlFile {
                 &mut m,
                 policy,
             )
-            .await
-        }
-        .await;
-        let cleanup = ctx
-            .deregister_table(&partials_view)
-            .map_other_context("rollup source partial view cleanup");
-        let superseded = match (build, cleanup) {
-            (Ok(superseded), Ok(_)) => superseded,
-            (Err(build_error), Ok(_)) => return Err(build_error),
-            (Ok(_), Err(cleanup_error)) => return Err(cleanup_error),
-            (Err(build_error), Err(cleanup_error)) => {
-                return Err(tinyfs::Error::Other(format!(
-                    "{build_error}; additionally failed to clean up partial view: {cleanup_error}"
-                )));
-            }
-        };
+            .await;
+        let superseded = registration.finish_with(build, tinyfs::Error::Other)?;
 
         m.sources = now.clone();
         m.source_snapshot = source_snapshot.map(str::to_owned);

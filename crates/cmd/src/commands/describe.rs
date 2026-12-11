@@ -462,7 +462,8 @@ async fn describe_file_series_versions(
                     file_id.node_id().to_short_string(),
                     version_info.version
                 );
-                _ = session_ctx.register_table(&table_name, table_provider.clone())?;
+                let registration =
+                    provider::TemporaryTable::register(&session_ctx, &table_name, table_provider)?;
 
                 let sql = format!(
                     "SELECT COUNT(*) as row_count, {} FROM \"{}\"",
@@ -474,7 +475,12 @@ async fn describe_file_series_versions(
                 let query_result = session_ctx.sql(&sql).await;
 
                 // Deregister table immediately after use to keep session clean
-                _ = session_ctx.deregister_table(&table_name);
+                if let Err(cleanup) = registration.finish() {
+                    return Err(match query_result {
+                        Err(query) => anyhow::anyhow!("{query}; additionally: {cleanup}"),
+                        Ok(_) => cleanup.into(),
+                    });
+                }
 
                 match query_result {
                     Ok(df) => {

@@ -230,18 +230,12 @@ async fn compact_series(
 
     // Register in DataFusion, execute query, always deregister on exit
     let ctx = &provider_ctx.datafusion_session;
-    let table_ref = datafusion::common::TableReference::bare("_compact");
-
-    _ = ctx
-        .register_table(table_ref.clone(), table_provider)
+    let registration = provider::TemporaryTable::register(ctx, "_compact", table_provider)
         .map_err(|e| anyhow!("Failed to register table: {}", e))?;
 
     let result = run_compaction_query(root, new_path, ctx).await;
 
-    // Always clean up the registration, even on error
-    let _ = ctx.deregister_table(table_ref);
-
-    result
+    registration.finish_with(result, anyhow::Error::msg)
 }
 
 /// Execute the compaction SQL and stream the result into a new series file.

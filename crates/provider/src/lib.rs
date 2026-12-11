@@ -26,6 +26,7 @@ pub mod sources;
 mod sql_transform;
 mod table_creation;
 mod table_provider_options;
+mod temporary_table;
 mod tinyfs_object_store;
 mod tinyfs_path;
 mod url_pattern_matcher;
@@ -49,6 +50,7 @@ pub use table_creation::{
     pruned_version_urls,
 };
 pub use table_provider_options::{TableProviderKey, TableProviderOptions};
+pub use temporary_table::TemporaryTable;
 pub use tinyfs::{FactoryContext, PondMetadata, ProviderContext};
 pub use tinyfs_object_store::{TinyFsObjectStore, register_tinyfs_object_store};
 pub use tinyfs_path::TinyFsPathBuilder;

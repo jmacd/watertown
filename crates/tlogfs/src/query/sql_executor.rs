@@ -82,33 +82,26 @@ pub async fn execute_sql_on_file(
                     let file_arc = file_handle.handle.get_file().await;
                     let file_guard = file_arc.lock().await;
 
-                    if let Some(queryable_file) = file_guard.as_queryable() {
+                    let registration = if let Some(queryable_file) = file_guard.as_queryable() {
                         let table_provider = queryable_file
                             .as_table_provider(node_path.id(), provider_context)
                             .await
                             .map_err(|e| TLogFSError::ArrowMessage(e.to_string()))?;
                         drop(file_guard);
 
-                        // Deregister any stale "source" table from a previous call
-                        // in the same session before registering the new one
-                        deregister_source(ctx)?;
-
-                        _ = ctx
-                            .register_table(
-                                datafusion::common::TableReference::bare("source"),
-                                table_provider,
-                            )
-                            .map_err(|e| {
+                        provider::TemporaryTable::register(ctx, "source", table_provider).map_err(
+                            |e| {
                                 TLogFSError::ArrowMessage(format!(
                                     "Failed to register table 'source': {}",
                                     e
                                 ))
-                            })?;
+                            },
+                        )?
                     } else {
                         return Err(TLogFSError::ArrowMessage(
                             "File does not implement QueryableFile trait".to_string(),
                         ));
-                    }
+                    };
 
                     // Execute SQL and create the stream
                     let df = ctx.sql(sql_query).await.map_err(|e| {
@@ -125,7 +118,7 @@ pub async fn execute_sql_on_file(
                     // Deregister "source" now that the execution plan holds its
                     // own Arc to the table provider -- prevents stale bindings
                     // from leaking into later queries within the same session
-                    deregister_source(ctx)?;
+                    registration.finish()?;
 
                     Ok(stream)
                 }
@@ -219,13 +212,4 @@ pub async fn get_file_schema(
         ))),
         Lookup::Empty(_) => Err(TLogFSError::ArrowMessage("Empty path provided".to_string())),
     }
-}
-
-/// Remove the `source` binding. An absent binding is fine; a catalog failure
-/// is an error, since a stale binding would answer a later query.
-fn deregister_source(ctx: &datafusion::prelude::SessionContext) -> Result<(), TLogFSError> {
-    _ = ctx
-        .deregister_table(datafusion::common::TableReference::bare("source"))
-        .map_err(|e| TLogFSError::ArrowMessage(format!("Failed to deregister 'source': {e}")))?;
-    Ok(())
 }
