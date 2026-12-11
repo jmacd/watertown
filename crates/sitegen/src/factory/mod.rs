@@ -426,7 +426,7 @@ async fn build_site_from_root(
     // Collect static assets via glob
     let mut static_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for asset in &config.static_assets {
-        let matches = root.collect_matches(&asset.pattern).await?;
+        let matches = provider::sources::named_files(root, &asset.pattern).await?;
         if matches.is_empty() {
             if config.strict {
                 return Err(tinyfs::Error::Other(format!(
@@ -436,8 +436,8 @@ async fn build_site_from_root(
             }
             warn!("No files matched static pattern '{}'", asset.pattern);
         }
-        for (node_path, _captures) in &matches {
-            let path_str = node_path.path.to_string_lossy().to_string();
+        for source in &matches {
+            let path_str = source.matched.to_string_lossy().to_string();
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 static_assets.entry(path_str.clone())
             {
@@ -701,13 +701,19 @@ async fn run_format_provider_export(
     let matcher = provider::UrlPatternMatcher::new(provider);
     let matched_files = match matcher.match_pattern(&stage.pattern, provider_ctx).await {
         Ok(files) => files,
-        Err(e) => {
+        Err(e @ provider::Error::NoFilesMatched(_)) => {
             // No matches is not fatal for log exports (logs may not exist yet)
             warn!(
                 "Export stage '{}': pattern '{}' matched no files: {}",
                 stage.name, stage.pattern, e
             );
             return Ok((BTreeMap::new(), vec![]));
+        }
+        Err(e) => {
+            return Err(tinyfs::Error::Other(format!(
+                "export '{}': {e}",
+                stage.name
+            )));
         }
     };
 
@@ -745,7 +751,7 @@ async fn run_format_provider_export(
         let export_dir = data_dir.join(&rel);
 
         // Create table provider via format provider
-        let file_url_str = format!("{}://{}", scheme, path_str);
+        let file_url_str = url.with_path(&path_str).to_string();
         let table_provider = matcher
             .provider()
             .create_table_provider(&file_url_str, ctx)
@@ -852,17 +858,12 @@ async fn run_status_grid_queries(
         return Ok(None);
     };
 
-    // Parse the configured journal_pattern URL once to extract the
-    // scheme and the path glob.  We use TinyFS collect_matches() (not
-    // UrlPatternMatcher) for discovery so we can match unit_globs
-    // against basenames before paying for a TableProvider per file.
     let pattern_url = provider::Url::parse(&grid_cfg.journal_pattern).map_err(|e| {
         tinyfs::Error::Other(format!(
             "status_grid: invalid journal_pattern '{}': {}",
             grid_cfg.journal_pattern, e
         ))
     })?;
-    let scheme = pattern_url.scheme().to_string();
     let path_pattern = pattern_url.path().to_string();
 
     // Narrow the canonical journal wildcard with unit_globs before TinyFS
@@ -872,36 +873,18 @@ async fn run_status_grid_queries(
     let unit_globs: Vec<&str> = grid_cfg.unit_globs.iter().map(String::as_str).collect();
     let narrowed_patterns = status_grid_discovery_patterns(&path_pattern, &unit_globs);
     let discovery_started = Instant::now();
-    let matches_result: Result<Vec<_>, tinyfs::Error> = if let Some(patterns) = &narrowed_patterns {
+    let matches = if let Some(patterns) = &narrowed_patterns {
         let mut unique = BTreeMap::new();
-        let mut failure = None;
         for pattern in patterns {
-            match root.collect_matches(pattern).await {
-                Ok(matches) => {
-                    for (node, _) in matches {
-                        _ = unique.insert(node.path().to_path_buf(), node);
-                    }
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
+            for source in provider::sources::named_tables(root, &pattern_url, Some(pattern)).await?
+            {
+                _ = unique.insert(source.matched.clone(), source);
             }
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(unique.into_values().collect()),
-        }
+        unique.into_values().collect()
     } else {
-        root.collect_matches(&path_pattern)
-            .await
-            .map(|matches| matches.into_iter().map(|(node, _)| node).collect())
+        provider::sources::named_tables(root, &pattern_url, None).await?
     };
-    let matches = matches_result.map_err(|e| {
-        tinyfs::Error::Other(format!(
-            "status_grid: discovery of '{path_pattern}' failed: {e}"
-        ))
-    })?;
     info!(
         "Sitegen status-grid discovery summary: pattern={:?} mode={} \
          discovery_patterns={} matches={} elapsed_s={:.3}",
@@ -949,15 +932,24 @@ async fn run_status_grid_queries(
 
     let mut statuses: Vec<PondStatus> = Vec::new();
 
-    for np in &matches {
-        let basename = np.basename();
+    for source in &matches {
+        let basename = source
+            .matched
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                tinyfs::Error::Other(format!(
+                    "status_grid: invalid journal filename '{}'",
+                    source.matched.display()
+                ))
+            })?;
         let unit = basename.trim_end_matches(".jsonl").to_string();
         if !matches_unit(&unit) {
             continue;
         }
 
-        let path_str = np.path().to_string_lossy().to_string();
-        let file_url = format!("{}://{}", scheme, path_str);
+        let path_str = source.matched.to_string_lossy();
+        let file_url = pattern_url.with_path(&path_str).to_string();
         // Per-file unique table name so concurrent registrations don't collide
         // and stale registrations don't leak through.
         let table_name = status_table_name(&unit);
@@ -1651,7 +1643,8 @@ async fn run_queryable_file_export(
     provider_ctx: &tinyfs::ProviderContext,
     config: &SiteConfig,
 ) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), tinyfs::Error> {
-    let matches = root.collect_matches(&stage.pattern).await?;
+    let url = provider::Url::from_pond_path(&stage.pattern);
+    let matches = provider::sources::named_tables(root, &url, None).await?;
     info!(
         "Export stage '{}': {} matches for '{}'",
         stage.name,
@@ -1664,8 +1657,8 @@ async fn run_queryable_file_export(
 
     // Discover resolutions from matches
     let mut resolutions = Vec::new();
-    for (_node_path, captures) in &matches {
-        if let Some(res) = crate::partitions::extract_resolution_from_captures(captures)
+    for source in &matches {
+        if let Some(res) = crate::partitions::extract_resolution_from_captures(&source.captures)
             && !resolutions.contains(&res)
         {
             resolutions.push(res);
@@ -1717,8 +1710,9 @@ async fn run_queryable_file_export(
     let mut by_key: BTreeMap<String, Vec<shortcodes::ExportedFile>> = BTreeMap::new();
     let mut columns: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    for (node_path, captures) in &matches {
-        let path_str = node_path.path.to_string_lossy().to_string();
+    for source in &matches {
+        let captures = &source.captures;
+        let path_str = source.matched.to_string_lossy().to_string();
         let key = captures.first().cloned().unwrap_or_default();
         let started = Instant::now();
         let before = provider_ctx.plan_visibility_metrics();
@@ -1820,7 +1814,7 @@ async fn run_content_stages(
     let mut content = BTreeMap::new();
 
     for stage in &config.content {
-        let matches = root.collect_matches(&stage.pattern).await?;
+        let matches = provider::sources::named_files(root, &stage.pattern).await?;
         info!(
             "Content stage '{}': {} matches for '{}'",
             stage.name,
@@ -1829,8 +1823,8 @@ async fn run_content_stages(
         );
 
         let mut pages = Vec::new();
-        for (node_path, _captures) in &matches {
-            let path_str = node_path.path.to_string_lossy().to_string();
+        for source in &matches {
+            let path_str = source.matched.to_string_lossy().to_string();
             let default_slug = if let Some(documentation) = &config.documentation {
                 match documentation::content_slug(documentation, &path_str)
                     .map_err(tinyfs::Error::Other)?
@@ -4023,6 +4017,30 @@ routes:
         // Should error because site_url is missing
         let result = generate_feed(&config, &content, output_dir.path());
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn format_export_distinguishes_an_empty_glob_from_a_missing_exact_source() {
+        let persistence: Arc<dyn tinyfs::PersistenceLayer> =
+            Arc::new(tinyfs::MemoryPersistence::default());
+        let fs = tinyfs::FS::from_arc(persistence.clone());
+        let root = fs.root().await.unwrap();
+        let ctx = tinyfs::ProviderContext::new_for_testing(persistence);
+        let output = tempfile::tempdir().unwrap();
+        let mut config: SiteConfig = serde_yaml::from_str(
+            "site:\n  title: Readings\n  base_url: /\nexports:\n  - name: readings\n    pattern: 'csv:///*.csv'\n",
+        ).unwrap();
+        let (files, _) =
+            run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
+                .await
+                .unwrap();
+        assert!(files.is_empty());
+        config.exports[0].pattern = "csv:///required.csv".into();
+        let error =
+            run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("/required.csv"), "{error}");
     }
 
     #[tokio::test]

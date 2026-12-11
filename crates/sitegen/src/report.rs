@@ -234,12 +234,13 @@ async fn collect_samples(
     query_id: u64,
     section_index: usize,
 ) -> Result<Vec<Sample>, tinyfs::Error> {
-    let matches = root.collect_matches(&stage.pattern).await?;
+    let stage_url = provider::Url::from_pond_path(&stage.pattern);
+    let matches = provider::sources::named_tables(root, &stage_url, None).await?;
     let selected: Vec<_> = matches
         .into_iter()
-        .filter(|(_, found_captures)| found_captures == captures)
+        .filter(|source| source.captures == captures)
         .collect();
-    let [(node_path, _)] = selected.as_slice() else {
+    let [source] = selected.as_slice() else {
         return Err(tinyfs::Error::Other(format!(
             "report export '{}' with captures {:?} matched {} files; expected exactly one",
             stage.name,
@@ -247,7 +248,7 @@ async fn collect_samples(
             selected.len()
         )));
     };
-    let path = node_path.path.to_string_lossy();
+    let path = source.matched.to_string_lossy();
     let filesystem = provider_context.filesystem();
     let provider =
         provider::Provider::with_context(Arc::new(filesystem), Arc::new(provider_context.clone()))

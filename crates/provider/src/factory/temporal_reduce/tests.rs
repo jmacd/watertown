@@ -1,10 +1,25 @@
-use super::*;
+use super::config::{parse_nesting_resolutions, partial_aggregate_cfg_canonical};
+use super::membership::{
+    bounded_source_set, builtin_source_provider, check_source_schema_types,
+    require_complete_coverage,
+};
+use super::rollup::{dirty_lo_us, floor_secs_to_bucket, unseal_from};
+use super::sql::{AggSqlPieces, Reconstruction, generate_temporal_sql};
+use super::{
+    AggregationConfig, AggregationType, TemporalReduceConfig, TemporalReduceDirectory,
+    TemporalReduceSqlFile,
+};
 use crate::FactoryRegistry;
 use arrow::array::{Float64Array, TimestampMillisecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use datafusion::logical_expr::col;
+use futures::StreamExt;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tinyfs::{EntryType, FileID, NodeType};
+use std::time::Duration;
+use tinyfs::{Directory, EntryType, FileID, NodeType};
 
 use crate::factory::test_support::{create_parquet_file, create_test_environment, test_context};
 
@@ -1252,12 +1267,11 @@ output_aliases:
     let wildcard = std::str::from_utf8(valid)
         .unwrap()
         .replace("series:///usage/rate", "series:///usage/*");
-    assert!(
-        FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
-            .unwrap_err()
-            .to_string()
-            .contains("one exact logical source URL")
-    );
+    let error = FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("one exact logical source URL"), "{error}");
+    assert!(error.contains("use temporal-reduce for glob"), "{error}");
 
     let duplicate = std::str::from_utf8(valid).unwrap().replace(
         "pump_minutes.sum: pump_minutes",

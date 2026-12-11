@@ -31,5 +31,7 @@ example paths and check with sources and criteria meaningful for your pond.
 
 Nonempty checks require real sources and semantic validation. Missing or stale data follows each check's contract and must not be interpreted as a healthy zero. Rendered reports are snapshots, not proof of collector health or alert delivery.
 
+An exact source such as `series:///well-depth` is required. If it is missing, the run fails and keeps the last published report. Use a wildcard for an optional input: when it matches no files, the check evaluates with no observations.
+
 <!-- docs:reference factory:monitor-report -->
 <!-- docs:end-reference -->
