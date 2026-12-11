@@ -22,6 +22,7 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Catalog cleanup (§1).** A failed query releases its temporary SQL name. If removal fails, the error names the table; a later operation cannot quietly mistake that failure for successful cleanup. |
+| On `jmacd/more_stable3` | **TLogFS metadata reads (§6).** Node metadata and file-version listings now live together. The same records are selected and the same SQL is issued as before. |
 | Open | The remaining large modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
@@ -80,7 +81,7 @@ migrations complete. These are the paths that removal deletes:
 
 ## 6. Modules too large to change safely
 
-| File | Lines | Largest functions |
+| File at the baseline revision | Lines | Largest functions |
 |---|---|---|
 | `crates/steward/src/content_pull.rs` | 5,821 | |
 | `crates/tlogfs/src/persistence.rs` | 5,775 | `commit_impl` 3448-3689 (242) |
@@ -93,6 +94,8 @@ migrations complete. These are the paths that removal deletes:
 The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retrospective.md#step-6-factory-naming-and-the-production-split). Each remaining split
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
+
+**TLogFS progress on `jmacd/more_stable3`:** [metadata reads](../crates/tlogfs/src/persistence/metadata.rs) now own node metadata, file-version listings and the choice of which live bytes supply the tail of an append. The [existing query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records, including a newer version that represents the middle of a series rather than its end. Commit and collapse still live in `persistence.rs`.
 
 ## 7. caspar.water deployment
 
