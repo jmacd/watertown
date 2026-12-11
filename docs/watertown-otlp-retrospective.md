@@ -2,10 +2,22 @@
 
 Written after [jmacd/watertown#232](https://github.com/jmacd/watertown/pull/232), which merged as `ad9f75e3`; code links are pinned to that commit. Part 1 explains what happened. Part 2 inventories the debt and names the sites to change. Part 3 orders the repairs.
 
+## Where we stand
+
+The station used to stop ingesting when a device sent a valid message with no measurements. Watertown now saves that message, advances to the next one, and leaves the metric rows unchanged.
+
+| Repair | Where it landed |
+|---|---|
+| Compare cached results with a fresh read of the original bytes. Use the same query settings in both paths and report malformed metadata. | Steps 0–2 are on `main`; see [jmacd/watertown#234](https://github.com/jmacd/watertown/pull/234). |
+| Let the format decide which records contribute rows, identify individual records even when version numbers repeat, and tie derived cache keys to the reader's output. | Steps 3–5 are on `main`: [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235) and [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236). |
+| Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) carries Step 6, the last numbered repair. |
+
+The sections below explain the incident and the decisions made at the time. For work beyond these six steps, start at the [debt ledger](debt-ledger.md#where-we-stand).
+
 ## Summary
 
 - **The stall fix was small.** [`850d9863`](https://github.com/jmacd/watertown/commit/850d9863) archived the zero-point envelope, advanced the offset, and recorded a proof that the envelope holds no points, in 347 inserted lines. The PR finished at +4,273/−1,153 lines across 31 files because it also kept metric rollups warm across such envelopes. The later review findings and both CI failures came from that optimization: the proof's encoding and the machinery that uses the proof to skip work.
-- **The optimization had to agree with a rule that has many owners.** Watertown decides "what rows does this version contribute?" in 19 places across 6 files ([D1](#d1-one-rule-nineteen-copies)). Each review round fixed the copy it found, and the next round found another. Comments such as "Match the byte reader" keep the copies in step today.
+- **The optimization had to agree with a rule that had many owners.** At the incident revision, Watertown decided "what rows does this version contribute?" in 19 places across 6 files ([D1](#d1-one-rule-nineteen-copies)). Each review round fixed the copy it found, and the next round found another.
 - **Related debt made each round slower and riskier:** version metadata stored as strings, decode failures that read as "absent", reads that address records by version number, hand-versioned cache keys, DataFusion sessions built outside the production configuration, look-alike factories, and very large files.
 - **The repair is a sequence of focused changes, each shippable alone:** a cold-versus-warm differential harness, one session builder, typed version metadata, a contribution rule owned by each format, record identity in reads, and one resolved read plan per site that also defines cache identity.
 - **After the merge, the OTLP chunk merge exhausted site-staging's memory pool.** It gave every chunk its own plan input, and the tests used a few chunks and an unlimited pool. [jmacd/watertown#233](https://github.com/jmacd/watertown/pull/233) merges shared timestamps with a plan of constant width ([details](#after-the-merge-a-plan-as-wide-as-the-history)).
@@ -69,7 +81,7 @@ Generic provider code decides, version by version, what an input contributes: sk
 - [x] [`create_provider_for_nodes_bounded`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L879), decision at L918
 - [x] [`event_time_axis_for_url`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L983), decision at L1038
 - [x] [`query_lineage_for_nodes`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1193), decisions at L1260–1275
-- [ ] helper [`retain_file_query_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1306), which predates #232 (jmacd/watertown#221)
+- [x] helper [`retain_file_query_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/provider_api.rs#L1306): Step 5 applies current-revision selection when listing both cached and uncached version files.
 
 `format_cache.rs`
 - [x] [`sidecar_versions`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L69), decision at L78
@@ -77,7 +89,7 @@ Generic provider code decides, version by version, what an input contributes: sk
 - [x] helpers [`version_event_time_range`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L173), [`retains_otel_chunk`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L190), and [`requires_series_reader`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/format_cache.rs#L330)
 
 `factory/temporal_reduce/mod.rs`
-- [ ] [`captured_sites`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L405); L462 skips entry types outside an allow list and records nothing about the skip
+- [x] [`captured_sites`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L405): Step 5 reports a matched file of the wrong type against its capture instead of silently skipping it.
 - [x] [`try_partial_aggregate_provider`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L1173), decision at L1425
 - [x] [`discover_sources`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L2467), decisions at L2490 and L2516
 - [x] [`schema_representative`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/provider/src/factory/temporal_reduce/mod.rs#L4172), decision at L4193
@@ -277,25 +289,25 @@ One module owns every metadata key and attribute: the event-time range, logical 
 
 Add a `FormatProvider` method that maps typed version metadata to `Empty`, `Range(start, end)`, or `Unknown`, with `Unknown` (full read) as the default. One generic function combines that answer with the query's time range, and every D1 site calls it. OTLP's proofs move behind the hook. **Done when:** production `oteljson::` calls and `"oteljson"` scheme comparisons appear only under `format/` and in the format registry, and the D1 checklist is empty.
 
-**Status (branch `jmacd/working-agreements`):** done except two D1 items left to Step 5 (`retain_file_query_versions` and the `captured_sites` allow list). `FormatProvider::contribution` returns `tinyfs::version_metadata::Contribution`, which is `Empty` or `Rows { min_event_time, max_event_time }` with optional bounds; the default is the version's recorded bounds rather than `Unknown`, so native and jsonlogs reads keep their pruning and single recorded bounds. `provider::contribution::ContributionRule` and `SeriesReadBounds::retains_version` are the generic owners. The recipe salt, chunk-row merge and bounded reader are also format hooks (`row_recipe`, `chunk_rows`, `read_bounded_series`), and `SchemeRegistry` owns the builtin scheme list.
+**Shipped in [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235).** `FormatProvider::contribution` returns `Empty` or `Rows { min_event_time, max_event_time }` with optional bounds. The default uses recorded bounds, so native and jsonlogs reads keep their pruning. Step 5 completed the two remaining D1 items: current-revision selection and captured-source membership.
 
 ### Step 4: Record identity in reads
 
 Give each live record an identity (for example, its version number plus a record ordinal or content hash) and add a read that takes it. Series readers and cache listing read by record; version-number reads remain for current-version semantics. **Done when:** `version_reader` and `cache_listed_versions` read by record, `ambiguous_versions` is deleted, and harness scenario 4 passes on the cached path.
 
-**Status (branch `jmacd/working-agreements`):** done, pending CI. Every persistence read takes a `tinyfs::RecordName { version, occurrence }`, where the occurrence ranks records sharing a version number by creation timestamp and then content hash; listings, tlogfs, the memory backend, the series byte stream and `tinyfs://` object-store paths (`version/N_k.parquet`) use the same rank. Sidecar names and source identities include the occurrence when nonzero, so every record is its own scan member. `ambiguous_versions` and every fallback it fed are deleted. Remaining gap: steward's content tree keys series data by version number. Its fold refuses live records sharing a number and `pond fsck` lists them; carrying `RecordName` through the fold is in the [debt ledger](debt-ledger.md).
+**Shipped in [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235).** Series reads use `tinyfs::RecordName { version, occurrence }`: listings, the byte stream and `tinyfs://` object-store paths (`version/N_k.parquet`) agree on which record to read. Sidecar names and source identities include the occurrence when nonzero. Steward's content tree still uses version numbers; its fold refuses live records sharing a number and `pond fsck` lists them. That storage work is tracked in [ledger §5](debt-ledger.md#5-compatibility-to-retire-after-migrations).
 
 ### Step 5: One resolved read plan
 
 Resolve once per site and transaction: the contributing records, the decision for each, and each excluded input with its reason. Schema discovery, execution, freshness, lineage, and sidecars all consume that plan. Cache identity becomes the plan's hash plus one declared semantic version per reader or recipe, kept beside the reader and pinned by a golden-output test, so an output change without a version change fails CI. **Done when:** `captured_sites`, `discover_sources`, `resolve_source_files`, `schema_representative`, and `source_range` read the plan, each D6 salt is a declared reader or recipe version under a golden-output test, and harness scenario 3 passes.
 
-**Status (branch `jmacd/more_stable`):** done, as two owners rather than one plan value; CI passes at `45df4c67`. `provider::sources` owns membership: one resolver for every factory and provider glob, where a missing exact path, an unreadable entry type and a dangling link are errors, directories are not sources, and a captured site fails alone. `Provider::discover_node_contents` owns records: one memoized listing per source and transaction, which discovery, schema selection, lineage and cached reads share, and `source_range` takes each record's contribution from it. `provider::cache_identity::Recipe` owns cache identity: seven recipes (oteljson rows, jsonlogs proof, pump-state, timestamp-local SQL, pivot, join, temporal-reduce) whose version is the blake3 hash of a golden rendering of their output, and that identity replaced all eleven D6 salts plus `segments-v4`, `series-versions-v2` and the in-file cache formats. Harness scenario 3 passes. Debt outside this plan is in the [debt ledger](debt-ledger.md).
+**Shipped in [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236), as two shared operations rather than one plan value.** `provider::sources` selects files; `Provider::discover_node_contents` caches record listings used for discovery, lineage and cached reads. Event-time metadata still has a direct listing, and schema inference can create a separate memo. Seven `provider::cache_identity::Recipe` versions are hashes of golden output and replace the hand-edited D6 salts. Harness scenario 3 covers two distinct derived files, an alias and a dangling terminal link. The [debt ledger](debt-ledger.md) tracks remaining callers and coverage.
 
 ### Step 6: Factory naming and the production split
 
 The exact-source error names `temporal-reduce` as the glob-capable alternative; alternatively, one factory accepts both forms. Split the production code of `temporal_reduce/mod.rs` along the plan's seams: configuration and membership, plan, SQL generation, directories, and factory registration. **Done when:** the error names the alternative and each new module holds one of those responsibilities.
 
-**Status (branch `jmacd/more_stable2`):** `temporal-reduce-series` now directs wildcard inputs to `temporal-reduce`. In the [factory directory](../crates/provider/src/factory/temporal_reduce/), `mod.rs` registers both factories; `config.rs` validates configuration, `membership.rs` resolves sources and their schemas, `plan.rs` builds query providers, `rollup.rs` maintains the incremental segments, `sql.rs` constructs aggregate expressions, and `directory.rs` exposes sites and resolutions. The split preserves the existing query and cache behavior.
+**Implemented in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237).** `temporal-reduce-series` directs wildcard inputs to `temporal-reduce`. In the [factory directory](../crates/provider/src/factory/temporal_reduce/), `mod.rs` registers both factories; `config.rs` validates configuration, `membership.rs` resolves sources and their schemas, `plan.rs` builds query providers, `rollup.rs` maintains the incremental segments, `sql.rs` constructs aggregate expressions, and `directory.rs` exposes sites and resolutions. The split preserves the existing query and cache behavior.
 
 ## Process changes
 

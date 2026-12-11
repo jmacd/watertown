@@ -10,9 +10,20 @@ fix covers the whole class rather than the one copy.
 Watertown line numbers are as of `fc19e338`; caspar.water paths are prefixed
 `caspar.water:`.
 
+## Where we stand
+
+The [retrospective](watertown-otlp-retrospective.md#where-we-stand) tracks the station ingest incident through its last planned repair. This ledger tracks separate work; a row here is not a reason to hold up that repair.
+
+| Status | What it means |
+|---|---|
+| Fixed | The eight cases in §1 now report failures instead of returning ordinary-looking results. [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236) fixed the platform cases and [jmacd/caspar.water#83](https://github.com/jmacd/caspar.water/pull/83) fixed the measurement script. |
+| Current | **Source selection (§2).** A site export and a factory reading the same pattern should agree on what is a file, what a link names, and whether a source is missing. Directory listings still need to show directories and links themselves. |
+| Open | A guard against discarded errors (§1), a stable segment-cache key (§2), persisted-format checks (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
+| Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
+
 ## 1. Errors that become ordinary results
 
-The eight sites first listed here are fixed on `jmacd/more_stable`: steward
+The eight sites first listed here are fixed: steward
 post-commit discovery, tlogfs table opening and SQL source deregistration,
 sync-store publication version and checkpoint history, sitegen's status grid,
 and caspar.water's `measure-pond.sh`. Each now separates the one expected
@@ -28,8 +39,8 @@ would catch new copies.
 
 | Where | Rule | Resolution |
 |---|---|---|
-| `crates/provider/src/url_pattern_matcher.rs:149,193`; `crates/sitegen/src/report.rs:237`; `crates/sitegen/src/factory/mod.rs:429,878,895,1663,1832`; `crates/cmd/src/commands/show.rs:240,480` | Source patterns expanded with raw `collect_matches`, outside `provider::sources`. Each copy has its own answers for links, directories, unreadable entry types and missing exact paths. | Route every expansion that selects data to read through `provider::sources::resolve_pattern`. Scans of system directories (`steward/src/capsule_import.rs:626,683`) and the `cmd` visitors that list or copy nodes select nodes rather than sources, and stay on TinyFS. |
-| `caspar.water:config/scripts/run.sh:85-95` | Inline Python re-derives the monitor's overall-state rule (alarm over unknown over healthy) and rewrites `generated_at`. | Blocked with the status copies (section 6); both leave together. |
+| `crates/provider/src/url_pattern_matcher.rs`; `crates/sitegen/src/report.rs`; `crates/sitegen/src/factory/mod.rs` | Source patterns expanded with raw `collect_matches`, outside `provider::sources`. Each copy has its own answers for links, directories, unreadable entry types and missing exact paths. | Route expansions that select files to read through the shared resolver. Both `pond show` scans map directory IDs to paths; those scans, system-directory traversal and node-list/copy visitors belong on TinyFS. |
+| `caspar.water:config/scripts/run.sh:85-95` | Inline Python re-derives the monitor's overall-state rule (alarm over unknown over healthy) and rewrites `generated_at`. | Blocked with the status copies (section 7); both leave together. |
 | `crates/provider/src/partial_aggregate_cache.rs:79-85` | `cfg_hash` uses `std::collections::hash_map::DefaultHasher`, whose algorithm Rust may change between releases. A change re-keys every segment namespace, recomputes all history once, and leaks the old directories, which is the failure `cfg_canonical_string_is_pinned` exists to prevent. | Hash with blake3, as every other cache key does. |
 
 ## 3. Persisted formats versioned by hand
@@ -86,7 +97,7 @@ migrations complete. These are the paths that removal deletes:
 | `crates/steward/src/guard.rs` | 1,895 | `execute_post_commit_factory` 1353-1575 (223) |
 | `crates/steward/src/capsule.rs` | 821 | `build_physical_node` 345-644 (300) |
 
-`temporal_reduce/mod.rs` is already Step 6 of the retrospective. Each split
+The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retrospective.md#step-6-factory-naming-and-the-production-split). Each remaining split
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
 
