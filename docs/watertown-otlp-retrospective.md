@@ -12,7 +12,7 @@ The station used to stop ingesting when a device sent a valid message with no me
 | Let the format decide which records contribute rows, identify individual records even when version numbers repeat, and tie derived cache keys to the reader's output. | Steps 3–5 are on `main`: [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235) and [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236). |
 | Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) carries Step 6, the last numbered repair. |
 
-The sections below explain the incident and the decisions made at the time. For work beyond these six steps, start at the [debt ledger](debt-ledger.md#where-we-stand).
+The sections below explain the incident and the decisions made at the time. For follow-up work, including how site exports and monitors select files, start at the [debt ledger](debt-ledger.md#where-we-stand).
 
 ## Summary
 

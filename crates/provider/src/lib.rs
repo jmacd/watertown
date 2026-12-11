@@ -22,7 +22,7 @@ mod provider_api;
 pub mod query_foundation_adapter;
 pub mod series_append;
 pub mod size_tier;
-mod sources;
+pub mod sources;
 mod sql_transform;
 mod table_creation;
 mod table_provider_options;
@@ -451,7 +451,17 @@ impl Url {
         &self.path
     }
 
-    pub(crate) fn with_path(&self, path: &str) -> Self {
+    /// A native pond path, without interpreting filename characters as URL options.
+    #[must_use]
+    pub fn from_pond_path(path: &str) -> Self {
+        Self::parse("file:///")
+            .expect("valid file URL")
+            .with_path(path)
+    }
+
+    /// Select a file from this pattern, keeping the scheme, compression and options.
+    #[must_use]
+    pub fn with_path(&self, path: &str) -> Self {
         let mut url = self.clone();
         url.inner.set_path(path);
         url.path = path.to_string();

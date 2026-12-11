@@ -26,6 +26,8 @@ Install with `pond mknod sitegen /etc/site --config-path site.yaml`, then run `p
 
 Paths are rooted in the selected input filesystem, not the YAML file's directory. See the [configuration topics](../sitegen/configuration.md), [blog guide](../../guides/blog.md), and [timeseries-site guide](../../guides/timeseries-site.md).
 
+For exports, content, and assets, an exact source path must exist. A glob may match no files (strict builds still require matches for configured static assets). Directories are skipped. A matching file link is read through its target; its matched name and wildcard captures still name the output. A broken file link or an export input of the wrong type fails the build with the source named.
+
 ### Optional reported page views
 
 Instrumentation is disabled by default. To prepare an instrumented build:

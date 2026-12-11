@@ -78,7 +78,7 @@ impl Provider {
     }
 
     /// Get the root WD, using the effective_root if set, otherwise fs.root().
-    async fn root(&self) -> tinyfs::Result<tinyfs::WD> {
+    pub(crate) async fn root(&self) -> tinyfs::Result<tinyfs::WD> {
         if let Some(ref wd) = self.root_wd {
             Ok(wd.clone())
         } else {
@@ -506,20 +506,12 @@ impl Provider {
         .await
     }
 
-    /// Resolve a URL's path to the node it names.
-    /// The files a glob URL matches, resolved by [`crate::sources`]: links
-    /// are followed, directories are not sources, and a dangling link is an
-    /// error. Readability is left to the reader.
+    /// A table union reads each matching target once, regardless of aliases.
     async fn glob_members(&self, url: &Url) -> Result<Vec<tinyfs::NodePath>> {
         let root = self.root().await?;
-        let matches = crate::sources::resolve_pattern(&root, url, None)
-            .await
-            .map_err(|error| Error::InvalidUrl(error.to_string()))?;
-        Ok(crate::sources::require_members(url, matches)
-            .map_err(|error| Error::InvalidUrl(error.to_string()))?
-            .into_iter()
-            .map(|member| member.node)
-            .collect())
+        let mut members = crate::sources::named_tables(&root, url, None).await?;
+        crate::sources::dedup_members(&mut members);
+        Ok(members.into_iter().map(|member| member.node).collect())
     }
 
     async fn resolve_url_node(&self, url: &Url) -> Result<tinyfs::NodePath> {

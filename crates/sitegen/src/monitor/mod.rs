@@ -3397,7 +3397,7 @@ checks:
     }
 
     #[tokio::test]
-    async fn factory_publishes_unknown_when_source_has_no_files() {
+    async fn empty_glob_publishes_unknown_but_missing_exact_source_preserves_the_report() {
         let output = tempfile::tempdir().expect("tempdir");
         let persistence = tinyfs::MemoryPersistence::default();
         let filesystem = tinyfs::FS::new(persistence.clone())
@@ -3408,16 +3408,18 @@ checks:
             .expect("object store");
         let provider_context = tinyfs::ProviderContext::new(session, Arc::new(persistence));
         let _root = filesystem.root().await.expect("root");
-        let monitor_config = MonitorConfig {
+        let mut optional = config();
+        optional.source = "series:///well-depth-*".to_owned();
+        let mut monitor_config = MonitorConfig {
             pond: "water-staging".to_string(),
             title: "Water status".to_string(),
             output_dir: output.path().to_string_lossy().into_owned(),
-            checks: vec![CheckConfig::AllObservedBelow(config())],
+            checks: vec![CheckConfig::AllObservedBelow(optional)],
         };
 
         execute(
-            serde_json::to_value(monitor_config).expect("config"),
-            FactoryContext::new(provider_context, tinyfs::FileID::root()).with_txn_seq(8),
+            serde_json::to_value(&monitor_config).expect("config"),
+            FactoryContext::new(provider_context.clone(), tinyfs::FileID::root()).with_txn_seq(8),
             ExecutionContext::control_reader(vec!["push".to_string()]),
         )
         .await
@@ -3427,6 +3429,20 @@ checks:
         let value: serde_json::Value = serde_json::from_str(&json).expect("status json");
         assert_eq!(value["state"], "unknown");
         assert_eq!(value["checks"][0]["sample_count"], 0);
+
+        monitor_config.checks = vec![CheckConfig::AllObservedBelow(config())];
+        let error = execute(
+            serde_json::to_value(monitor_config).expect("config"),
+            FactoryContext::new(provider_context, tinyfs::FileID::root()).with_txn_seq(9),
+            ExecutionContext::control_reader(vec!["push".to_string()]),
+        )
+        .await
+        .expect_err("the configured exact source is missing");
+        assert!(error.to_string().contains("/well-depth"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(output.path().join("status.json")).unwrap(),
+            json
+        );
     }
 
     /// A source that has never received a metric has no column for it. That

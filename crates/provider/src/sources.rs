@@ -16,7 +16,7 @@ use tinyfs::{EntryType, NodePath, ResultExt};
 
 /// A matched entry that is a source.
 #[derive(Clone)]
-pub(crate) struct SourceMember {
+pub struct SourceMember {
     /// The file read: the link target when the match is a symbolic link.
     pub node: NodePath,
     /// The path the pattern matched, which names a link rather than its target.
@@ -42,10 +42,18 @@ pub(crate) async fn resolve_pattern(
     url: &Url,
     readable: Option<&[EntryType]>,
 ) -> tinyfs::Result<Vec<SourceMatch>> {
-    let path = url.path();
-    let matches = if is_exact(path) {
-        match root.resolve_path(path).await {
-            Ok((_, tinyfs::Lookup::Found(node))) => vec![(node, Vec::new())],
+    if is_exact(url.path()) {
+        match root.resolve_path(url.path()).await {
+            Ok((parent, tinyfs::Lookup::Found(node))) => {
+                let mut member = classify(root, url, node, Vec::new(), readable).await;
+                if let Some(Ok(member)) = &mut member
+                    && let Some(name) = std::path::Path::new(url.path()).file_name()
+                {
+                    // resolve_path follows the terminal link; keep its name for named outputs.
+                    member.matched = parent.node_path().path().join(name);
+                }
+                return Ok(member.into_iter().collect());
+            }
             Ok((_, tinyfs::Lookup::NotFound(..))) => {
                 return Err(tinyfs::Error::Other(format!(
                     "source '{url}' does not exist"
@@ -62,11 +70,20 @@ pub(crate) async fn resolve_pattern(
                 )));
             }
         }
-    } else {
-        root.collect_matches(path)
-            .await
-            .map_other_context(format!("failed to resolve source pattern '{url}'"))?
-    };
+    }
+    resolve_glob(root, url, url.path().as_ref(), readable).await
+}
+
+async fn resolve_glob(
+    root: &tinyfs::WD,
+    url: &Url,
+    path: &std::path::Path,
+    readable: Option<&[EntryType]>,
+) -> tinyfs::Result<Vec<SourceMatch>> {
+    let matches = root
+        .collect_matches(path)
+        .await
+        .map_other_context(format!("failed to resolve source pattern '{url}'"))?;
     let mut resolved = Vec::with_capacity(matches.len());
     for (node, captures) in matches {
         if let Some(classified) = classify(root, url, node, captures, readable).await {
@@ -88,16 +105,59 @@ pub(crate) fn require_members(
     url: &Url,
     matches: Vec<SourceMatch>,
 ) -> tinyfs::Result<Vec<SourceMember>> {
-    let mut members = matches
+    let mut members = named_members(url, matches)?;
+    dedup_members(&mut members);
+    Ok(members)
+}
+
+fn named_members(url: &Url, matches: Vec<SourceMatch>) -> tinyfs::Result<Vec<SourceMember>> {
+    matches
         .into_iter()
         .map(|matched| {
             matched.map_err(|failure| {
                 tinyfs::Error::Other(format!("source '{url}': {}", failure.reason))
             })
         })
-        .collect::<tinyfs::Result<Vec<_>>>()?;
-    dedup_members(&mut members);
-    Ok(members)
+        .collect()
+}
+
+/// Files read as bytes, one per matched name (two links can name two output assets).
+pub async fn named_files(root: &tinyfs::WD, path: &str) -> tinyfs::Result<Vec<SourceMember>> {
+    let url = Url::from_pond_path(path);
+    named_members(&url, resolve_pattern(root, &url, None).await?)
+}
+
+/// Sources read as tables, retaining each matched name and its captures.
+/// A selection within a configured glob (e.g. one journal unit) may match
+/// nothing even when the narrowed pattern contains no wildcard.
+pub async fn named_tables(
+    root: &tinyfs::WD,
+    url: &Url,
+    narrowed_glob: Option<&std::path::Path>,
+) -> tinyfs::Result<Vec<SourceMember>> {
+    use EntryType::{
+        FileDynamic, FilePhysicalVersion, TableDynamic, TablePhysicalSeries, TablePhysicalVersion,
+    };
+    crate::SchemeRegistry::check_table_scheme(url)?;
+    let readable = if url.scheme() == "data" {
+        vec![FilePhysicalVersion, FileDynamic]
+    } else {
+        let requested: &[EntryType] = match (
+            crate::SchemeRegistry::is_builtin(url.scheme()),
+            url.entry_type(),
+        ) {
+            // A format decodes raw file bytes, including dynamic inputs, with either suffix.
+            (false, _) | (true, Some("series")) => &[TablePhysicalSeries, TableDynamic],
+            (true, Some("table")) => &[TablePhysicalVersion],
+            _ => &[TablePhysicalSeries, TableDynamic, TablePhysicalVersion],
+        };
+        readable_entry_types(url, requested)?
+    };
+    let matches = match narrowed_glob {
+        Some(path) => resolve_glob(root, url, path, Some(&readable)).await?,
+        None => resolve_pattern(root, url, Some(&readable)).await?,
+    };
+    named_members(url, matches)
 }
 
 /// The entry types a pattern of `url`'s scheme reads in place of each
