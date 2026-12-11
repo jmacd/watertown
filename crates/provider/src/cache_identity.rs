@@ -76,7 +76,7 @@ recipes! {
     /// Temporal reduction: its output, segment layout, schema and source
     /// caches, and captured partitions.
     TemporalReduce => "temporal-reduce",
-        "23e191b9d37c19d823ac083171b5c880dc6f95aced1fe7ee014d1d7ab71db6d1";
+        "c050e47bb95f967925edf438266aac3da8e799a22575f3ce4d42ba2fdde7b496";
 }
 
 impl Recipe {

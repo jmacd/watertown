@@ -20,7 +20,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
 | On `jmacd/more_stable3` | **Segment-cache names (§2).** A Rust upgrade alone can no longer change the configuration hash. On the first read after upgrading from the old key, each affected rollup rebuilds its segments once. |
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
-| Open | A guard against discarded errors (§1) and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
+| On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
+| Open | A guard against discarded errors (§1), the remaining large modules (§6), and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -58,10 +59,7 @@ change only with a migration.
 
 ## 4. Coverage left by Step 5
 
-- The temporal-reduce golden (`reduction_matches_the_declared_recipe`) reads
-  ordinary sources, so the lineage-schema cache (written only for derived
-  sources) is absent from its rendering. A fixture with a timestamp-local
-  derived source would cover it.
+**Implemented on `jmacd/more_stable3`.** The previous golden read only ordinary files. The [extended fixture](../crates/provider/src/factory/temporal_reduce/tests.rs) also reads two measurements through a timestamp-preserving SQL projection, then reduces its `adjusted` column. It includes the emitted lineage-schema record in the recipe hash: both projected column names, the input record and nested recipes, and their event-time bounds. A missing record fails the fixture. The existing warm-read and append-repair scenario remains in [the persistence suite](../crates/tlogfs/src/tests/dynamic_lineage.rs).
 
 ## 5. Compatibility to retire after migrations
 
