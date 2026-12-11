@@ -73,9 +73,9 @@ migrations complete. These are the paths that removal deletes:
 - `crates/steward/src/content_tree.rs`: series records are keyed by version
   number. The fold refuses live records sharing a number and `pond fsck` lists
   them; carrying `tinyfs::RecordName` through the fold replaces both.
-- `crates/tlogfs/src/persistence.rs:1506-1535`: `collapse_file_series` returns
+- [`persistence/collapse.rs`](../crates/tlogfs/src/persistence/collapse.rs): `collapse_file_series` returns
   `CollapseUnsupported` in production, while `collapse_file_series_for_test`
-  (`1540-1788`) synthesizes the retired merged-row shape for tests. File-series
+  synthesizes the retired merged-row shape for tests. File-series
   collapse needs a representation that preserves logical-leaf identity, or the
   test path goes.
 
@@ -95,7 +95,7 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
 
-**TLogFS progress on `jmacd/more_stable3`:** [metadata reads](../crates/tlogfs/src/persistence/metadata.rs) now own node metadata, file-version listings and the choice of which live bytes supply the tail of an append. The [existing query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records, including a newer version that represents the middle of a series rather than its end. Commit and collapse still live in `persistence.rs`.
+**TLogFS progress on `jmacd/more_stable3`:** [metadata reads](../crates/tlogfs/src/persistence/metadata.rs) now own node metadata, file-version listings and the choice of which live bytes supply the tail of an append. The [existing query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records, including a newer version that represents the middle of a series rather than its end. [Series collapse](../crates/tlogfs/src/persistence/collapse.rs) owns the read-only survey, the production refusal to rewrite logical leaves, and the test-only merged-row fixture. Commit still lives in `persistence.rs`.
 
 ## 7. caspar.water deployment
 
