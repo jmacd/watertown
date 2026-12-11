@@ -19,7 +19,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | Fixed | The eight cases in §1 now report failures instead of returning ordinary-looking results. [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236) fixed the platform cases and [jmacd/caspar.water#83](https://github.com/jmacd/caspar.water/pull/83) fixed the measurement script. |
 | Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
 | On `jmacd/more_stable3` | **Segment-cache names (§2).** A Rust upgrade alone can no longer change the configuration hash. On the first read after upgrading from the old key, each affected rollup rebuilds its segments once. |
-| Open | A guard against discarded errors (§1), persisted-format checks (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
+| On `jmacd/more_stable3` | **Local acknowledgements (§3).** An existing pond can still find the last publication it pushed or pulled. A compatibility fixture uses the released control-table keys and JSON. |
+| Open | A guard against discarded errors (§1), the remote-layout check (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -49,11 +50,10 @@ would catch new copies.
 Step 5 made every derived cache identity a `provider::cache_identity::Recipe`
 whose version is the hash of its golden output. Persisted formats are a
 different contract: old data must still be read or migrated, so their versions
-change only with a migration. Two still carry their version as scattered string
-literals:
+change only with a migration.
 
-- `crates/steward/src/publication_ack.rs:13-15`: `publication_ack:v2:`,
-  `consumer_ack:v2:`, `consumer_identity:v2:`.
+- **Local acknowledgements (implemented on `jmacd/more_stable3`).**
+  [Steward](../crates/steward/src/publication_ack.rs) declares the v2 control-table keys and JSON marker together. A compatibility fixture reads a producer acknowledgement saved under its released key, then writes the same JSON and pond ID under the released consumer keys. No migration is needed.
 - `crates/sync-store/src/metered_store.rs:343-348`: `content_v2_objects`,
   `content_v2_receipts`, `content_v2_publications`, `content_v2_packs`.
 
