@@ -38,11 +38,16 @@ use crate::store::Store;
 /// the nil pond partition so a consumer can discover it without knowing it.
 const META_PARTITION: &str = "meta";
 const POND_ID_KEY: &str = "pond_id";
-const V2_OBJECT_PREFIX: &str = "_content/v2/objects";
-const V2_RECEIPT_PREFIX: &str = "_content/v2/receipts";
-const V2_PUBLICATION_PREFIX: &str = "_content/v2/publications";
-const V2_PACK_PREFIX: &str = "_content/v2/packs";
-const V2_UPLOAD_PREFIX: &str = "_content/v2/fallback/uploads";
+macro_rules! native_content_prefix {
+    ($suffix:literal) => {
+        concat!("_content/v2/", $suffix)
+    };
+}
+pub(crate) const V2_OBJECT_PREFIX: &str = native_content_prefix!("objects");
+pub(crate) const V2_RECEIPT_PREFIX: &str = native_content_prefix!("receipts");
+pub(crate) const V2_PUBLICATION_PREFIX: &str = native_content_prefix!("publications");
+pub(crate) const V2_PACK_PREFIX: &str = native_content_prefix!("packs");
+const V2_UPLOAD_PREFIX: &str = native_content_prefix!("fallback/uploads");
 const CAPSULE_PREFIX: &str = "recovery";
 const CAPSULE_HISTORY_LIMIT: usize = 3;
 const RECIPE_NATIVE_FORMAT: &str = "watertown.commit.v1";
@@ -3143,6 +3148,31 @@ mod tests {
     };
     use tempfile::tempdir;
     use tinyfs::EntryType;
+
+    #[test]
+    fn native_v2_paths_match_released_remote_keys() {
+        let hash = ObjectHash::of_bytes(b"abc");
+        let digest = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+        for (key, directory) in [
+            (ContentRemote::v2_object_path(hash), "_content/v2/objects"),
+            (ContentRemote::v2_receipt_path(hash), "_content/v2/receipts"),
+            (
+                ContentRemote::v2_publication_path(hash),
+                "_content/v2/publications",
+            ),
+            (ContentRemote::v2_pack_path(hash), "_content/v2/packs"),
+            (
+                ContentRemote::v2_series_pack_path(hash),
+                "_content/v2/packs/by-series",
+            ),
+            (
+                ContentRemote::v2_consolidated_series_pack_path(hash),
+                "_content/v2/packs/consolidated/by-series",
+            ),
+        ] {
+            assert_eq!(key.as_ref(), format!("{directory}/blake3={digest}"));
+        }
+    }
 
     #[tokio::test]
     async fn immutable_payload_retry_is_physically_unique() {

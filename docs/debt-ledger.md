@@ -19,8 +19,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | Fixed | The eight cases in §1 now report failures instead of returning ordinary-looking results. [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236) fixed the platform cases and [jmacd/caspar.water#83](https://github.com/jmacd/caspar.water/pull/83) fixed the measurement script. |
 | Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
 | On `jmacd/more_stable3` | **Segment-cache names (§2).** A Rust upgrade alone can no longer change the configuration hash. On the first read after upgrading from the old key, each affected rollup rebuilds its segments once. |
-| On `jmacd/more_stable3` | **Local acknowledgements (§3).** An existing pond can still find the last publication it pushed or pulled. A compatibility fixture uses the released control-table keys and JSON. |
-| Open | A guard against discarded errors (§1), the remote-layout check (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
+| On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
+| Open | A guard against discarded errors (§1) and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -54,12 +54,7 @@ change only with a migration.
 
 - **Local acknowledgements (implemented on `jmacd/more_stable3`).**
   [Steward](../crates/steward/src/publication_ack.rs) declares the v2 control-table keys and JSON marker together. A compatibility fixture reads a producer acknowledgement saved under its released key, then writes the same JSON and pond ID under the released consumer keys. No migration is needed.
-- `crates/sync-store/src/metered_store.rs:343-348`: `content_v2_objects`,
-  `content_v2_receipts`, `content_v2_publications`, `content_v2_packs`.
-
-**Resolution:** one format constant per crate, and a golden test of each
-encoding, so a change to the bytes fails CI until the format version and its
-migration change together.
+- **Native remote keys (implemented on `jmacd/more_stable3`).** [ContentRemote](../crates/sync-store/src/content_remote.rs) owns the `_content/v2/` layout. Its key fixture pins the paths for objects, receipts, publication records, packs and both series-pack locators. The [meter](../crates/sync-store/src/metered_store.rs) classifies requests using those same path prefixes. Names such as `content_v2_objects` are counters in access reports, not storage keys; their existing spelling is also pinned.
 
 ## 4. Coverage left by Step 5
 
