@@ -22,7 +22,7 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Catalog cleanup (§1).** A failed query releases its temporary SQL name. If removal fails, the error names the table; a later operation cannot quietly mistake that failure for successful cleanup. |
-| On `jmacd/more_stable3` | **TLogFS metadata reads (§6).** Node metadata and file-version listings now live together. The same records are selected and the same SQL is issued as before. |
+| On `jmacd/more_stable3` | **TLogFS persistence split (§6).** Metadata reads, series-collapse reporting, and Delta commits each have their own module. Reads select the same records, and writes publish the same Delta actions. |
 | Open | The remaining large modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
@@ -66,8 +66,7 @@ change only with a migration.
 The owner plans to remove older storage, capsule and series formats once the
 migrations complete. These are the paths that removal deletes:
 
-- `crates/tlogfs/src/persistence.rs:4130-4132`: directories in the Inline format
-  are still read.
+- [`InnerState::query_directory_entries`](../crates/tlogfs/src/persistence.rs) still reads directories in the Inline format.
 - `crates/sync-store/src/store.rs:256-273`: remotes written before commits
   carried the app transaction fall back to a `SELECT MAX(txn_seq)` scan.
 - `crates/steward/src/content_tree.rs`: series records are keyed by version
@@ -95,7 +94,11 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
 
-**TLogFS progress on `jmacd/more_stable3`:** [metadata reads](../crates/tlogfs/src/persistence/metadata.rs) now own node metadata, file-version listings and the choice of which live bytes supply the tail of an append. The [existing query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records, including a newer version that represents the middle of a series rather than its end. [Series collapse](../crates/tlogfs/src/persistence/collapse.rs) owns the read-only survey, the production refusal to rewrite logical leaves, and the test-only merged-row fixture. Commit still lives in `persistence.rs`.
+**TLogFS on `jmacd/more_stable3`:** the three boundaries identified above have been separated. In this split `persistence.rs` went from 5,790 to 4,291 lines; it still handles transaction setup and file I/O. The other six modules in the table remain open.
+
+- [Metadata reads](../crates/tlogfs/src/persistence/metadata.rs) select node metadata and file versions, including which live bytes supply the tail of an append. The [query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records.
+- [Series collapse](../crates/tlogfs/src/persistence/collapse.rs) owns the read-only survey, the production refusal to rewrite logical leaves, and the test-only merged-row fixture.
+- [Transaction commit](../crates/tlogfs/src/persistence/commit.rs) flushes modified directories, publishes pending rows and external Parquet files together, and uses the snapshot and version Delta actually committed. These moves change neither the stored format nor the public API.
 
 ## 7. caspar.water deployment
 
