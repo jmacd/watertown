@@ -23,6 +23,7 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Catalog cleanup (§1).** A failed query releases its temporary SQL name. If removal fails, the error names the table; a later operation cannot quietly mistake that failure for successful cleanup. |
 | On `jmacd/more_stable3` | **TLogFS persistence split (§6).** Metadata reads, series-collapse reporting, and Delta commits each have their own module. Reads select the same records, and writes publish the same Delta actions. |
+| On `jmacd/more_stable3` | **Remote recovery (§6).** Publishing a recovery capsule, checking which old objects can be removed, and installing the recovery kit are separate from routine pond replication. Existing remotes keep the same keys and recovery files. |
 | Open | The remaining large modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
@@ -94,11 +95,13 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 follows a contract the module owns (commit, collapse, metadata queries in
 `persistence.rs`) rather than size alone.
 
-**TLogFS on `jmacd/more_stable3`:** the three boundaries identified above have been separated. In this split `persistence.rs` went from 5,790 to 4,291 lines; it still handles transaction setup and file I/O. The other six modules in the table remain open.
+**TLogFS on `jmacd/more_stable3`:** the three boundaries identified above have been separated. In this split `persistence.rs` went from 5,790 to 4,291 lines; it still handles transaction setup and file I/O.
 
 - [Metadata reads](../crates/tlogfs/src/persistence/metadata.rs) select node metadata and file versions, including which live bytes supply the tail of an append. The [query tests](../crates/tlogfs/src/persistence/metadata_query_tests.rs) cover committed and pending records.
 - [Series collapse](../crates/tlogfs/src/persistence/collapse.rs) owns the read-only survey, the production refusal to rewrite logical leaves, and the test-only merged-row fixture.
 - [Transaction commit](../crates/tlogfs/src/persistence/commit.rs) flushes modified directories, publishes pending rows and external Parquet files together, and uses the snapshot and version Delta actually committed. These moves change neither the stored format nor the public API.
+
+**Sync-store on `jmacd/more_stable3`:** [capsule publication](../crates/sync-store/src/content_remote/recovery.rs) writes payloads and recovery files before making a generation current. [Garbage collection](../crates/sync-store/src/content_remote/recovery/gc.rs) still rechecks the reviewed plan under the publication lock before deleting anything. [Bootstrap installation](../crates/sync-store/src/content_remote/recovery/bootstrap.rs) still verifies the discoverable script against its immutable copy.
 
 ## 7. caspar.water deployment
 
