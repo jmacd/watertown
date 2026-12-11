@@ -12,12 +12,12 @@ Watertown line numbers are as of `fc19e338`; caspar.water paths are prefixed
 
 ## Where we stand
 
-The [retrospective](watertown-otlp-retrospective.md#where-we-stand) tracks the station ingest incident through its last planned repair. This ledger tracks separate work; a row here is not a reason to hold up that repair.
+All numbered repairs from the [station ingest retrospective](watertown-otlp-retrospective.md#where-we-stand) are on `main`. This ledger tracks the separate follow-up work.
 
 | Status | What it means |
 |---|---|
 | Fixed | The eight cases in §1 now report failures instead of returning ordinary-looking results. [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236) fixed the platform cases and [jmacd/caspar.water#83](https://github.com/jmacd/caspar.water/pull/83) fixed the measurement script. |
-| In [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
+| Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) | **Source selection (§2).** Site readers and provider globs use the shared file resolver. An exact monitor source is required; a wildcard with no files still means no observations. Directory inventories continue to show directories and links themselves. |
 | Open | A guard against discarded errors (§1), a stable segment-cache key (§2), persisted-format checks (§3), and a derived-source fixture (§4). The remaining large modules (§6) and deployment-script coverage (§7) are separate work. |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
