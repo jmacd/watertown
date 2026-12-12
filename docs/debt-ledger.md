@@ -38,6 +38,8 @@ absence from every other error and propagates the rest.
 
 **Content-tree follow-up on `jmacd/more_stable3`.** A malformed stored blob hash now fails the fold with the node and field name. Previously the answer could depend on whether the scan included payload bytes. Older rows with no stored hash still use their inline bytes.
 
+The incremental fold also reports a failed parent lookup when ordering changed directories. It skips deleted directories and hashes surviving children before their parents; a missing or cyclic ancestor cannot supply a made-up depth.
+
 An incremental commit now takes a series' type from its stored row, just as a full fold uses its directory entry. Guessing from the presence of a schema fingerprint could turn an empty table series into a file series. Until a series has its first logical leaf, both folds use the latest empty version's timestamp. The fix applies to newly computed commits; it does not rewrite published history.
 
 **Prevention on `jmacd/more_stable3`.** [TemporaryTable](../crates/provider/src/temporary_table.rs) owns temporary SQL bindings for CLI queries, exports, rollups, status grids, reports, monitors, and HydroVu compaction. Normal cleanup returns catalog errors; early returns and cancelled operations also clean up, logging any removal failure. An already-removed binding is harmless. Registration reports an occupied name instead of first evicting another query's binding.

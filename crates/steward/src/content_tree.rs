@@ -1133,17 +1133,22 @@ fn update_manifest(
     let _ = dirty_directories.insert(ROOT_UUID.to_string());
 
     let mut depth_cache = HashMap::new();
-    let mut dirty_order = dirty_directories.into_iter().collect::<Vec<_>>();
-    dirty_order.sort_by_key(|node_id| {
-        std::cmp::Reverse(manifest_record_depth(
-            node_id,
+    let mut dirty_order = Vec::new();
+    for node_id in dirty_directories {
+        if matches!(mutations.get(&node_id), Some(None)) {
+            continue;
+        }
+        let depth = manifest_record_depth(
+            &node_id,
             &mut editor,
             &mut prior_cache,
             &mutations,
             &mut depth_cache,
-        ))
-    });
-    for directory_id in dirty_order {
+        )?;
+        dirty_order.push((std::cmp::Reverse(depth), node_id));
+    }
+    dirty_order.sort_unstable();
+    for (_, directory_id) in dirty_order {
         let Some(mut directory) =
             current_record(&mut editor, &mut prior_cache, &mutations, &directory_id)?
         else {
@@ -1302,27 +1307,41 @@ fn manifest_record_depth<F>(
     cache: &mut HashMap<String, Option<ManifestRecord>>,
     mutations: &HashMap<String, Option<ManifestRecord>>,
     depth_cache: &mut HashMap<String, usize>,
-) -> usize
+) -> Result<usize, StewardError>
 where
     F: FnMut(ObjectHash) -> Result<Vec<u8>, String>,
 {
-    if node_id == ROOT_UUID {
-        return 0;
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = node_id.to_owned();
+    let mut depth = loop {
+        if current == ROOT_UUID {
+            break 0;
+        }
+        if let Some(depth) = depth_cache.get(&current) {
+            break *depth;
+        }
+        if !seen.insert(current.clone()) {
+            return Err(StewardError::Content(format!(
+                "cycle in manifest ancestry at {current}"
+            )));
+        }
+        let record = current_record(editor, cache, mutations, &current)?.ok_or_else(|| {
+            StewardError::Content(format!("missing manifest ancestor {current} for {node_id}"))
+        })?;
+        if record.entry.parent_node_id.is_empty() {
+            return Err(StewardError::Content(format!(
+                "non-root manifest node {current} has no parent"
+            )));
+        }
+        path.push(current);
+        current = record.entry.parent_node_id;
+    };
+    for node in path.into_iter().rev() {
+        depth += 1;
+        let _ = depth_cache.insert(node, depth);
     }
-    if let Some(depth) = depth_cache.get(node_id) {
-        return *depth;
-    }
-    let depth = current_record(editor, cache, mutations, node_id)
-        .ok()
-        .flatten()
-        .and_then(|record| {
-            (!record.entry.parent_node_id.is_empty()).then_some(record.entry.parent_node_id)
-        })
-        .map_or(usize::MAX / 2, |parent| {
-            manifest_record_depth(&parent, editor, cache, mutations, depth_cache).saturating_add(1)
-        });
-    let _ = depth_cache.insert(node_id.to_string(), depth);
-    depth
+    Ok(depth)
 }
 
 fn insert_local_object(
@@ -3646,6 +3665,25 @@ mod tests {
         assert!(
             !folded.contains(&expect(&superseded_5)),
             "version 5 lies inside run A's range and must be pruned"
+        );
+    }
+
+    #[test]
+    fn directory_order_propagates_manifest_read_failure() {
+        let mut editor = ManifestMapEditor::new(Some(ObjectHash::of_bytes(b"root")), |_| {
+            Err("unavailable manifest node".into())
+        });
+        let error = manifest_record_depth(
+            "child",
+            &mut editor,
+            &mut HashMap::new(),
+            &HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unavailable manifest node"),
+            "{error}"
         );
     }
 
