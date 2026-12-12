@@ -87,7 +87,7 @@ async fn install_unknown_automatic_factory(ctx: &ShipContext) {
 }
 
 #[tokio::test]
-async fn restore_bootstrap_keeps_factories_inert_then_resumes_dispatch() {
+async fn failed_hook_is_auto_published_and_stays_inert_during_restore() {
     init_log();
     let scratch = TempDir::new().expect("tempdir");
     let source_path = scratch.path().join("source");
@@ -121,10 +121,9 @@ async fn restore_bootstrap_keeps_factories_inert_then_resumes_dispatch() {
         .await
         .expect("publish source");
 
+    // Nothing pushes explicitly after this write: restore can see the new hook
+    // only if auto-push ran despite the reported post-commit factory error.
     install_unknown_automatic_factory(&source).await;
-    push_command(&source, Some("origin".to_owned()))
-        .await
-        .expect("publish automatic factory");
 
     restore_command(
         &restored,
@@ -169,7 +168,7 @@ async fn restore_bootstrap_keeps_factories_inert_then_resumes_dispatch() {
         }
         assert_eq!(
             restored_recipe
-                .expect("restore must preserve the automatic factory recipe")
+                .expect("auto-push must have published the recipe from the failed hook's commit")
                 .entry_type,
             EntryType::FileDynamic
         );
@@ -199,7 +198,7 @@ async fn restore_bootstrap_keeps_factories_inert_then_resumes_dispatch() {
     );
     assert_eq!(
         source_fsck.root, restored_fsck.root,
-        "restored content must exactly match the publication"
+        "auto-push after a hook error must preserve the producer's content root"
     );
     drop(source_steward);
     drop(restored_steward);
