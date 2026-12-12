@@ -714,10 +714,17 @@ pub(crate) async fn incremental_spine_inputs_v2(
     };
     let prior_root = decode_manifest_root(&prior_index_bytes).map_err(StewardError::Content)?;
     let local_store = crate::local_content::LocalContentStore::new(pond_path);
-    let loader_store = local_store.clone();
-    let mut editor = ManifestMapEditor::new(Some(prior_root), move |hash| {
-        loader_store.read_string_error(hash)
-    });
+    update_manifest(prior_root, uncommitted, local_pond_id, &local_store)
+}
+
+fn update_manifest(
+    prior_root: ObjectHash,
+    uncommitted: Vec<OplogEntry>,
+    local_pond_id: &str,
+    local_store: &crate::local_content::LocalContentStore,
+) -> Result<SpineInputs, StewardError> {
+    let mut editor =
+        ManifestMapEditor::new(Some(prior_root), |hash| local_store.read_string_error(hash));
     let mut prior_cache: HashMap<String, Option<ManifestRecord>> = HashMap::new();
     let mut mutations: HashMap<String, Option<ManifestRecord>> = HashMap::new();
     let mut object_bytes = BTreeMap::new();
@@ -727,7 +734,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
 
     let mut dir_rows: HashMap<String, (i64, Vec<u8>)> = HashMap::new();
     let mut leaf_latest: HashMap<String, OplogEntry> = HashMap::new();
-    let mut series_new: HashMap<String, BTreeMap<i64, SeriesVersionData>> = HashMap::new();
+    let mut series_new = HashMap::new();
     for row in uncommitted {
         if row.pond_id != local_pond_id {
             continue;
@@ -757,12 +764,16 @@ pub(crate) async fn incremental_spine_inputs_v2(
                     row.size,
                     &node,
                 )?;
-                if series_new
+                let (entry_type, versions) = series_new
                     .entry(node.clone())
-                    .or_default()
-                    .insert(row.version, data)
-                    .is_some()
-                {
+                    .or_insert_with(|| (row.file_type, BTreeMap::new()));
+                if *entry_type != row.file_type {
+                    return Err(StewardError::Content(format!(
+                        "series {node} changed type from {entry_type:?} to {:?}",
+                        row.file_type
+                    )));
+                }
+                if versions.insert(row.version, data).is_some() {
                     return Err(repeated_live_version(&node, row.version));
                 }
             }
@@ -860,26 +871,16 @@ pub(crate) async fn incremental_spine_inputs_v2(
         let _ = mutations.insert(node_id.clone(), Some(record));
     }
 
-    for (node_id, appended) in &series_new {
-        let prior = lookup_prior(&mut editor, &mut prior_cache, node_id)?;
-        let entry_type = prior
-            .as_ref()
-            .map(|record| record.entry.entry_type)
-            .or_else(|| {
-                appended.values().next().map(|_| {
-                    if appended
-                        .values()
-                        .any(|version| version.schema_fingerprint.is_some())
-                    {
-                        EntryType::TablePhysicalSeries
-                    } else {
-                        EntryType::FilePhysicalSeries
-                    }
-                })
-            })
-            .ok_or_else(|| {
-                StewardError::DeltaLake(format!("changed series node {node_id} has no entry type"))
-            })?;
+    for (node_id, (entry_type, appended)) in series_new {
+        let prior = lookup_prior(&mut editor, &mut prior_cache, &node_id)?;
+        if let Some(record) = &prior
+            && record.entry.entry_type != entry_type
+        {
+            return Err(StewardError::Content(format!(
+                "series {node_id} changed type from {:?} to {entry_type:?}",
+                record.entry.entry_type
+            )));
+        }
         let prior_manifest = prior
             .as_ref()
             .map(|record| {
@@ -899,7 +900,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
                 Ok(manifest)
             })
             .transpose()?;
-        let appended_versions = appended.values().cloned().collect::<Vec<_>>();
+        let appended_versions = appended.into_values().collect::<Vec<_>>();
         let (manifest, meta) = append_series_manifest(
             entry_type,
             prior_manifest.as_ref(),
@@ -916,7 +917,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
             series_hash,
             manifest.encode(),
         )?;
-        for version in appended.values() {
+        for version in &appended_versions {
             if version.blob_size == 0 {
                 continue;
             }
@@ -988,7 +989,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
         entry.child_hash = series_hash;
         entry.versions = vec![meta];
         let record = ManifestRecord::new(entry, Vec::new()).map_err(StewardError::Content)?;
-        let _ = mutations.insert(node_id.clone(), Some(record));
+        let _ = mutations.insert(node_id, Some(record));
     }
 
     let mut new_parent: HashMap<String, (String, String, EntryType)> = HashMap::new();
@@ -2902,11 +2903,20 @@ fn append_series_manifest(
         frontier,
     )
     .map_err(StewardError::DeltaLake)?;
-    let meta = VersionMeta {
-        timestamp: latest_meta
+    // Until the first logical leaf, the latest empty version supplies the mtime,
+    // just as it does when folding the complete history.
+    let timestamp = if manifest.leaf_count() == 0
+        && let Some(last) = appended.last()
+    {
+        last.meta.timestamp
+    } else {
+        latest_meta
             .as_ref()
             .and_then(|metadata| metadata.timestamp)
-            .or_else(|| appended.last().and_then(|version| version.meta.timestamp)),
+            .or_else(|| appended.last().and_then(|version| version.meta.timestamp))
+    };
+    let meta = VersionMeta {
+        timestamp,
         min_event_time,
         max_event_time,
         extended_attributes: if appended_leaf {
@@ -4000,6 +4010,58 @@ mod tests {
         assert_eq!(manifest.leaf_count(), 0);
         assert_eq!(manifest.logical_count(), 0);
         assert_eq!(meta.timestamp, Some(100));
+    }
+
+    #[test]
+    fn incremental_leafless_series_matches_full_roots_across_commits() {
+        use tinyfs::{DirectoryEntry, FileID};
+        use tlogfs::schema::encode_directory_entries;
+
+        let pond = tinyfs::local_pond_uuid();
+        let pond_id = pond.to_string();
+        let root = FileID::root_for(pond);
+        for kind in [
+            EntryType::TablePhysicalSeries,
+            EntryType::FilePhysicalSeries,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::local_content::LocalContentStore::new(tmp.path());
+            let series = FileID::new_in_partition(root.part_id(), kind, pond);
+            let mut rows = vec![OplogEntry::new_inline(root, 1, 1, Vec::new(), 1)];
+            let full = |rows| {
+                let tree = fold_rows(rows, &pond_id, None).unwrap();
+                let (manifest, objects) =
+                    build_manifest_map(&node_manifest_records(&tree).unwrap()).unwrap();
+                (tree.root_tree_hash, manifest, objects)
+            };
+            let (_, mut base, objects) = full(rows.clone());
+            store.put_batch(&objects).unwrap();
+            let children = encode_directory_entries(&[DirectoryEntry::new(
+                "series".into(),
+                series.node_id(),
+                kind,
+                2,
+            )])
+            .unwrap();
+            for change in [
+                vec![
+                    OplogEntry::new_inline(root, 2, 2, children, 2),
+                    OplogEntry::new_small_file(series, 2, 1, Vec::new(), 2),
+                ],
+                vec![OplogEntry::new_small_file(series, 3, 2, Vec::new(), 3)],
+            ] {
+                rows.extend_from_slice(&change);
+                let updated = update_manifest(base, change, &pond_id, &store).unwrap();
+                let (tree, manifest, _) = full(rows.clone());
+                assert_eq!(
+                    (updated.root_tree_hash, updated.manifest_root),
+                    (tree, manifest),
+                    "{kind:?}"
+                );
+                store.put_batch(&updated.object_bytes).unwrap();
+                base = updated.manifest_root;
+            }
+        }
     }
 
     #[test]
