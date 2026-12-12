@@ -35,7 +35,7 @@ sync-store publication version and checkpoint history, sitegen's status grid,
 and caspar.water's `measure-pond.sh`. Each now separates the one expected
 absence from every other error and propagates the rest.
 
-**Post-commit follow-up on `jmacd/more_stable3`.** A missing or empty `/system/run` means there is no factory work. If every entry fails discovery, the caller now gets those errors. Remote pushes still run, and the caller sees failures from both dispatches after the local commit.
+**Post-commit follow-up on `jmacd/more_stable3`.** A missing or empty `/system/run` means there is no factory work. If every entry fails discovery, the caller now gets those errors. Remote pushes still run, and the caller sees failures from both dispatches after the local commit. The [cross-pond fixture](../crates/cmd/tests/test_remote_cli.rs) puts a valid producer hook on the consumer's discovery path and checks that only its owner queues it.
 
 **Content-tree follow-up on `jmacd/more_stable3`.** A malformed stored blob hash now fails the fold with the node and field name. Previously the answer could depend on whether the scan included payload bytes. Older rows with no stored hash still use their inline bytes.
 

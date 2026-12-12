@@ -622,13 +622,12 @@
   coexist with distinct content.
 - **533 (invariant 2: foreign factories are NOT auto-run on consumer)**:
   12 checks.  Producer installs both kinds of factory entries
-  (`/system/run/scratch` via `pond mknod sql-derived-table` and
+  (`/system/run/scratch` via `pond mknod test-executor` and
   `/sys/remotes/origin` via `pond backup add`) and pushes.  Consumer
   cross-pond-imports, then performs a local write — bucket-A object
-  count stays unchanged (both `discover_post_commit_factories` pond_id
-  filter at `crates/steward/src/guard.rs:699` and the root-anchored
-  `/sys/remotes/*` path pattern at `discover_sys_remotes` correctly
-  skip the foreign entries).  Consumer then installs its own
+  count stays unchanged. The companion Rust fixture also puts the foreign
+  hook on the consumer's `/system/run/*` discovery path and checks that
+  only the producer queues it. Consumer then installs its own
   `/sys/remotes/origin-b` → bucket-B; next local write grows bucket-B,
   confirming local factories DO still auto-run.  Foreign entries
   remain visible by explicit traversal under the mount, decorated

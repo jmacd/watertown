@@ -2301,17 +2301,28 @@ async fn foreign_mount_writes_are_refused() {
     assert_eq!(bytes, b"upstream");
 }
 
-/// D5.7b.3: post-commit auto-exec scanning of /system/run/* must
-/// skip entries that live under a foreign mount.  We install a real
-/// factory at A's /system/run/scratch, cross-pond-import A into B,
-/// then perform a local write on B and assert post-commit didn't
-/// try to execute the foreign factory.  Without the filter, the
-/// foreign factory's discovery code path would log warnings about
-/// "No factory associated with config" or attempt execution with
-/// the wrong pond_id; with the filter, the foreign entry is silently
-/// skipped.
+/// A producer's executable hook remains visible on the consumer, even through
+/// `/system/run/*`, but only the owning pond may dispatch it automatically.
 #[tokio::test]
 async fn foreign_post_commit_factories_skipped_in_auto_exec() {
+    async fn queued_test_hooks(ctx: &ShipContext) -> usize {
+        let ship = ctx.open_pond().await.expect("open pond for audit");
+        let control = ship.control_table();
+        control
+            .inner()
+            .all_records_for(control.pond_id_uuid())
+            .await
+            .expect("read local lifecycle records")
+            .into_iter()
+            .filter(|row| row.record_kind.as_str() == "post_push_pending")
+            .filter(|row| {
+                let task: serde_json::Value =
+                    serde_json::from_str(&row.metadata_json).expect("post-push metadata");
+                task["factory_name"] == "test-executor"
+            })
+            .count()
+    }
+
     init_log();
     let scratch = TempDir::new().expect("tempdir");
     let a_pond = scratch.path().join("a_pond");
@@ -2321,18 +2332,14 @@ async fn foreign_post_commit_factories_skipped_in_auto_exec() {
     let cfg_dir = scratch.path().join("cfg");
     std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
 
-    // Write a tiny sql-derived-table config for use with mknod.
     let factory_cfg = cfg_dir.join("scratch.yaml");
     std::fs::write(
         &factory_cfg,
-        "patterns:\n  source: \"table:///data/*.table\"\nquery: \"SELECT 1\"\n",
+        "message: producer hook\nfile_to_read: /from_a.txt\nexpected_content: hello from A\n",
     )
     .expect("write factory config");
 
-    // 1) Pond A: init, attach a push backup, push, then install a
-    //    factory at /system/run/scratch via mknod so the
-    //    /system/run/ directory has a real dynamic-node entry that
-    //    cross-pond import will replicate to B.
+    // Install a valid hook whose input is at the producer's root only.
     let a_ctx = ctx_for(&a_pond, vec!["pond", "init"]);
     init_command(&a_ctx, "test-host").await.expect("init A");
     let a_pond_id = {
@@ -2357,20 +2364,6 @@ async fn foreign_post_commit_factories_skipped_in_auto_exec() {
     )
     .await
     .expect("backup attach on A");
-    // Install /system/run/scratch on A (the directory will be auto-created).
-    cmd::commands::mkdir_command(&a_ctx, "/system/run", true)
-        .await
-        .expect("mkdir -p /system/run on A");
-    cmd::commands::mknod_command(
-        &a_ctx,
-        "sql-derived-table",
-        "/system/run/scratch",
-        factory_cfg.to_str().expect("cfg path utf-8"),
-        false,
-    )
-    .await
-    .expect("mknod /system/run/scratch on A");
-    // Trigger one more write to push the factory entry through to remote.
     write_small_file(
         &a_ctx,
         "/from_a.txt",
@@ -2378,7 +2371,20 @@ async fn foreign_post_commit_factories_skipped_in_auto_exec() {
         vec!["copy", "from_a.txt"],
     )
     .await
-    .expect("write from_a.txt on A (also auto-pushes everything)");
+    .expect("write hook input on A");
+    cmd::commands::mkdir_command(&a_ctx, "/system/run", true)
+        .await
+        .expect("mkdir -p /system/run on A");
+    cmd::commands::mknod_command(
+        &a_ctx,
+        "test-executor",
+        "/system/run/scratch",
+        factory_cfg.to_str().expect("cfg path utf-8"),
+        false,
+    )
+    .await
+    .expect("mknod /system/run/scratch on A");
+    assert_eq!(queued_test_hooks(&a_ctx).await, 1, "A ran its local hook");
 
     // 2) Pond B: init.
     let b_ctx = ctx_for(&b_pond, vec!["pond", "init"]);
@@ -2403,56 +2409,37 @@ async fn foreign_post_commit_factories_skipped_in_auto_exec() {
         .await
         .expect("pull upstream on B");
 
-    // 4) Make a local write on B.  The post-commit /system/run/*
-    //    scan WILL discover /imports/upstream/system/run/scratch
-    //    (it's a real factory config).  Without the local-pond
-    //    filter, the scan would attempt to instantiate it under
-    //    B's transaction with A's pond_id, breaking the invariant
-    //    that auto-exec runs only local-pond factories.  With the
-    //    filter, the foreign entry is silently skipped and the
-    //    write succeeds cleanly.
-    write_small_file(
-        &b_ctx,
-        "/local_b.txt",
-        b"hello from B",
-        vec!["copy", "local_b.txt"],
+    // An ordinary /imports mount is outside the root-anchored scan. Put the
+    // imported run directory on the scan path so the ownership check matters.
+    let mut ship = b_ctx.open_pond().await.expect("reopen B");
+    ship.write_transaction(
+        &PondUserMetadata::new(vec!["link-run-dir".into()]),
+        async |fs| {
+            let root = fs.root().await?;
+            let _ = root.create_dir_all("/system").await?;
+            let _ = root
+                .create_symlink_path("/system/run", "/imports/upstream/system/run")
+                .await?;
+            let matches = root.collect_matches("/system/run/*").await?;
+            let [(entry, _)] = matches.as_slice() else {
+                panic!("B's discovery glob must see the imported hook");
+            };
+            assert!(entry.path().ends_with("scratch"));
+            assert_eq!(
+                entry.id().pond_id(),
+                uuid7::Uuid::from(*a_pond_id.as_bytes()),
+                "the matching hook is owned by A"
+            );
+            Ok(())
+        },
     )
     .await
-    .expect("local write on B must succeed (foreign factory skipped)");
-
-    // 5) Sanity: the foreign factory config IS visible by explicit
-    //    path traversal.  This proves the entry exists; the test's
-    //    value is that step 4 succeeded despite it.
-    use steward::PondUserMetadata;
-    let mut ship = b_ctx.open_pond().await.expect("reopen B");
-    let tx = ship
-        .begin_read(&PondUserMetadata::new(vec![
-            "verify-foreign-run".to_string(),
-        ]))
-        .await
-        .expect("begin read");
-    {
-        let fs = &*tx;
-        let root = fs.root().await.expect("root B");
-        let dir = root
-            .open_dir_path("/imports/upstream/system/run")
-            .await
-            .expect("open foreign /system/run");
-        let entry = dir
-            .get("scratch")
-            .await
-            .expect("get scratch")
-            .expect("foreign scratch factory present");
-        // The foreign entry MUST carry A's pond_id (this is exactly
-        // what the auto-exec filter keys on).
-        let a_uuid7 = uuid7::Uuid::from(*a_pond_id.as_bytes());
-        assert_eq!(
-            entry.node.id().pond_id(),
-            a_uuid7,
-            "foreign factory entry must carry A's pond_id"
-        );
-    }
-    let _ = tx.commit().await.expect("commit read");
+    .expect("local write on B must succeed with a foreign hook in the discovery glob");
+    assert_eq!(
+        queued_test_hooks(&b_ctx).await,
+        0,
+        "B must not queue A's hook"
+    );
 }
 
 /// D5.7b.4: `pond remote remove NAME` defaults to **detach** for
