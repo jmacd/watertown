@@ -21,7 +21,7 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Segment-cache names (§2).** A Rust upgrade alone can no longer change the configuration hash. On the first read after upgrading from the old key, each affected rollup rebuilds its segments once. |
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
-| On `jmacd/more_stable3` | **Catalog cleanup (§1).** A failed query releases its temporary SQL name. If removal fails, the error names the table; a later operation cannot quietly mistake that failure for successful cleanup. |
+| On `jmacd/more_stable3` | **Error reporting (§1).** A failed query releases its temporary SQL name or reports a cleanup error. Post-commit factory discovery reports invalid entries even when none can run. |
 | On `jmacd/more_stable3` | **Module splits (§6).** TLogFS persistence, sync-store remote storage, and steward's local capsule builder now separate their read, write, and recovery responsibilities. The stored formats and public APIs are unchanged. |
 | Open | Four steward modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
@@ -33,6 +33,8 @@ post-commit discovery, tlogfs table opening and SQL source deregistration,
 sync-store publication version and checkpoint history, sitegen's status grid,
 and caspar.water's `measure-pond.sh`. Each now separates the one expected
 absence from every other error and propagates the rest.
+
+**Post-commit follow-up on `jmacd/more_stable3`.** A missing or empty `/system/run` means there is no factory work. If every entry fails discovery, the caller now gets those errors. Remote pushes still run, and the caller sees failures from both dispatches after the local commit.
 
 **Prevention on `jmacd/more_stable3`.** [TemporaryTable](../crates/provider/src/temporary_table.rs) owns temporary SQL bindings for CLI queries, exports, rollups, status grids, reports, monitors, and HydroVu compaction. Normal cleanup returns catalog errors; early returns and cancelled operations also clean up, logging any removal failure. An already-removed binding is harmless. Registration reports an occupied name instead of first evicting another query's binding.
 

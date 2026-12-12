@@ -374,3 +374,32 @@ async fn unresolvable_system_dir_fails_post_commit_discovery() -> Result<()> {
     assert!(error.to_string().contains("/missing"), "{error}");
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_factory_entries_and_remote_errors_both_reach_the_caller() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let temp_dir = tempdir()?;
+    let mut ship = Ship::create_pond(&temp_dir.path().join("pond"), "test-host").await?;
+    let tx = ship
+        .begin_write(&PondUserMetadata::new(vec!["test".to_string()]))
+        .await?;
+    let root = tx.root().await?;
+    _ = root.create_dir_all("/system/run").await?;
+    _ = root.create_dir_all("/sys/remotes").await?;
+    let mut config = root.async_writer_path("/system/run/plain").await?;
+    config.write_all(b"ordinary file").await?;
+    config.shutdown().await?;
+    let mut remote = root.async_writer_path("/sys/remotes/broken.yaml").await?;
+    remote.write_all(b"[").await?;
+    remote.shutdown().await?;
+
+    let error = tx.commit().await.expect_err("both dispatches failed");
+    let message = error.to_string();
+    assert!(
+        message.contains("/system/run/plain: no factory is associated"),
+        "{message}"
+    );
+    assert!(message.contains("broken.yaml: invalid YAML"), "{message}");
+    Ok(())
+}

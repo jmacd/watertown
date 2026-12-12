@@ -974,11 +974,6 @@ impl<'a> StewardTransactionGuard<'a> {
         let (factory_configs, mut failures) =
             self.discover_post_commit_factories(discovery_tx).await?;
 
-        if factory_configs.is_empty() {
-            debug!("No post-commit factories found");
-            return Ok(());
-        };
-
         debug!("Discovered {} factory node(s)", factory_configs.len());
 
         // Filter factories based on their execution mode
