@@ -474,8 +474,8 @@ impl CompactStats {
 /// the next pond open.
 ///
 /// Compaction must NOT change logical content; callers
-/// ([`crate::Ship::compact`]) assert this by snapshotting per-partition
-/// checksums before and after.  Returns the new [`DeltaTable`] handle
+/// ([`crate::Ship::compact`]) compare the pond's content root before and
+/// after. Returns the new [`DeltaTable`] handle
 /// (optimize produces a fresh table state) and the file-delta metrics.
 /// A no-op optimize (nothing to merge) creates no Delta commit.
 pub async fn compact_pond_partitions(

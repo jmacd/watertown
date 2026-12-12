@@ -12,7 +12,7 @@ The station used to stop ingesting when a device sent a valid message with no me
 | Let the format decide which records contribute rows, identify individual records even when version numbers repeat, and tie derived cache keys to the reader's output. | Steps 3–5 are on `main`: [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235) and [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236). |
 | Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | Step 6 merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237). All numbered repairs are now on `main`. |
 
-The sections below explain the incident and the decisions made at the time. The [debt ledger](debt-ledger.md#where-we-stand) tracks follow-up work separately. Its [module-split inventory](debt-ledger.md#6-modules-too-large-to-change-safely) shows which storage and transaction responsibilities have moved and which files remain.
+The sections below explain the incident and the decisions made at the time. The [debt ledger](debt-ledger.md#where-we-stand) tracks follow-up work separately. All seven [storage and transaction module splits](debt-ledger.md#6-modules-too-large-to-change-safely) are complete on `jmacd/more_stable3`; the ledger distinguishes that branch work from repairs already on `main`.
 
 ## Summary
 

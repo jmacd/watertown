@@ -22,8 +22,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Error reporting (§1).** A failed query releases its temporary SQL name or reports a cleanup error. Post-commit factory discovery reports invalid entries even when none can run. |
-| On `jmacd/more_stable3` | **Module splits (§6).** Six of seven are done: TLogFS persistence, sync-store remote storage, and steward's capsule builder, transaction guard, content pull, and content tree. The stored formats and public APIs are unchanged. |
-| Open | Steward's `ship.rs` (§6) and deployment-script coverage (§7). |
+| On `jmacd/more_stable3` | **Module splits (§6).** All seven baseline modules are split by responsibility. The stored formats and public APIs are unchanged. |
+| Open | Deployment-script coverage in caspar.water (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -100,9 +100,7 @@ migrations complete. These are the paths that removal deletes:
 | `crates/steward/src/guard.rs` | 1,895 | `execute_post_commit_factory` 1353-1575 (223) |
 | `crates/steward/src/capsule.rs` | 821 | `build_physical_node` 345-644 (300) |
 
-The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retrospective.md#step-6-factory-naming-and-the-production-split). Each remaining split
-follows a contract the module owns (commit, collapse, metadata queries in
-`persistence.rs`) rather than size alone.
+The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retrospective.md#step-6-factory-naming-and-the-production-split). The seven follow-up splits below are complete on `jmacd/more_stable3`.
 
 **TLogFS on `jmacd/more_stable3`:** the three boundaries identified above have been separated. In this split `persistence.rs` went from 5,790 to 4,291 lines; it still handles transaction setup and file I/O.
 
@@ -129,7 +127,10 @@ follows a contract the module owns (commit, collapse, metadata queries in
 - [Series manifests and pack indexes](../crates/steward/src/content_tree/series.rs) use the declared file or table type. Previously a new table series without a leaf schema could be hashed as a file series. Until the first logical leaf, both folds use the latest empty version's timestamp. These corrections apply to newly computed commits; published history is unchanged.
 - [Pack maintenance](../crates/steward/src/content_tree/series/rows.rs) reads metadata separately from selected payloads. The [commit-log reader](../crates/steward/src/content_tree/commit_log.rs) reads the reserved index pointer, reconstructs commit spines, and exports only the tiles missing from the checkpoint.
 
-The remaining baseline module is steward's `ship.rs`.
+**Steward `Ship` on `jmacd/more_stable3`:** [transaction coordination](../crates/steward/src/ship.rs) gives local writes and replay one path for acquiring the lock, recording the start, and opening the data transaction. Reads use the current sequence without a lock or audit row. Replay takes the source's next sequence and leaves locally queued limiter usage alone.
+
+- [Pond startup](../crates/steward/src/ship/bootstrap.rs) distinguishes a fresh or mirror pond (a committed root) from a restoration scaffold (its first bundle supplies the root). [Recovery](../crates/steward/src/ship/recovery.rs) detects and closes unfinished control records.
+- [Maintenance](../crates/steward/src/ship/maintenance.rs) owns compaction, pack surveys and repacks, and index reclamation. A real compaction records the Delta version and checks the content root; a no-op leaves the next write sequence available.
 
 ## 7. caspar.water deployment
 
