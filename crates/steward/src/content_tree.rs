@@ -790,7 +790,7 @@ pub(crate) async fn incremental_spine_inputs_v2(
         let prior = lookup_prior(&mut editor, &mut prior_cache, node_id)?;
         let (child_hash, versions, object) = match row.file_type {
             EntryType::FilePhysicalVersion | EntryType::TablePhysicalVersion => {
-                let hash = row_blob_hash(&row.blake3, row.content.as_deref());
+                let hash = row_blob_hash(row.blake3.as_deref(), row.content.as_deref(), node_id)?;
                 (
                     hash,
                     vec![row_version_meta(row)?],
@@ -2676,15 +2676,14 @@ fn fold_rows(
     })
 }
 
-/// Compute the blob hash of a file version: the recorded `blake3` when present
-/// and well-formed, else a hash of the inline content (empty if externalized).
-fn row_blob_hash(blake3: &Option<String>, content: Option<&[u8]>) -> ObjectHash {
-    if let Some(hex) = blake3
-        && let Ok(h) = ObjectHash::from_hex(hex)
-    {
-        return h;
-    }
-    ObjectHash::of_bytes(content.unwrap_or(&[]))
+/// Older rows without a recorded hash use their inline content.
+fn row_blob_hash(
+    blake3: Option<&str>,
+    content: Option<&[u8]>,
+    node_desc: &str,
+) -> Result<ObjectHash, StewardError> {
+    Ok(parse_optional_object_hash(blake3, "blake3", node_desc)?
+        .unwrap_or_else(|| ObjectHash::of_bytes(content.unwrap_or_default())))
 }
 
 fn row_version_meta(row: &OplogEntry) -> Result<VersionMeta, StewardError> {
@@ -2759,7 +2758,7 @@ fn series_version_data(
     size: Option<i64>,
     node_desc: &str,
 ) -> Result<SeriesVersionData, StewardError> {
-    let blob_hash = row_blob_hash(blake3, content.as_deref());
+    let blob_hash = row_blob_hash(blake3.as_deref(), content.as_deref(), node_desc)?;
     let logical_leaf_hash =
         parse_optional_object_hash(logical_leaf_hash.as_deref(), "logical_leaf_hash", node_desc)?;
     let schema_fingerprint = parse_optional_object_hash(
@@ -3264,7 +3263,7 @@ fn hash_child(
         // Single-version physical file or table: the version blob hash.
         EntryType::FilePhysicalVersion | EntryType::TablePhysicalVersion => {
             let facts = leaf_facts(key, latest)?;
-            let hash = row_blob_hash(&facts.blake3, facts.content.as_deref());
+            let hash = row_blob_hash(facts.blake3.as_deref(), facts.content.as_deref(), &key.1)?;
             if let Some(sink) = sink {
                 record_blob(sink, hash, facts.content.as_deref())?;
             }
@@ -3621,7 +3620,7 @@ mod tests {
             .get(&key)
             .expect("the series is folded into the tree");
 
-        let expect = |row: &OplogEntry| row_blob_hash(&row.blake3, row.content.as_deref());
+        let expect = |row: &OplogEntry| ObjectHash::of_bytes(row.content.as_deref().unwrap());
         assert_eq!(
             folded,
             &vec![
@@ -3638,6 +3637,22 @@ mod tests {
             !folded.contains(&expect(&superseded_5)),
             "version 5 lies inside run A's range and must be pruned"
         );
+    }
+
+    #[test]
+    fn malformed_blob_hash_is_not_replaced_by_a_hash_of_the_projection() {
+        let bytes = b"legacy inline payload";
+        assert_eq!(
+            row_blob_hash(None, Some(bytes), "leaf").unwrap(),
+            ObjectHash::of_bytes(bytes)
+        );
+        for projection in [Some(bytes.as_slice()), None] {
+            let error = row_blob_hash(Some("invalid"), projection, "leaf").unwrap_err();
+            assert!(
+                error.to_string().contains("node leaf: invalid blake3"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
