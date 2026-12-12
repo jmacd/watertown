@@ -2,8 +2,10 @@
 
 //! Build a format-independent recovery capsule from the current live pond.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+mod payloads;
+
+pub use payloads::CapsulePayloads;
+use std::collections::{HashMap, HashSet};
 
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sync_store::content::SeriesManifest;
@@ -14,7 +16,6 @@ use sync_store::{
     encode_canonical_batch_rows, schema_fingerprint,
 };
 use tinyfs::EntryType;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{LimiterSet, Ship, StewardError};
 
@@ -33,55 +34,6 @@ impl CapsuleBuild {
     #[must_use]
     pub fn reused_payload_count(&self) -> usize {
         self.reused_payloads.len()
-    }
-}
-
-/// Disk-backed capsule payload closure.
-#[derive(Debug)]
-pub struct CapsulePayloads {
-    directory: tempfile::TempDir,
-    objects: BTreeMap<ObjectHash, CapsuleObject>,
-}
-
-impl CapsulePayloads {
-    fn new() -> Result<Self, StewardError> {
-        Ok(Self {
-            directory: tempfile::tempdir().map_err(|error| {
-                StewardError::Content(format!("create capsule staging directory: {error}"))
-            })?,
-            objects: BTreeMap::new(),
-        })
-    }
-
-    /// Directory containing payload files named `blake3=<hash>`.
-    #[must_use]
-    pub fn objects_dir(&self) -> &Path {
-        self.directory.path()
-    }
-
-    /// Number of distinct staged payload objects.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.objects.len()
-    }
-
-    /// Whether no payload objects are staged.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
-
-    /// Path of a staged payload.
-    #[must_use]
-    pub fn path(&self, hash: ObjectHash) -> PathBuf {
-        self.directory
-            .path()
-            .join(format!("blake3={}", hash.to_hex()))
-    }
-
-    /// Staged payload descriptors in hash order.
-    pub fn objects(&self) -> impl Iterator<Item = &CapsuleObject> {
-        self.objects.values()
     }
 }
 
@@ -176,7 +128,9 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
                         target.clone()
                     }
                     _ => {
-                        stage_payload(ship, materialized, native.child_hash, &mut payloads).await?
+                        payloads
+                            .stage(ship, materialized, native.child_hash)
+                            .await?
                     }
                 };
                 CapsuleNode::Symlink { target }
@@ -192,9 +146,9 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
                         recipe.clone()
                     }
                     _ => {
-                        let recipe =
-                            stage_payload(ship, materialized, native.child_hash, &mut payloads)
-                                .await?;
+                        let recipe = payloads
+                            .stage(ship, materialized, native.child_hash)
+                            .await?;
                         let bytes = std::fs::read(payloads.path(recipe.hash)).map_err(|error| {
                             StewardError::Content(format!("read staged recipe for {path}: {error}"))
                         })?;
@@ -248,9 +202,8 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
         .map(|object| object.hash)
         .collect();
     let actual: HashSet<ObjectHash> = payloads
-        .objects
-        .keys()
-        .copied()
+        .objects()
+        .map(|object| object.hash)
         .chain(reused_payloads.iter().copied())
         .collect();
     if declared != actual {
@@ -463,7 +416,7 @@ async fn build_physical_node(
             continue;
         }
 
-        let object = stage_payload(ship, materialized, hash, payloads).await?;
+        let object = payloads.stage(ship, materialized, hash).await?;
         let staged_path = payloads.path(hash);
 
         let (logical_hash, logical_count, schema) = match payload_kind {
@@ -481,7 +434,7 @@ async fn build_physical_node(
                               cannot represent"
                         )));
                     }
-                    let _ = payloads.objects.remove(&hash);
+                    payloads.omit_empty_file(hash);
                     continue;
                 }
                 let mut leaf_hasher = IncrementalFileLeafHasher::new(
@@ -682,96 +635,6 @@ fn reusable_prior_leaf(
                 .schema_fingerprint
                 .map(|schema| (object.clone(), leaf.clone(), Some(schema))),
         })
-}
-
-async fn stage_payload(
-    ship: &Ship,
-    materialized: &crate::content_tree::MaterializedObjects,
-    hash: ObjectHash,
-    payloads: &mut CapsulePayloads,
-) -> Result<CapsuleObject, StewardError> {
-    if let Some(existing) = payloads.objects.get(&hash) {
-        return Ok(existing.clone());
-    }
-    if let Some(object) = materialized.inline.get(&hash) {
-        return insert_payload(payloads, object.bytes.clone());
-    }
-    if !materialized.external_blobs.contains(&hash) {
-        return Err(StewardError::Content(format!(
-            "content object {hash} is missing"
-        )));
-    }
-    let mut reader = ship
-        .data_persistence()
-        .open_large_file_reader_by_hash(&hash.to_hex())
-        .await
-        .map_err(|error| StewardError::Content(format!("open large file {hash}: {error}")))?;
-    let partial = payloads
-        .objects_dir()
-        .join(format!(".partial-{}", hash.to_hex()));
-    let mut file = tokio::fs::File::create(&partial).await.map_err(|error| {
-        StewardError::Content(format!("create staged capsule payload {hash}: {error}"))
-    })?;
-    let mut hasher = blake3::Hasher::new();
-    let mut size = 0u64;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| StewardError::Content(format!("read large file {hash}: {error}")))?;
-        if count == 0 {
-            break;
-        }
-        size = size.checked_add(count as u64).ok_or_else(|| {
-            StewardError::Content(format!("capsule payload {hash} exceeds u64::MAX"))
-        })?;
-        let _ = hasher.update(&buffer[..count]);
-        file.write_all(&buffer[..count])
-            .await
-            .map_err(|error| StewardError::Content(format!("stage large file {hash}: {error}")))?;
-    }
-    file.flush().await.map_err(|error| {
-        StewardError::Content(format!("flush staged capsule payload {hash}: {error}"))
-    })?;
-    drop(file);
-    let computed = ObjectHash::from_bytes(*hasher.finalize().as_bytes());
-    if computed != hash {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(StewardError::Content(format!(
-            "payload bytes hash to {computed}, expected {hash}"
-        )));
-    }
-    tokio::fs::rename(&partial, payloads.path(hash))
-        .await
-        .map_err(|error| {
-            StewardError::Content(format!("finish staged capsule payload {hash}: {error}"))
-        })?;
-    let object = CapsuleObject { hash, size };
-    let _ = payloads.objects.insert(hash, object.clone());
-    Ok(object)
-}
-
-fn insert_payload(
-    payloads: &mut CapsulePayloads,
-    bytes: Vec<u8>,
-) -> Result<CapsuleObject, StewardError> {
-    let hash = ObjectHash::of_bytes(&bytes);
-    let size = u64::try_from(bytes.len())
-        .map_err(|_| StewardError::Content("capsule payload exceeds u64::MAX".to_string()))?;
-    let object = CapsuleObject { hash, size };
-    if let Some(existing) = payloads.objects.get(&hash) {
-        if existing.size != size {
-            return Err(StewardError::Content(format!(
-                "capsule payload hash collision at {hash}"
-            )));
-        }
-        return Ok(existing.clone());
-    }
-    std::fs::write(payloads.path(hash), &bytes)
-        .map_err(|error| StewardError::Content(format!("stage capsule payload {hash}: {error}")))?;
-    let _ = payloads.objects.insert(hash, object.clone());
-    Ok(object)
 }
 
 fn resolve_paths(entries: &[ManifestEntry]) -> Result<HashMap<String, String>, StewardError> {

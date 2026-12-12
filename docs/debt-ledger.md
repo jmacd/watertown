@@ -106,6 +106,8 @@ follows a contract the module owns (commit, collapse, metadata queries in
 - [Objects and receipts](../crates/sync-store/src/content_remote/objects.rs) own verified uploads, retries, and reads. [Pack publication](../crates/sync-store/src/content_remote/packs.rs) checks payloads before publishing the index and keeps incremental and whole-series lookups distinct.
 - [Capsule publication](../crates/sync-store/src/content_remote/recovery.rs) writes payloads and recovery files before making a generation current. [Garbage collection](../crates/sync-store/src/content_remote/recovery/gc.rs) rechecks the reviewed plan under the publication lock before deleting anything. [Bootstrap installation](../crates/sync-store/src/content_remote/recovery/bootstrap.rs) verifies the discoverable script against its immutable copy.
 
+**Steward capsule builder on `jmacd/more_stable3`:** [payload staging](../crates/steward/src/capsule/payloads.rs) owns the temporary files used to build a capsule. It deduplicates payloads by hash and verifies streamed external bytes before publishing the staged filename. Manifest assembly uses the staged descriptors without managing their on-disk files.
+
 ## 7. caspar.water deployment
 
 - **Status copies.** Every site build copies the producer `status.json` files
