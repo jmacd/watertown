@@ -22,9 +22,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Error reporting (§1).** A failed query releases its temporary SQL name or reports a cleanup error. Post-commit factory discovery reports invalid entries even when none can run. |
-| On `jmacd/more_stable3` | **Module splits (§6).** Four modules have been split by responsibility: TLogFS persistence, sync-store remote storage, steward's capsule builder, and steward's transaction guard. The stored formats and public APIs are unchanged. |
-| In progress on `jmacd/more_stable3` | **Content pull (§6).** Remote graph reads are separate from destination rebuilds. Mirrors and foreign imports now share their planning rules. |
-| Open | The rest of the content-pull split, two other steward modules (§6), and deployment-script coverage (§7). |
+| On `jmacd/more_stable3` | **Module splits (§6).** Five modules have been split by responsibility: TLogFS persistence, sync-store remote storage, and steward's capsule builder, transaction guard, and content pull. The stored formats and public APIs are unchanged. |
+| Open | Two steward modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -112,9 +111,12 @@ follows a contract the module owns (commit, collapse, metadata queries in
 
 **Steward transaction guard on `jmacd/more_stable3`:** the [guard](../crates/steward/src/guard.rs) owns the local transaction and its audit record. Primary and factory writes use the same [reserved-node writer](../crates/steward/src/guard/reserved_nodes.rs) for the manifest and commit log. After a changed write is durable, [dispatch](../crates/steward/src/guard/post_commit.rs) runs [factories](../crates/steward/src/guard/post_commit/factories.rs) and then attempts [remote pushes](../crates/steward/src/guard/post_commit/remotes.rs), even if a factory failed. A no-op write retries only publication; reads and writes with dispatch suppressed run neither.
 
-**Steward content pull in progress on `jmacd/more_stable3`:** the [fetcher](../crates/steward/src/content_pull/fetch.rs) reads the tip and full manifest for a clone, or the publication changes since a known tip for an incremental pull. Both use the same [series-pack reader](../crates/steward/src/content_pull/fetch/series.rs) to verify each segment and its link to its parent. Pack payloads are read later, after planning identifies which leaves the destination lacks. The [cost fixtures](../crates/steward/tests/publication_cost_test.rs) cover full and incremental series reads.
+**Steward content pull on `jmacd/more_stable3`:** the [fetcher](../crates/steward/src/content_pull/fetch.rs) reads the tip and full manifest for a clone, or the publication changes since a known tip for an incremental pull. Both use the same [series-pack reader](../crates/steward/src/content_pull/fetch/series.rs) to verify each segment and its link to its parent.
 
-The [destination planner](../crates/steward/src/content_pull/plan.rs) checks the source manifest and decides which nodes to create, rename, delete, or append before opening the write transaction. Mirrors and foreign imports use this same plan; [destination reads](../crates/steward/src/content_pull/plan/target.rs) use a full inventory for clones and point lookups for incremental pulls. Physical payload writes still share `content_pull.rs` with transaction coordination. The two untouched baseline modules are `content_tree.rs` and `ship.rs`, both in steward.
+- The [destination planner](../crates/steward/src/content_pull/plan.rs) decides which nodes to create, rename, delete, or append before opening a write transaction. Mirrors and foreign imports share this rule. [Destination reads](../crates/steward/src/content_pull/plan/target.rs) use a full inventory for clones and point lookups for incremental pulls.
+- The [apply step](../crates/steward/src/content_pull/apply.rs) requests just the pack spans that overlap the missing series leaves. The [file](../crates/steward/src/content_pull/apply/file_series.rs) and [table](../crates/steward/src/content_pull/apply/table_series.rs) writers use that same selection and verify each reconstructed leaf before writing. The [pull fixtures](../crates/steward/tests/content_pull_test.rs) cover both paths; the [cost fixtures](../crates/steward/tests/publication_cost_test.rs) check how much a pull reads.
+
+The two remaining baseline modules are `content_tree.rs` and `ship.rs`, both in steward.
 
 ## 7. caspar.water deployment
 
