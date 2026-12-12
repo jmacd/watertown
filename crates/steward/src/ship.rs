@@ -148,63 +148,7 @@ impl Ship {
         )
         .await?;
 
-        // After create_infrastructure with create_new=true, tlogfs has already
-        // created and committed transaction #1 (root init). Sync Ship's counter.
-        let root_seq = ship.data_persistence.last_txn_seq();
-        ship.last_write_seq = root_seq;
-
-        debug!(
-            "Synced last_write_seq={} from data_persistence after root init",
-            root_seq
-        );
-
-        let txn_metadata = PondTxnMetadata::new(root_seq, meta);
-
-        // Record begin for the root transaction (already committed by tlogfs)
-        ship.control_table
-            .record_begin(
-                &txn_metadata,
-                None, // Root has no based_on_seq
-                TransactionType::Write,
-            )
-            .await?;
-
-        // Record data_committed for the root-init transaction.  The root
-        // directory's OplogEntry is written at the data Delta version that
-        // `create_infrastructure` just produced (version 0 is `CREATE TABLE`
-        // with no data; the root row lands at the next version).  Recording
-        // the REAL version + checksums (rather than the historical
-        // `data_delta_version=0` / empty-checksums placeholder) is what makes
-        // `Remote::push` replicate the pond_init bundle, so a bootstrapped
-        // replica holds the root-dir v1 row and `pond verify` matches
-        // (P2-VERIFY-BOOTSTRAP-DRIFT).
-        let root_version = i64::try_from(ship.data_persistence.table().version().unwrap_or(0))
-            .map_err(|_| StewardError::DeltaLake("Delta table version exceeds i64".to_string()))?;
-        // Partition checksums are retired (Decision D9, step 5b): the content
-        // root recorded in the commit-log node subsumes them.
-        ship.control_table
-            .record_data_committed(
-                &txn_metadata,
-                TransactionType::Write,
-                root_version,
-                0,    // Duration unknown/not tracked
-                None, // genesis: the first content-changing commit writes the first commit-log leaf (Decision D9)
-            )
-            .await?;
-
-        // Record completed for the root transaction
-        ship.control_table
-            .record_completed(
-                &txn_metadata,
-                TransactionType::Write,
-                0, // Duration unknown/not tracked
-            )
-            .await?;
-
-        debug!(
-            "Recorded root initialization transaction with txn_seq={}",
-            root_seq
-        );
+        ship.record_root_initialization(meta).await?;
 
         // Report pond identity (already set by create_infrastructure)
         let metadata = ship.control_table.pond_metadata().clone();
@@ -227,6 +171,33 @@ impl Ship {
 
         // Pond is now ready with control table showing txn_seq=1
         Ok(ship)
+    }
+
+    /// TLogFS has already committed the root row. Its Delta version is distinct
+    /// from the earlier CREATE TABLE version, and it has no content-log leaf.
+    async fn record_root_initialization(
+        &mut self,
+        user: PondUserMetadata,
+    ) -> Result<(), StewardError> {
+        let txn = PondTxnMetadata::new(self.data_persistence.last_txn_seq(), user);
+        let version = self.data_delta_version()?;
+        self.control_table
+            .record_begin(&txn, None, TransactionType::Write)
+            .await?;
+        self.control_table
+            .record_data_committed(&txn, TransactionType::Write, version, 0, None)
+            .await?;
+        self.control_table
+            .record_completed(&txn, TransactionType::Write, 0)
+            .await
+    }
+
+    fn data_delta_version(&self) -> Result<i64, StewardError> {
+        let version = self.data_persistence.table().version().ok_or_else(|| {
+            StewardError::DeltaLake("data table has no committed Delta version".to_string())
+        })?;
+        i64::try_from(version)
+            .map_err(|_| StewardError::DeltaLake("Delta table version exceeds i64".to_string()))
     }
 
     /// Create pond infrastructure for bundle restoration (replication/backup restore).
@@ -1495,40 +1466,15 @@ impl Ship {
         )
         .await?;
 
-        // Record root initialization in control table
-        let txn_meta = PondTxnMetadata::new(1, txn_meta.clone());
-        ship.control_table
-            .record_begin(
-                &txn_meta,
-                None, // Hmm, or 0 @@@
-                TransactionType::Write,
-            )
-            .await?;
+        ship.record_root_initialization(txn_meta.clone()).await?;
 
-        // Step 2: Use scoped transaction with init arguments
-        // @@@ a litle awkward that we have two clones of PondTxnMetadata.
-        ship.write_transaction(&txn_meta.user, async |fs| {
-            // Step 3: Create initial pond directory structure (this generates actual filesystem operations)
+        // The layout is a second transaction with the same command arguments.
+        ship.write_transaction(&PondUserMetadata::new(txn_meta.args.clone()), async |fs| {
             let data_root = fs.root().await?;
             _ = data_root.create_dir_path("/data").await?;
-
-            // Transaction automatically commits on Ok return
             Ok(())
         })
         .await?;
-
-        ship.control_table
-            // D5.7a: bootstrap data_delta_version=0 record is never pushed.
-            .record_data_committed(&txn_meta, TransactionType::Write, 0, 0, None)
-            .await?;
-
-        ship.control_table
-            .record_completed(&txn_meta, TransactionType::Write, 0)
-            .await?;
-
-        ship.last_write_seq = 1;
-
-        debug!("Pond fully initialized with transaction #1");
         Ok(ship)
     }
 

@@ -40,6 +40,8 @@ absence from every other error and propagates the rest.
 
 The incremental fold also reports a failed parent lookup when ordering changed directories. It skips deleted directories and hashes surviving children before their parents; a missing or cyclic ancestor cannot supply a made-up depth.
 
+**Pond initialization on `jmacd/more_stable3`.** Both initialization APIs and control-table rebuild record the Delta version that wrote the root directory. Version zero creates the empty table. The legacy initializer creates `/data` in its own transaction and now leaves the next write at the same sequence a reopen would use.
+
 **Prevention on `jmacd/more_stable3`.** [TemporaryTable](../crates/provider/src/temporary_table.rs) owns temporary SQL bindings for CLI queries, exports, rollups, status grids, reports, monitors, and HydroVu compaction. Normal cleanup returns catalog errors; early returns and cancelled operations also clean up, logging any removal failure. An already-removed binding is harmless. Registration reports an occupied name instead of first evicting another query's binding.
 
 The required Clippy check rejects direct `SessionContext::deregister_table` calls outside the guard in production code. Other storage and catalog operations are covered by the [review rule](fallback-antipattern-philosophy.md#reviewing-storage-and-catalog-reads), not a blanket lint: check what a discarded `Result` or `.ok()` would hide, and distinguish a missing record from a read failure.

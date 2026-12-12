@@ -138,9 +138,7 @@ pub async fn rebuild_control_table(
     }
 
     // The bootstrap txn is the one created by `pond init` (args
-    // `["pond", "init"]`); `create_pond` records its data_delta_version
-    // as 0 and adds a trailing Completed record.  Identify it so the
-    // reconstruction reproduces that exact shape.
+    // `["pond", "init"]`); it also has a trailing Completed record.
     let bootstrap_seq = txns
         .iter()
         .find(|t| t.meta.user.args == ["pond", "init"])
@@ -206,11 +204,6 @@ pub async fn rebuild_control_table(
     // 5) Replay the reconstructed lifecycle records in txn_seq order.
     let mut last_txn_seq = 0;
     for txn in &txns {
-        let data_delta_version = if txn.meta.txn_seq == bootstrap_seq {
-            0
-        } else {
-            txn.delta_version
-        };
         let include_completed = txn.meta.txn_seq == bootstrap_seq;
         // The spine is stamped only by the local pond's content-changing
         // commits, so look it up only for local txns; foreign txns and
@@ -224,7 +217,7 @@ pub async fn rebuild_control_table(
             .reconstruct_write_txn(
                 &txn.meta,
                 txn.timestamp_micros,
-                data_delta_version,
+                txn.delta_version,
                 include_completed,
                 spine,
             )

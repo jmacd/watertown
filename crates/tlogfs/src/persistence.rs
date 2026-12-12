@@ -447,10 +447,7 @@ impl OpLogPersistence {
     ///
     /// `delta_version` is the actual Delta Lake version at which the
     /// commit landed (derived from the table's latest version and the
-    /// newest-first ordering of history).  Note that `create_pond`
-    /// records the bootstrap txn's `data_delta_version` as `0` even
-    /// though its physical commit is version 1; callers that need to
-    /// reproduce that convention should special-case the bootstrap.
+    /// newest-first ordering of history), including the root initialization.
     ///
     /// Returns an empty vec if no table exists at `path` or it carries
     /// no `pond_txn` commits; a table that exists but cannot be read is

@@ -64,13 +64,19 @@ async fn rebuild_control_recovers_identity_and_history() -> Result<()> {
     let pond_path = temp.path().join("pond");
 
     // 1) Build a pond with several write transactions.
-    let (orig_pond_id, orig_last_seq) = {
+    let (orig_pond_id, orig_last_seq, root_version) = {
         let mut ship = Ship::create_pond(&pond_path, "test-host").await?;
+        let root_version = i64::try_from(
+            ship.data_persistence()
+                .table()
+                .version()
+                .expect("root commit"),
+        )?;
         write_file(&mut ship, "/a.txt", b"alpha", vec!["copy", "a.txt"]).await?;
         write_file(&mut ship, "/b.txt", b"beta", vec!["copy", "b.txt"]).await?;
         let pond_id = ship.control_table().pond_id_uuid();
         let last_seq = ship.last_write_seq();
-        (pond_id, last_seq)
+        (pond_id, last_seq, root_version)
     };
     assert!(
         orig_last_seq >= 3,
@@ -111,6 +117,14 @@ async fn rebuild_control_recovers_identity_and_history() -> Result<()> {
     // 4) Reopen and verify identity, seq, and data all survived.
     let mut ship = Ship::open_pond(&pond_path).await?;
     assert_eq!(ship.control_table().pond_id_uuid(), orig_pond_id);
+    assert_eq!(
+        ship.control_table()
+            .inner()
+            .data_delta_version_at(orig_pond_id, 1)
+            .await?,
+        Some(root_version),
+        "rebuilt genesis must identify the Delta commit that wrote the root"
+    );
     assert_eq!(ship.last_write_seq(), orig_last_seq);
     assert_eq!(
         ship.control_table().get_last_write_sequence().await?,
