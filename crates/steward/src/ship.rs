@@ -1170,12 +1170,9 @@ impl Ship {
     /// and `Remote::maintain` retention can prune the superseded Write
     /// bundles.  This closes the mirror retention-recovery loop end to end.
     ///
-    /// Compaction must not change logical content: the per-partition Merkle
-    /// checksums are snapshotted before and after the Delta optimize and
-    /// asserted identical (a mismatch is a bug and aborts the txn with a
-    /// `Failed` record).  A no-op compaction (nothing to merge) writes a
-    /// `Completed` record only, leaves the committed sequence unchanged, and
-    /// returns `had_data == false`.
+    /// The content root before and after the Delta optimize must match. A no-op
+    /// ends with `Completed` and consumes no sequence. Once the optimize commits
+    /// data, its sequence is consumed even if verification or control recording fails.
     ///
     /// Like `Remote::restart_pond_from_compact`, the bundle built from this
     /// transaction is treated as a full snapshot of the pond at the compacted
@@ -1187,7 +1184,6 @@ impl Ship {
 
         let pond_id = self.control_table.pond_id_uuid();
 
-        // 1. Allocate seq, acquire the write lock, advance, write Begin.
         let txn_seq = self.last_write_seq + 1;
         let meta = PondUserMetadata::new(vec![
             "pond".to_string(),
@@ -1200,17 +1196,56 @@ impl Ship {
         let control_dir = get_control_path(&self.pond_path);
         let _write_lock =
             crate::write_lock::WriteLockGuard::try_acquire_for_write(&control_dir, &txn_meta)?;
-        self.last_write_seq = txn_seq;
-
         self.control_table
             .record_begin(&txn_meta, None, TransactionType::Write)
             .await
             .map_err(|e| StewardError::ControlTable(format!("compact: record begin: {}", e)))?;
 
-        // 2. Pre-compaction content root.  Compaction must be
-        //    content-preserving, so the pond's `root_tree_hash` must be
-        //    byte-identical before and after the optimize (Decision D9, step
-        //    5b: the content root subsumes the retired partition checksums).
+        let outcome = match self.compact_data(pond_id, &txn_meta).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_compact_failed(&txn_meta, started, error.to_string())
+                    .await;
+                return Err(error);
+            }
+        };
+        let duration_ms = ((Utc::now().timestamp_micros() - started) / 1000).max(0);
+        if !outcome.had_data {
+            self.control_table
+                .record_completed(&txn_meta, TransactionType::Write, duration_ms)
+                .await
+                .map_err(|e| {
+                    StewardError::ControlTable(format!("compact: record completed: {e}"))
+                })?;
+            debug!("Compaction no-op at seq={txn_seq} (nothing to merge)");
+            return Ok(outcome);
+        }
+
+        // A content-preserving optimize adds no commit-log leaf. Reconcile
+        // the tile export in case an earlier content-changing commit left it behind.
+        self.control_table
+            .record_compact_committed(&txn_meta, outcome.data_delta_version, duration_ms, None)
+            .await
+            .map_err(|e| StewardError::ControlTable(format!("compact: record committed: {e}")))?;
+        crate::content_tree::materialize_tlog(
+            &self.pond_path,
+            self.data_persistence.table().clone(),
+            pond_id,
+        )
+        .await;
+        info!(
+            "Compaction committed (seq={}, version={}, +{}/-{} files)",
+            txn_seq, outcome.data_delta_version, outcome.files_added, outcome.files_removed
+        );
+        Ok(outcome)
+    }
+
+    async fn compact_data(
+        &mut self,
+        pond_id: uuid::Uuid,
+        txn_meta: &PondTxnMetadata,
+    ) -> Result<CompactOutcome, StewardError> {
+        let txn_seq = txn_meta.txn_seq;
         let phase = PhaseTimer::start("data", "root_before");
         let pre = crate::content_tree::compute_content_tree_for_table(
             self.data_persistence.table().clone(),
@@ -1220,63 +1255,24 @@ impl Ship {
         .map_err(|e| StewardError::ControlTable(format!("compact: pre snapshot: {}", e)))?;
         phase.finish(format_args!("nodes_hashed={}", pre.nodes_hashed));
 
-        // 3. Run the Delta optimize, scoped to our own pond_id partitions.
-        //    Stamp the compaction's txn_seq into the commit's `pond_txn`
-        //    metadata so `OpLogPersistence::open` recovers the right
-        //    `last_txn_seq` on the next pond open (the optimize commit
-        //    becomes the most recent Delta commit).
         let mut commit_meta = txn_meta.clone();
         commit_meta.pond_id = pond_id.to_string();
         let app_metadata = commit_meta.to_delta_metadata();
         let phase = PhaseTimer::start("data", "compact");
-        let stats = match maintenance::compact_pond_partitions(
+        let (new_table, stats) = maintenance::compact_pond_partitions(
             self.data_persistence.table().clone(),
             pond_id,
             app_metadata,
         )
         .await
-        {
-            Ok((new_table, stats)) => {
-                self.data_persistence.set_table(new_table);
-                stats
-            }
-            Err(e) => {
-                // The optimize produced no data Delta commit, so this seq is
-                // not consumed on disk (`OpLogPersistence::last_txn_seq` is
-                // still `txn_seq - 1`, and a reopen would recover `txn_seq - 1`
-                // from the data history).  Roll the in-memory allocator back to
-                // match so it stays in lockstep with `data_persistence`; the
-                // next write will reuse this seq.  The terminal `Failed` record
-                // closes the dangling `Begin`.
-                self.last_write_seq = txn_seq - 1;
-                let reason = format!("optimize failed: {}", e);
-                self.record_compact_failed(&txn_meta, started, reason).await;
-                return Err(StewardError::ControlTable(format!("compact: {}", e)));
-            }
-        };
+        .map_err(|e| StewardError::ControlTable(format!("compact: optimize failed: {e}")))?;
+        self.data_persistence.set_table(new_table);
 
         phase.finish(format_args!(
             "files_added={} files_removed={}",
             stats.files_added, stats.files_removed
         ));
-        // 4. No-op: nothing merged.  Write Completed (terminal for a
-        //    write-no-op) and do not advance the committed sequence.
         if stats.is_noop() {
-            let duration_ms = ((Utc::now().timestamp_micros() - started) / 1000).max(0);
-            self.control_table
-                .record_completed(&txn_meta, TransactionType::Write, duration_ms)
-                .await
-                .map_err(|e| {
-                    StewardError::ControlTable(format!("compact: record completed: {}", e))
-                })?;
-            // A no-op optimize commits no data, so `data_persistence`'s
-            // `last_txn_seq` was never advanced to `txn_seq` and a reopen would
-            // recover `txn_seq - 1` from the data history.  Roll the in-memory
-            // allocator back to match, keeping `last_write_seq` in lockstep with
-            // `data_persistence.last_txn_seq` (otherwise the next read/write
-            // transaction on this Ship would fail the strict +1 sequence check).
-            self.last_write_seq = txn_seq - 1;
-            debug!("Compaction no-op at seq={} (nothing to merge)", txn_seq);
             return Ok(CompactOutcome {
                 txn_seq,
                 had_data: false,
@@ -1286,8 +1282,11 @@ impl Ship {
             });
         }
 
-        // 5. Post-compaction content root + invariant: content must be
-        //    unchanged.
+        // The data commit now carries this sequence. Both allocators must
+        // agree with a reopen before any further fallible bookkeeping.
+        self.last_write_seq = txn_seq;
+        self.data_persistence
+            .sync_last_txn_seq(&pond_id.to_string(), txn_seq);
         let phase = PhaseTimer::start("data", "root_after");
         let post = crate::content_tree::compute_content_tree_for_table(
             self.data_persistence.table().clone(),
@@ -1295,59 +1294,15 @@ impl Ship {
         )
         .await
         .map_err(|e| StewardError::ControlTable(format!("compact: post snapshot: {}", e)))?;
-        if let Err(e) = assert_compaction_invariant(pre.root_tree_hash, post.root_tree_hash) {
-            let reason = format!("{}", e);
-            self.record_compact_failed(&txn_meta, started, reason).await;
-            return Err(e);
-        }
+        assert_compaction_invariant(pre.root_tree_hash, post.root_tree_hash)?;
         phase.finish(format_args!("nodes_hashed={}", post.nodes_hashed));
 
-        // 6. Record DataCommitted(Compact) at the new data Delta version.
-        //    DataCommitted is the terminal record for a data write in the
-        //    watertown control schema (no trailing Completed).
-        let new_version = i64::try_from(self.data_persistence.table().version().unwrap_or(0))
-            .map_err(|_| StewardError::DeltaLake("Delta table version exceeds i64".to_string()))?;
-        // Keep the in-memory persistence allocator in step with the
-        // committed compaction seq (the optimize commit already carries it
-        // on disk via `pond_txn`), so a subsequent read/write in this same
-        // process validates against the right sequence.
-        self.data_persistence
-            .sync_last_txn_seq(&pond_id.to_string(), txn_seq);
-        // Content-graph spine (Decision D9): compaction is content-preserving
-        // (the invariant above asserts `root_tree_hash` is unchanged), so it is
-        // transparent to the content graph and appends NO commit-log leaf --
-        // like `git gc`/repack adding no commits.  Push/pull resolve the tip
-        // from the last content-changing commit, whose root already matches, so
-        // a compaction seq needs no spine of its own.
-        let commit_spine = None;
-        let duration_ms = ((Utc::now().timestamp_micros() - started) / 1000).max(0);
-        // Partition checksums are retired (step 5b); the content invariant
-        // above is the compaction integrity check.
-        self.control_table
-            .record_compact_committed(&txn_meta, new_version, duration_ms, commit_spine)
-            .await
-            .map_err(|e| StewardError::ControlTable(format!("compact: record committed: {}", e)))?;
-
-        // Reconcile the transparency log against the pond-resident commit-log
-        // node.  Compaction added no leaf, so this is a no-op unless a prior
-        // commit's tile export was left lagging.
-        crate::content_tree::materialize_tlog(
-            &self.pond_path,
-            self.data_persistence.table().clone(),
-            pond_id,
-        )
-        .await;
-
-        info!(
-            "Compaction committed (seq={}, version={}, +{}/-{} files)",
-            txn_seq, new_version, stats.files_added, stats.files_removed
-        );
         Ok(CompactOutcome {
             txn_seq,
             had_data: true,
             files_added: stats.files_added,
             files_removed: stats.files_removed,
-            data_delta_version: new_version,
+            data_delta_version: self.data_delta_version()?,
         })
     }
 
@@ -1365,7 +1320,7 @@ impl Ship {
             .record_failed(txn_meta, TransactionType::Write, reason, duration_ms)
             .await
         {
-            warn!("compact: failed to record Failed terminal: {}", e);
+            log::error!("compact: failed to record Failed terminal: {}", e);
         }
     }
 

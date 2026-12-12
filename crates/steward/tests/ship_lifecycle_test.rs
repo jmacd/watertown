@@ -8,6 +8,27 @@ use steward::{PondUserMetadata, Ship};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn failed_compaction_before_optimize_leaves_the_sequence_for_replay() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut ship =
+        Ship::create_pond_for_restoration(tmp.path().join("pond"), Default::default()).await?;
+    let error = ship
+        .compact()
+        .await
+        .expect_err("the empty scaffold has no content root");
+    assert!(
+        error.to_string().contains("no root directory row"),
+        "{error}"
+    );
+    ship.check_recovery_needed().await?;
+    assert_eq!(ship.last_write_seq(), 0);
+    let meta = steward::PondTxnMetadata::new(1, PondUserMetadata::new(vec!["first-bundle".into()]));
+    let tx = ship.begin_transaction_replay(&meta).await?;
+    let _ = tx.abort("end fixture").await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn initialized_layout_can_be_used_without_reopening() -> Result<()> {
     let tmp = tempdir()?;
     let path = tmp.path().join("pond");
