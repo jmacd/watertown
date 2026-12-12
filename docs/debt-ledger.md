@@ -23,8 +23,9 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Error reporting (§1).** A failed query releases its temporary SQL name or reports a cleanup error. Post-commit factory discovery reports invalid entries even when none can run. |
 | On `jmacd/more_stable3` | **Module splits (§6).** All seven baseline modules are split by responsibility. The stored formats and public APIs are unchanged. |
-| Open | Deployment-script coverage in caspar.water (§7). |
-| Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
+| On caspar.water `jmacd/more_stable2` | **Deployment-script coverage (§7).** CI now exercises the monitor and container wrappers, measurement failures, package updates, and stale-unit cleanup. Production status sync was already covered. The runtime scripts are unchanged. |
+| Open | Staging and production scripts still share one deployment path (§7). A separate promotion gate needs a rollout decision. |
+| Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). |
 
 ## 1. Errors that become ordinary results
 
@@ -143,7 +144,13 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
   for both, and any watershop apply pushes all of `config/`, so a script change
   reaches production with its first deploy. Images already promote separately
   (`prod-<arch>`); scripts have no equivalent gate.
-- **Scripts without a CI step.** `run-monitor.sh`, `pond.sh`, `measure-pond.sh`,
-  `update-selfmon.sh`, `cleanup-stale-pond-units.sh` and `sync-prod-status.sh`
-  run in production with no `test-*.py` step in
-  `caspar.water:.github/workflows/ci.yml`.
+
+**Script coverage on caspar.water `jmacd/more_stable2`.** The [deployment CI job](https://github.com/jmacd/caspar.water/blob/9b9a340/.github/workflows/ci.yml) passed on [the branch run](https://github.com/jmacd/caspar.water/actions/runs/48998851642). It runs the scripts against temporary instance directories. The measurement and updater fixtures use a network-isolated container so `/usr/bin/pond` and package installation on the host are untouched.
+
+| Script | What CI checks |
+|---|---|
+| `run-monitor.sh`, `pond.sh` | [Runtime fixture](https://github.com/jmacd/caspar.water/blob/9b9a340/config/scripts/test-pond-runtime.py): native and container monitors run read-only; staging and production choose their respective image tags; arguments and mount paths survive spaces. |
+| `measure-pond.sh` | [Measurement fixture](https://github.com/jmacd/caspar.water/blob/9b9a340/config/scripts/test-measure-pond.py): an absent pond emits a baseline; an existing volume reports the packaged CLI's commit sequence. Failed list or log probes preserve the previous samples. A failed limiter probe leaves the performance row already written. |
+| `update-selfmon.sh` | [Updater fixture](https://github.com/jmacd/caspar.water/blob/9b9a340/config/scripts/test-selfmon-update.py): only a strictly newer Debian version is selected for installation; registry and install failures warn without failing the timer. |
+| `cleanup-stale-pond-units.sh` | [Unit cleanup fixture](https://github.com/jmacd/caspar.water/blob/9b9a340/config/scripts/test-unit-cleanup.py): retired instances are disabled and removed; configured instances in both tiers, templates, and unrelated units remain. |
+| `sync-prod-status.sh` | Already on `main` in the [site publication fixture](https://github.com/jmacd/caspar.water/blob/57ec4a4/config/scripts/test-run-site.py): fresh public reports replace the old ones, missing reports disappear, and private files stay local. |
