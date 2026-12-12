@@ -146,7 +146,7 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
     let CapsuleNode::Physical {
         payload_kind,
         schema_fingerprint,
-        objects,
+        objects: prior_table_objects,
         leaves,
         ..
     } = &table_series.node
@@ -155,7 +155,7 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
     };
     assert_eq!(*payload_kind, CapsulePayloadKind::Table);
     assert!(schema_fingerprint.is_some());
-    assert_eq!(objects.len(), 2);
+    assert_eq!(prior_table_objects.len(), 2);
     assert_eq!(leaves.len(), 2);
     assert_eq!(leaves[0].logical_count, 1);
     assert_eq!(leaves[1].logical_count, 1);
@@ -187,6 +187,15 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
     ship.write_transaction(&meta("incremental"), async move |transaction| {
         let root = transaction.root().await?;
         let _ = create_file_path(&root, "/data/new.txt", b"new").await?;
+        // Two new leaves share a schema that differs from the inherited leaves.
+        for timestamp in [300, 400] {
+            let batch = table_batch(timestamp, "")
+                .project(&[0])
+                .expect("timestamp-only batch");
+            let _ = root
+                .write_series_from_batch("/data/table.series", &batch, Some("timestamp"))
+                .await?;
+        }
         Ok(())
     })
     .await
@@ -194,6 +203,34 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
     let incremental = build_recovery_capsule_incremental(&ship, &capsule.manifest)
         .await
         .expect("incremental capsule");
+    let full = build_recovery_capsule(&ship)
+        .await
+        .expect("full capsule at the same tip");
+    assert_eq!(incremental.manifest, full.manifest);
+    assert!(
+        prior_table_objects.iter().all(|object| !incremental
+            .payloads
+            .path(object.hash)
+            .try_exists()
+            .expect("inspect staged payload")),
+        "the old table leaves must actually be reused"
+    );
+    assert!(
+        matches!(
+            &incremental
+                .manifest
+                .entries
+                .iter()
+                .find(|entry| entry.path == table_series.path)
+                .expect("updated table series")
+                .node,
+            CapsuleNode::Physical {
+                schema_fingerprint: None,
+                ..
+            }
+        ),
+        "the combined table has mixed schemas"
+    );
     assert!(
         incremental.reused_payload_count() > 0,
         "unchanged source versions should inherit prior payloads"
@@ -220,7 +257,7 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
         .expect("explicit incremental prototype publication");
     let verified = verify_capsule_directory(&remote_path).expect("verify incremental capsule");
     assert_eq!(verified.entries, 7);
-    assert_eq!(verified.logical_count, 21 + 256 * 1024);
+    assert_eq!(verified.logical_count, 23 + 256 * 1024);
 }
 
 #[tokio::test]

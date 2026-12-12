@@ -22,9 +22,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Catalog cleanup (§1).** A failed query releases its temporary SQL name. If removal fails, the error names the table; a later operation cannot quietly mistake that failure for successful cleanup. |
-| On `jmacd/more_stable3` | **TLogFS persistence split (§6).** Metadata reads, series-collapse reporting, and Delta commits each have their own module. Reads select the same records, and writes publish the same Delta actions. |
-| On `jmacd/more_stable3` | **Remote storage split (§6).** Routine replication (objects, receipts, and packs) is separate from publishing and retaining recovery capsules. Existing remotes keep the same keys and recovery files. |
-| Open | The remaining large modules (§6) and deployment-script coverage (§7). |
+| On `jmacd/more_stable3` | **Module splits (§6).** TLogFS persistence, sync-store remote storage, and steward's local capsule builder now separate their read, write, and recovery responsibilities. The stored formats and public APIs are unchanged. |
+| Open | Four steward modules (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -101,12 +100,14 @@ follows a contract the module owns (commit, collapse, metadata queries in
 - [Series collapse](../crates/tlogfs/src/persistence/collapse.rs) owns the read-only survey, the production refusal to rewrite logical leaves, and the test-only merged-row fixture.
 - [Transaction commit](../crates/tlogfs/src/persistence/commit.rs) flushes modified directories, publishes pending rows and external Parquet files together, and uses the snapshot and version Delta actually committed. These moves change neither the stored format nor the public API.
 
-**Sync-store on `jmacd/more_stable3`:** `content_remote.rs` went from 4,263 to 714 lines. It still owns the public `ContentRemote` API, the shared remote key layout, and the Delta publication step that makes a push visible. The five remaining modules in the baseline table are in steward.
+**Sync-store on `jmacd/more_stable3`:** `content_remote.rs` went from 4,263 to 714 lines. It still owns the public `ContentRemote` API, the shared remote key layout, and the Delta publication step that makes a push visible.
 
 - [Objects and receipts](../crates/sync-store/src/content_remote/objects.rs) own verified uploads, retries, and reads. [Pack publication](../crates/sync-store/src/content_remote/packs.rs) checks payloads before publishing the index and keeps incremental and whole-series lookups distinct.
 - [Capsule publication](../crates/sync-store/src/content_remote/recovery.rs) writes payloads and recovery files before making a generation current. [Garbage collection](../crates/sync-store/src/content_remote/recovery/gc.rs) rechecks the reviewed plan under the publication lock before deleting anything. [Bootstrap installation](../crates/sync-store/src/content_remote/recovery/bootstrap.rs) verifies the discoverable script against its immutable copy.
 
-**Steward capsule builder on `jmacd/more_stable3`:** [payload staging](../crates/steward/src/capsule/payloads.rs) owns the temporary files used to build a capsule. It deduplicates payloads by hash and verifies streamed external bytes before publishing the staged filename. Manifest assembly uses the staged descriptors without managing their on-disk files.
+**Steward capsule builder on `jmacd/more_stable3`:** the [builder](../crates/steward/src/capsule.rs) assembles the manifest; [payload staging](../crates/steward/src/capsule/payloads.rs) owns the temporary files and verifies streamed bytes. [Physical nodes](../crates/steward/src/capsule/physical.rs) select ordered versions and match reusable leaves; [leaf hashing](../crates/steward/src/capsule/physical/leaves.rs) handles file bytes and Parquet rows. Full and incremental builds use the same rule: a table gets a common schema fingerprint only when all its schemas agree, including those from inherited leaves.
+
+The four remaining baseline modules are `content_pull.rs`, `content_tree.rs`, `ship.rs`, and `guard.rs`, all in steward.
 
 ## 7. caspar.water deployment
 
