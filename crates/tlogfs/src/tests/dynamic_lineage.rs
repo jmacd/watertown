@@ -983,87 +983,89 @@ async fn pump_state_manifest_bounds_incremental_daily_usage() {
     );
 }
 
+async fn create_projected_daily_rollup(persistence: &mut OpLogPersistence) -> tinyfs::NodeID {
+    let tx = persistence.begin_test().await.unwrap();
+    let root = tx.root().await.unwrap();
+    _ = root.create_dir_path("/sources").await.unwrap();
+    _ = root.create_dir_path("/usage").await.unwrap();
+    _ = root
+        .create_series_from_batch(
+            "/sources/a.series",
+            &source_samples(&[
+                (3_600_000_000, 10.0),
+                (25 * 3_600_000_000, 11.0),
+                (49 * 3_600_000_000, 12.0),
+            ]),
+            Some("timestamp"),
+        )
+        .await
+        .unwrap();
+
+    let rate = SqlDerivedConfig {
+        patterns: HashMap::from([(
+            "state".to_owned(),
+            provider::Url::parse("series:///sources/a.series").unwrap(),
+        )]),
+        query: Some(
+            "SELECT timestamp, value AS usage_gpm, \
+                 CAST(1 AS BIGINT) AS pump_minutes FROM state"
+                .to_owned(),
+        ),
+        locality: SqlDerivedLocality::TimestampLocal {
+            event_time: "timestamp".to_owned(),
+            input_event_time: None,
+        },
+        transforms: None,
+        pattern_transforms: None,
+        scope_prefixes: None,
+        provider_wrapper: None,
+    };
+    _ = root
+        .create_dynamic_path(
+            "/usage/rate",
+            tinyfs::EntryType::FileDynamic,
+            "sql-derived-series",
+            yaml(&rate),
+        )
+        .await
+        .unwrap();
+
+    let daily = TemporalReduceSeriesConfig {
+        in_pattern: provider::Url::parse("series:///usage/rate").unwrap(),
+        time_column: "timestamp".to_owned(),
+        group_by: Vec::new(),
+        resolution: "1d".to_owned(),
+        aggregations: vec![AggregationConfig {
+            agg_type: AggregationType::Sum,
+            columns: Some(vec!["usage_gpm".to_owned(), "pump_minutes".to_owned()]),
+        }],
+        output_aliases: Some(HashMap::from([
+            ("usage_gpm.sum".to_owned(), "gallons".to_owned()),
+            ("pump_minutes.sum".to_owned(), "pump_minutes".to_owned()),
+        ])),
+        transforms: None,
+        allowed_lateness: Some("1h".to_owned()),
+        seal_target_bytes: Some(0),
+        max_live_segments: None,
+    };
+    let node = root
+        .create_dynamic_path(
+            "/usage/daily",
+            tinyfs::EntryType::FileDynamic,
+            "temporal-reduce-series",
+            yaml(&daily),
+        )
+        .await
+        .unwrap();
+    tx.commit_test().await.unwrap();
+    node.id().part_id().to_node_id()
+}
+
 #[tokio::test]
 async fn direct_reduction_reuses_and_repairs_timestamp_local_dynamic_source() {
     let store_path = test_dir();
     let mut persistence = OpLogPersistence::create_test(&store_path).await.unwrap();
-
-    {
-        let tx = persistence.begin_test().await.unwrap();
-        let root = tx.root().await.unwrap();
-        _ = root.create_dir_path("/sources").await.unwrap();
-        _ = root.create_dir_path("/usage").await.unwrap();
-        _ = root
-            .create_series_from_batch(
-                "/sources/a.series",
-                &source_samples(&[
-                    (3_600_000_000, 10.0),
-                    (25 * 3_600_000_000, 11.0),
-                    (49 * 3_600_000_000, 12.0),
-                ]),
-                Some("timestamp"),
-            )
-            .await
-            .unwrap();
-
-        let rate = SqlDerivedConfig {
-            patterns: HashMap::from([(
-                "state".to_owned(),
-                provider::Url::parse("series:///sources/a.series").unwrap(),
-            )]),
-            query: Some(
-                "SELECT timestamp, value AS usage_gpm, \
-                 CAST(1 AS BIGINT) AS pump_minutes FROM state"
-                    .to_owned(),
-            ),
-            locality: SqlDerivedLocality::TimestampLocal {
-                event_time: "timestamp".to_owned(),
-                input_event_time: None,
-            },
-            transforms: None,
-            pattern_transforms: None,
-            scope_prefixes: None,
-            provider_wrapper: None,
-        };
-        _ = root
-            .create_dynamic_path(
-                "/usage/rate",
-                tinyfs::EntryType::FileDynamic,
-                "sql-derived-series",
-                yaml(&rate),
-            )
-            .await
-            .unwrap();
-
-        let daily = TemporalReduceSeriesConfig {
-            in_pattern: provider::Url::parse("series:///usage/rate").unwrap(),
-            time_column: "timestamp".to_owned(),
-            group_by: Vec::new(),
-            resolution: "1d".to_owned(),
-            aggregations: vec![AggregationConfig {
-                agg_type: AggregationType::Sum,
-                columns: Some(vec!["usage_gpm".to_owned(), "pump_minutes".to_owned()]),
-            }],
-            output_aliases: Some(HashMap::from([
-                ("usage_gpm.sum".to_owned(), "gallons".to_owned()),
-                ("pump_minutes.sum".to_owned(), "pump_minutes".to_owned()),
-            ])),
-            transforms: None,
-            allowed_lateness: Some("1h".to_owned()),
-            seal_target_bytes: Some(0),
-            max_live_segments: None,
-        };
-        _ = root
-            .create_dynamic_path(
-                "/usage/daily",
-                tinyfs::EntryType::FileDynamic,
-                "temporal-reduce-series",
-                yaml(&daily),
-            )
-            .await
-            .unwrap();
-        tx.commit_test().await.unwrap();
-    }
+    let _ = create_projected_daily_rollup(&mut persistence).await;
 
     let (cold_rows, cold_metrics) = query_direct_reduced(&mut persistence).await;
     assert_eq!(cold_rows, vec![(10.0, 1), (11.0, 1), (12.0, 1)]);
@@ -1161,6 +1163,152 @@ async fn direct_reduction_reuses_and_repairs_timestamp_local_dynamic_source() {
         "bounded direct-reduction output must exclude retained daily history"
     );
     tx.commit_test().await.unwrap();
+}
+
+// Reuse the cold read's real Parquet payloads and pond-specific source identities.
+// The keys and markers below are from 5b187cb0 for create_projected_daily_rollup.
+fn seed_released_daily_cache(cache: &Path, site: &tinyfs::NodeID) -> PathBuf {
+    use provider::partial_aggregate_cache::{SEALED_FORMAT, cfg_hash, merged_dir};
+    const CANONICAL: &str = "src=file+series:///usage/rate;finest=86400s;ts=timestamp;\
+        agg=SUM:usage_gpm,pump_minutes,;alias=pump_minutes.sum:pump_minutes;alias=usage_gpm.sum:gallons;";
+    const RELEASED_RECIPE: &str =
+        "temporal-reduce@23e191b9d37c19d823ac083171b5c880dc6f95aced1fe7ee014d1d7ab71db6d1";
+    let current = merged_dir(cache, &cfg_hash(CANONICAL), site);
+    let legacy = cache.join(format!("merged_ef316b262eda746e_{site}"));
+    let cold_cache = cache.with_file_name("cold-cache");
+    std::fs::rename(cache, &cold_cache).unwrap();
+    std::fs::create_dir(cache).unwrap();
+    std::fs::rename(cold_cache.join(current.file_name().unwrap()), &legacy).unwrap();
+    let manifest = legacy.join("res86400/manifest.json");
+    let as_released = |path: &Path| {
+        let json = std::fs::read_to_string(path).unwrap();
+        assert!(
+            json.contains(SEALED_FORMAT),
+            "expected a recipe marker in {path:?}"
+        );
+        json.replace(SEALED_FORMAT, RELEASED_RECIPE)
+    };
+    std::fs::write(&manifest, as_released(&manifest)).unwrap();
+    for (dir, old_key) in [
+        (
+            "temporal-reduce-lineage-schema",
+            "63610ce34094ab8a92f5a8b8f7d440b6e9d4850ea3e3c24e621d9b90a94f232f",
+        ),
+        (
+            "temporal-reduce-source-schema",
+            "7b2c005b60b7b2ed63c6d66a6b6914534fbfd38944b2f4bdcf89e1abb7b8b41e",
+        ),
+    ] {
+        let mut records = std::fs::read_dir(cold_cache.join(dir)).unwrap();
+        let source = records
+            .next()
+            .expect("one schema record for the projected source")
+            .unwrap()
+            .path();
+        assert!(records.next().is_none());
+        std::fs::create_dir(cache.join(dir)).unwrap();
+        std::fs::write(
+            cache.join(dir).join(format!("{old_key}.json")),
+            as_released(&source),
+        )
+        .unwrap();
+    }
+    assert!(!current.exists());
+    current
+}
+
+#[tokio::test]
+async fn sql_rollup_rebuilds_released_cache_once_across_reopens() {
+    async fn read_daily(path: &Path, pond_id: &str) -> (RecordBatch, u64) {
+        let mut store = OpLogPersistence::open(path, pond_id.to_owned())
+            .await
+            .unwrap();
+        let meta = crate::PondTxnMetadata::new(
+            store.last_txn_seq(),
+            crate::PondUserMetadata::new(vec!["read-rollup".into()]),
+        );
+        let tx = store.begin_read(&meta).await.unwrap();
+        let ctx = tx.state().unwrap().as_provider_context();
+        let batch = provider::testing::warm_series_rows(&ctx, "series:///usage/daily").await;
+        let executions = ctx.plan_visibility_metrics().dynamic_source_executions;
+        let _ = tx.commit().await.unwrap();
+        (batch, executions)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let cache = tmp.path().join("cache");
+    let mut store = OpLogPersistence::create_test(data.to_str().unwrap())
+        .await
+        .unwrap();
+    let pond_id = store.pond_id().to_owned();
+    let site = create_projected_daily_rollup(&mut store).await;
+    drop(store);
+
+    let (reference, cold_executions) = read_daily(&data, &pond_id).await;
+    assert_eq!(
+        cold_executions, 1,
+        "cold reference must aggregate the SQL source"
+    );
+    assert_eq!(reference.num_rows(), 3);
+
+    let current = seed_released_daily_cache(&cache, &site);
+    let before_upgrade = cache_snapshot(&cache);
+    let (upgraded, executions) = read_daily(&data, &pond_id).await;
+    assert_eq!(
+        executions, 1,
+        "first read after upgrade must rebuild from source"
+    );
+    assert_eq!(
+        upgraded, reference,
+        "upgraded schema, timestamps, and values"
+    );
+    let rebuilt = cache_snapshot(&cache);
+    for (path, bytes) in &before_upgrade {
+        assert_eq!(
+            rebuilt.get(path),
+            Some(bytes),
+            "released artifact {path:?} changed"
+        );
+    }
+    let res_dir = current.join("res86400");
+    let manifest = provider::partial_aggregate_cache::read_segment_manifest(&res_dir)
+        .unwrap()
+        .expect("rebuilt manifest under the new key");
+    assert_eq!(
+        manifest.format,
+        provider::partial_aggregate_cache::SEALED_FORMAT
+    );
+    assert!(
+        !manifest.segments.is_empty(),
+        "fixture must produce sealed segments"
+    );
+
+    let segment_mtimes = || {
+        manifest
+            .segments
+            .iter()
+            .map(|s| {
+                std::fs::metadata(res_dir.join(&s.name))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_reopen = segment_mtimes();
+    let (warm, executions) = read_daily(&data, &pond_id).await;
+    assert_eq!(warm, reference);
+    assert_eq!(
+        executions, 0,
+        "a reopened pond must reuse the rebuilt segments"
+    );
+    assert_eq!(cache_snapshot(&cache), rebuilt);
+    assert_eq!(
+        segment_mtimes(),
+        before_reopen,
+        "sealed files must not be rewritten"
+    );
 }
 
 #[tokio::test]
