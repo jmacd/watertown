@@ -147,14 +147,37 @@ async fn differing_content_yields_differing_root() {
     assert_ne!(ra.root_tree_hash, rb.root_tree_hash);
 }
 
-/// A rich mix of mutation kinds (create, nested dir, overwrite, rename,
-/// delete) exercised in sequence.  Every write transaction runs the
-/// `StewardTransactionGuard` debug oracle, which asserts the *incremental*
-/// roots (`root_tree_hash` and persistent `manifest_root`) are byte-identical
-/// to a full fold of the same live state. Reaching the end without a panic
-/// proves incremental-vs-rebuild equivalence across these mutation kinds.
+/// Compare each recorded commit against a fresh full fold, independently of POND_VERIFY_FOLD.
 #[tokio::test]
 async fn incremental_roots_match_full_fold_over_diverse_mutations() {
+    async fn assert_roots(ship: &Ship) {
+        let seq = ship.last_write_seq();
+        let encoded = ship
+            .control_table()
+            .commit_object_at(seq)
+            .await
+            .unwrap()
+            .expect("committed spine");
+        let commit = sync_store::content::Commit::decode(&hex::decode(encoded).unwrap()).unwrap();
+        let full = steward::materialize_content_objects(ship)
+            .await
+            .expect("full fold");
+        let root = full
+            .manifest_records
+            .iter()
+            .find(|r| r.node_id() == tinyfs::ROOT_UUID)
+            .expect("root record");
+        assert_eq!(
+            commit.root_tree_hash, root.entry.child_hash,
+            "tree at seq {seq}"
+        );
+        assert_eq!(
+            Some(commit.manifest_root),
+            full.manifest_root,
+            "manifest at seq {seq}"
+        );
+    }
+
     let tmp = tempdir().expect("tempdir");
     let mut ship = Ship::create_pond(tmp.path().join("pond"), "phase6-equiv")
         .await
@@ -162,8 +185,11 @@ async fn incremental_roots_match_full_fold_over_diverse_mutations() {
 
     // Create files at the root and in a nested directory.
     write_file(&mut ship, "/a.txt", b"alpha").await;
+    assert_roots(&ship).await;
     mkdir_and_file(&mut ship, "/sub", "/sub/b.txt", b"beta").await;
+    assert_roots(&ship).await;
     mkdir_and_file(&mut ship, "/sub/deep", "/sub/deep/c.txt", b"gamma").await;
+    assert_roots(&ship).await;
 
     // Overwrite an existing file (new version of the same node).
     ship.write_transaction(&meta("overwrite"), async move |fs| {
@@ -182,6 +208,7 @@ async fn incremental_roots_match_full_fold_over_diverse_mutations() {
     })
     .await
     .expect("overwrite transaction");
+    assert_roots(&ship).await;
 
     // Rename a file within its directory.
     ship.write_transaction(&meta("rename"), async move |fs| {
@@ -192,6 +219,7 @@ async fn incremental_roots_match_full_fold_over_diverse_mutations() {
     })
     .await
     .expect("rename transaction");
+    assert_roots(&ship).await;
 
     // Delete a file.
     ship.write_transaction(&meta("delete"), async move |fs| {
@@ -203,15 +231,5 @@ async fn incremental_roots_match_full_fold_over_diverse_mutations() {
     .await
     .expect("delete transaction");
 
-    // The pond still folds to a stable, non-trivial content tree.
-    let r1 = steward::compute_content_tree(&ship).await.expect("fold 1");
-    let r2 = steward::compute_content_tree(&ship).await.expect("fold 2");
-    assert_eq!(
-        r1.root_tree_hash, r2.root_tree_hash,
-        "root tree hash must be deterministic after diverse mutations"
-    );
-    assert!(
-        r1.nodes_hashed >= 2,
-        "root plus /sub survive the delete of /sub/deep/c.txt"
-    );
+    assert_roots(&ship).await;
 }

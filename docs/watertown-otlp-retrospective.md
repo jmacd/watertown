@@ -197,7 +197,7 @@ session. The three exceptions are schema-only validation and test helpers:
 
 Most repair steps change `temporal_reduce/mod.rs`; at this size each diff is hard to review and each conflict hard to resolve. **Resolved by:** Step 0c (tests move out) and Step 6 (production split).
 
-The [debt ledger, §6](debt-ledger.md#6-modules-too-large-to-change-safely) tracks the later splits, including how `content_pull.rs` now separates fetching remote data, planning destination changes, and writing them.
+The [debt ledger, §6](debt-ledger.md#6-modules-too-large-to-change-safely) tracks the later storage splits. It also names the fixture that compares each incrementally committed tree and manifest root against a fresh calculation from the pond's rows.
 
 ### D10. Comments that keep copies in step
 

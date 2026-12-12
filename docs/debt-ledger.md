@@ -22,8 +22,8 @@ All numbered repairs from the [station ingest retrospective](watertown-otlp-retr
 | On `jmacd/more_stable3` | **Storage compatibility (§3).** Fixtures pin the local records that identify the last push or pull and the remote paths used to find published data. Existing ponds and remotes need no migration. |
 | On `jmacd/more_stable3` | **Derived rollup coverage (§4).** The temporal-reduce recipe now covers the columns a SQL source produces and which inputs they came from. Its new recipe version invalidates the old derived caches once; query results and stored source data are unchanged. |
 | On `jmacd/more_stable3` | **Error reporting (§1).** A failed query releases its temporary SQL name or reports a cleanup error. Post-commit factory discovery reports invalid entries even when none can run. |
-| On `jmacd/more_stable3` | **Module splits (§6).** Five modules have been split by responsibility: TLogFS persistence, sync-store remote storage, and steward's capsule builder, transaction guard, and content pull. The stored formats and public APIs are unchanged. |
-| Open | Two steward modules (§6) and deployment-script coverage (§7). |
+| On `jmacd/more_stable3` | **Module splits (§6).** Six of seven are done: TLogFS persistence, sync-store remote storage, and steward's capsule builder, transaction guard, content pull, and content tree. The stored formats and public APIs are unchanged. |
+| Open | Steward's `ship.rs` (§6) and deployment-script coverage (§7). |
 | Waiting | Retiring old storage formats depends on their migrations (§5). Removing status copies and the duplicate monitor-state rule depends on the cloud deployment (§7). Staging and production scripts still share one deployment path. |
 
 ## 1. Errors that become ordinary results
@@ -39,8 +39,6 @@ absence from every other error and propagates the rest.
 **Content-tree follow-up on `jmacd/more_stable3`.** A malformed stored blob hash now fails the fold with the node and field name. Previously the answer could depend on whether the scan included payload bytes. Older rows with no stored hash still use their inline bytes.
 
 The incremental fold also reports a failed parent lookup when ordering changed directories. It skips deleted directories and hashes surviving children before their parents; a missing or cyclic ancestor cannot supply a made-up depth.
-
-An incremental commit now takes a series' type from its stored row, just as a full fold uses its directory entry. Guessing from the presence of a schema fingerprint could turn an empty table series into a file series. Until a series has its first logical leaf, both folds use the latest empty version's timestamp. The fix applies to newly computed commits; it does not rewrite published history.
 
 **Prevention on `jmacd/more_stable3`.** [TemporaryTable](../crates/provider/src/temporary_table.rs) owns temporary SQL bindings for CLI queries, exports, rollups, status grids, reports, monitors, and HydroVu compaction. Normal cleanup returns catalog errors; early returns and cancelled operations also clean up, logging any removal failure. An already-removed binding is harmless. Registration reports an occupied name instead of first evicting another query's binding.
 
@@ -122,7 +120,12 @@ follows a contract the module owns (commit, collapse, metadata queries in
 - The [destination planner](../crates/steward/src/content_pull/plan.rs) decides which nodes to create, rename, delete, or append before opening a write transaction. Mirrors and foreign imports share this rule. [Destination reads](../crates/steward/src/content_pull/plan/target.rs) use a full inventory for clones and point lookups for incremental pulls.
 - The [apply step](../crates/steward/src/content_pull/apply.rs) requests just the pack spans that overlap the missing series leaves. The [file](../crates/steward/src/content_pull/apply/file_series.rs) and [table](../crates/steward/src/content_pull/apply/table_series.rs) writers use that same selection and verify each reconstructed leaf before writing. The [pull fixtures](../crates/steward/tests/content_pull_test.rs) cover both paths; the [cost fixtures](../crates/steward/tests/publication_cost_test.rs) check how much a pull reads.
 
-The two remaining baseline modules are `content_tree.rs` and `ship.rs`, both in steward.
+**Steward content tree on `jmacd/more_stable3`:** the [full fold](../crates/steward/src/content_tree.rs) rebuilds the two content roots from live rows. The [incremental updater](../crates/steward/src/content_tree/incremental.rs) reads the changed records and their ancestors instead. Both exclude foreign mounts and reserved nodes. The [comparison fixture](../crates/steward/tests/content_tree_test.rs) checks the stored tree and manifest roots against a fresh fold after creates, an overwrite, a rename, and a deletion.
+
+- [Series manifests and pack indexes](../crates/steward/src/content_tree/series.rs) use the declared file or table type. Previously a new table series without a leaf schema could be hashed as a file series. Until the first logical leaf, both folds use the latest empty version's timestamp. These corrections apply to newly computed commits; published history is unchanged.
+- [Pack maintenance](../crates/steward/src/content_tree/series/rows.rs) reads metadata separately from selected payloads. The [commit-log reader](../crates/steward/src/content_tree/commit_log.rs) reads the reserved index pointer, reconstructs commit spines, and exports only the tiles missing from the checkpoint.
+
+The remaining baseline module is steward's `ship.rs`.
 
 ## 7. caspar.water deployment
 
