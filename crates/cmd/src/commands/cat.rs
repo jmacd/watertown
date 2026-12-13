@@ -342,7 +342,7 @@ async fn cat_impl(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
 
-    let _ = ctx.register_table("source", unified_table_provider)?;
+    let source = provider::TemporaryTable::register(&ctx, "source", unified_table_provider)?;
 
     let effective_sql_query = sql_query.unwrap_or("SELECT * FROM source");
     debug!("Executing SQL query: {}", effective_sql_query);
@@ -360,7 +360,7 @@ async fn cat_impl(
     // Deregister "source" now that the execution plan holds its own
     // Arc to the table provider -- prevents stale bindings from
     // leaking into later queries within the same session
-    let _ = ctx.deregister_table("source");
+    source.finish()?;
 
     // Use consolidated output handler
     // If we reach here, content is queryable (non-queryable returned early above)
@@ -456,7 +456,7 @@ async fn explain_impl(
         println!("  {:30} {}", field.name(), field.data_type());
     }
 
-    let _ = ctx.register_table("source", unified_table_provider)?;
+    let source = provider::TemporaryTable::register(&ctx, "source", unified_table_provider)?;
 
     let effective_sql = sql_query.unwrap_or("SELECT * FROM source");
     println!("\nSQL:    {}", effective_sql);
@@ -473,7 +473,7 @@ async fn explain_impl(
         println!("  {:30} {}", field.name(), field.data_type());
     }
 
-    let _ = ctx.deregister_table("source");
+    source.finish()?;
 
     Ok(())
 }

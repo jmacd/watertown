@@ -10,9 +10,9 @@ The station used to stop ingesting when a device sent a valid message with no me
 |---|---|
 | Compare cached results with a fresh read of the original bytes. Use the same query settings in both paths and report malformed metadata. | Steps 0–2 are on `main`; see [jmacd/watertown#234](https://github.com/jmacd/watertown/pull/234). |
 | Let the format decide which records contribute rows, identify individual records even when version numbers repeat, and tie derived cache keys to the reader's output. | Steps 3–5 are on `main`: [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235) and [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236). |
-| Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237) carries Step 6, the last numbered repair. |
+| Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | Step 6 merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237). All numbered repairs are now on `main`. |
 
-The sections below explain the incident and the decisions made at the time. For follow-up work, including how site exports and monitors select files, start at the [debt ledger](debt-ledger.md#where-we-stand).
+The sections below explain the incident and the decisions made at the time. The [debt ledger](debt-ledger.md#where-we-stand) tracks follow-up work separately: all seven [storage and transaction module splits](debt-ledger.md#6-modules-too-large-to-change-safely) are complete on Watertown's `jmacd/more_stable3`, and [deployment-script coverage](debt-ledger.md#7-casparwater-deployment) is on caspar.water's `jmacd/more_stable2`. Those changes have separate merge and deployment decisions.
 
 ## Summary
 
@@ -197,6 +197,8 @@ session. The three exceptions are schema-only validation and test helpers:
 
 Most repair steps change `temporal_reduce/mod.rs`; at this size each diff is hard to review and each conflict hard to resolve. **Resolved by:** Step 0c (tests move out) and Step 6 (production split).
 
+The [debt ledger, §6](debt-ledger.md#6-modules-too-large-to-change-safely) tracks the later storage splits. It also names the fixture that compares each incrementally committed tree and manifest root against a fresh calculation from the pond's rows.
+
 ### D10. Comments that keep copies in step
 
 These comments mark seams where two code paths must agree. Each repair step deletes the comments its seam no longer needs.
@@ -307,7 +309,7 @@ Resolve once per site and transaction: the contributing records, the decision fo
 
 The exact-source error names `temporal-reduce` as the glob-capable alternative; alternatively, one factory accepts both forms. Split the production code of `temporal_reduce/mod.rs` along the plan's seams: configuration and membership, plan, SQL generation, directories, and factory registration. **Done when:** the error names the alternative and each new module holds one of those responsibilities.
 
-**Implemented in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237).** `temporal-reduce-series` directs wildcard inputs to `temporal-reduce`. In the [factory directory](../crates/provider/src/factory/temporal_reduce/), `mod.rs` registers both factories; `config.rs` validates configuration, `membership.rs` resolves sources and their schemas, `plan.rs` builds query providers, `rollup.rs` maintains the incremental segments, `sql.rs` constructs aggregate expressions, and `directory.rs` exposes sites and resolutions. The split preserves the existing query and cache behavior.
+**Merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237).** `temporal-reduce-series` directs wildcard inputs to `temporal-reduce`. In the [factory directory](../crates/provider/src/factory/temporal_reduce/), `mod.rs` registers both factories; `config.rs` validates configuration, `membership.rs` resolves sources and their schemas, `plan.rs` builds query providers, `rollup.rs` maintains the incremental segments, `sql.rs` constructs aggregate expressions, and `directory.rs` exposes sites and resolutions. The split preserves the existing query and cache behavior.
 
 ## Process changes
 

@@ -417,11 +417,7 @@ pub async fn export_table_provider_to_parquet(
             .expect("ok")
             .as_nanos()
     );
-    _ = ctx
-        .register_table(
-            datafusion::common::TableReference::bare(unique_table_name.as_str()),
-            table_provider,
-        )
+    let registration = crate::TemporaryTable::register(ctx, &unique_table_name, table_provider)
         .map_err(|e| anyhow::anyhow!("Failed to register table: {}", e))?;
 
     if !can_reuse {
@@ -439,9 +435,7 @@ pub async fn export_table_provider_to_parquet(
         )
         .await?;
 
-        _ = ctx.deregister_table(datafusion::common::TableReference::bare(
-            unique_table_name.as_str(),
-        ));
+        registration.finish()?;
         write_series_manifest(&manifest_path, &manifest)?;
         provider_ctx.record_export_outcome(1, 0, results.len());
 
@@ -473,9 +467,7 @@ pub async fn export_table_provider_to_parquet(
     )
     .await?;
 
-    _ = ctx.deregister_table(datafusion::common::TableReference::bare(
-        unique_table_name.as_str(),
-    ));
+    registration.finish()?;
 
     write_series_manifest(&manifest_path, &manifest)?;
     provider_ctx.record_export_outcome(1, reused, written);

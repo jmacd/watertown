@@ -7,7 +7,6 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::array::{Array, Float64Array, TimestampMicrosecondArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::common::TableReference;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -265,15 +264,16 @@ async fn collect_samples(
             tinyfs::Error::Other(format!("failed to query report source '{path}': {error}"))
         })?;
     let table_name = format!("sitegen_report_{query_id}_{section_index}");
-    let table_ref = TableReference::bare(table_name.as_str());
-    provider_context
-        .datafusion_session
-        .register_table(table_ref.clone(), table_provider)
-        .map_err(|error| {
-            tinyfs::Error::Other(format!(
-                "failed to register report source '{path}': {error}"
-            ))
-        })?;
+    let registration = provider::TemporaryTable::register(
+        &provider_context.datafusion_session,
+        &table_name,
+        table_provider,
+    )
+    .map_err(|error| {
+        tinyfs::Error::Other(format!(
+            "failed to register report source '{path}': {error}"
+        ))
+    })?;
     let result = query_samples(
         &provider_context.datafusion_session,
         &table_name,
@@ -283,10 +283,7 @@ async fn collect_samples(
         period_end,
     )
     .await;
-    let _ = provider_context
-        .datafusion_session
-        .deregister_table(table_ref);
-    result
+    registration.finish_with(result, tinyfs::Error::Other)
 }
 
 async fn query_samples(

@@ -5082,10 +5082,102 @@ async fn test_sealed_read_uses_sort_preserving_merge() {
     }
 }
 
-/// The temporal-reduce identity's golden: the output of two captured sites at
-/// two resolutions, the layout of every Parquet file in the cache, and the
-/// columns and source time ranges the schema and source caches hold. Node ids
-/// are random, so only content is rendered.
+/// A SQL projection contributes its output columns and the physical records
+/// behind them. Render the schema record the rollup actually wrote.
+async fn derived_lineage_schema_golden(ctx: &crate::ProviderContext) -> String {
+    use crate::cache_identity::Recipe;
+    use crate::factory::sql_derived::{SqlDerivedConfig, SqlDerivedFile, SqlDerivedMode};
+    use arrow::array::{ArrayRef, TimestampMicrosecondArray};
+    use tinyfs::QueryableFile;
+    use tinyfs::arrow::ParquetExt;
+
+    let root = ctx.filesystem().root().await.unwrap();
+    let samples = RecordBatch::try_from_iter([
+        (
+            "timestamp",
+            Arc::new(TimestampMicrosecondArray::from(vec![10, 20])) as ArrayRef,
+        ),
+        (
+            "reading",
+            Arc::new(Float64Array::from(vec![2.0, 3.0])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    _ = root
+        .create_series_from_batch("/readings.series", &samples, Some("timestamp"))
+        .await
+        .unwrap();
+    let source = root.get_node_path("/readings.series").await.unwrap().id();
+    let versions = root.list_file_versions("/readings.series").await.unwrap();
+    let [version] = versions.as_slice() else {
+        panic!("expected one physical source record")
+    };
+    let physical_leaf = crate::provider_api::source_version_key(&source.node_id(), version);
+
+    let sql = SqlDerivedConfig::new(
+        HashMap::from([(
+            "samples".into(),
+            crate::Url::parse("series:///readings.series").unwrap(),
+        )]),
+        Some("SELECT timestamp, reading * 2 AS adjusted, reading AS original FROM samples".into()),
+    )
+    .with_timestamp_local("timestamp");
+    let id = FileID::new_in_partition(source.part_id(), EntryType::TableDynamic, source.pond_id());
+    let projection =
+        SqlDerivedFile::new(sql, test_context(ctx, id), SqlDerivedMode::Series).unwrap();
+    let lineage = projection.query_lineage(id, ctx).await.unwrap().unwrap();
+    assert!(
+        lineage.timestamp_local,
+        "the SQL projection must preserve event time"
+    );
+    let sql_leaf = format!("recipe:{}", lineage.recipe_identity);
+    _ = root
+        .insert_node(
+            "derived.series",
+            tinyfs::Node::new(id, NodeType::File(projection.create_handle())),
+        )
+        .await
+        .unwrap();
+    let config = TemporalReduceConfig {
+        in_pattern: crate::Url::parse("series:///derived.series").unwrap(),
+        out_pattern: "weather".into(),
+        ..cfg_with_aggs(vec![agg(AggregationType::Sum, &["adjusted"])])
+    };
+    assert_eq!(
+        daily_max_col(ctx, config, "adjusted.sum").await.unwrap(),
+        [10.0]
+    );
+
+    let dir = ctx
+        .cache_dir()
+        .unwrap()
+        .join("temporal-reduce-lineage-schema");
+    let paths = walk_find(&dir, &|name| name.ends_with(".json"));
+    let [path] = paths.as_slice() else {
+        panic!("expected one lineage-schema cache record in {dir:?}, found {paths:?}")
+    };
+    let mut record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+
+    // The marker contains this golden's own hash. Label it and the two
+    // fixture-specific identities only after matching their actual values.
+    assert_eq!(record["format"], Recipe::TemporalReduce.identity());
+    record["format"] = "<reduce-recipe>".into();
+    for leaf in record["leaves"]
+        .as_array_mut()
+        .expect("cached lineage leaves")
+    {
+        if leaf["identity"] == physical_leaf {
+            leaf["identity"] = "<readings-record>".into();
+        } else if leaf["identity"] == sql_leaf {
+            leaf["identity"] = "recipe:<sql-recipe>".into();
+        }
+    }
+    record.sort_all_objects();
+    record.to_string()
+}
+
+/// Pin captured rows at two resolutions, Parquet layouts, and the schema
+/// and source records written for both physical and derived inputs.
 #[tokio::test]
 async fn reduction_matches_the_declared_recipe() {
     use crate::cache_identity::{Recipe, assert_golden, render_batches};
@@ -5197,11 +5289,7 @@ async fn reduction_matches_the_declared_recipe() {
     }
 
     let mut records = BTreeSet::new();
-    for dir in [
-        "temporal-reduce-source-schema",
-        "temporal-reduce-lineage-schema",
-        "temporal-reduce-sources",
-    ] {
+    for dir in ["temporal-reduce-source-schema", "temporal-reduce-sources"] {
         for path in walk_find(&tmp.path().join(dir), &|name| name.ends_with(".json")) {
             let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let ranges = record
@@ -5222,5 +5310,8 @@ async fn reduction_matches_the_declared_recipe() {
     for record in records {
         rendered.push_str(&format!("{record}\n"));
     }
+    rendered.push_str("== derived lineage schema\n");
+    rendered.push_str(&derived_lineage_schema_golden(&provider_context).await);
+    rendered.push('\n');
     assert_golden(Recipe::TemporalReduce, &rendered);
 }

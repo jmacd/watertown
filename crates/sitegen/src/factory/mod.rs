@@ -1030,13 +1030,13 @@ fn status_table_name(unit: &str) -> String {
 
 /// Create a bounded journal `TableProvider` for `file_url` and register it under
 /// `table_name` in `ctx`.
-async fn register_bounded_journal(
+async fn register_bounded_journal<'a>(
     journal_matcher: &provider::UrlPatternMatcher,
-    ctx: &datafusion::prelude::SessionContext,
+    ctx: &'a datafusion::prelude::SessionContext,
     file_url: &str,
     table_name: &str,
     bounds: tinyfs::SeriesReadBounds,
-) -> Result<(), tinyfs::Error> {
+) -> Result<provider::TemporaryTable<'a>, tinyfs::Error> {
     let tp = journal_matcher
         .provider()
         .create_table_provider_bounded(file_url, ctx, bounds)
@@ -1044,9 +1044,8 @@ async fn register_bounded_journal(
         .map_err(|e| {
             tinyfs::Error::Other(format!("create_table_provider('{}'): {}", file_url, e))
         })?;
-    ctx.register_table(datafusion::common::TableReference::bare(table_name), tp)
-        .map_err(|e| tinyfs::Error::Other(format!("register_table('{}'): {}", table_name, e)))?;
-    Ok(())
+    provider::TemporaryTable::register(ctx, table_name, tp)
+        .map_other_context(format!("register_table('{table_name}')"))
 }
 
 /// Fallback render path (no filesystem cache): read the bounded hot window and
@@ -1061,10 +1060,10 @@ async fn render_unit_windowed(
     window_bounds: tinyfs::SeriesReadBounds,
     tail_lines: usize,
 ) -> Result<PondStatus, tinyfs::Error> {
-    register_bounded_journal(journal_matcher, ctx, file_url, table_name, window_bounds).await?;
+    let registration =
+        register_bounded_journal(journal_matcher, ctx, file_url, table_name, window_bounds).await?;
     let status = query_pond_status(ctx, table_name, unit, tail_lines).await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(table_name));
-    status
+    registration.finish_with(status, tinyfs::Error::Other)
 }
 
 /// Maintain the durable per-unit summary via a version watermark, then render
@@ -1119,10 +1118,10 @@ async fn maintain_unit_summary(
         tinyfs::SeriesReadBounds::from_version_gt(prior.processed_version as i64)
     };
 
-    register_bounded_journal(journal_matcher, ctx, file_url, table_name, bounds).await?;
+    let registration =
+        register_bounded_journal(journal_matcher, ctx, file_url, table_name, bounds).await?;
     let fold = fold_unit_versions(ctx, table_name, tail_lines).await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(table_name));
-    let fold = fold?;
+    let fold = registration.finish_with(fold, tinyfs::Error::Other)?;
 
     let merged = status_summary::merge(prior, fold, max_version, tail_lines);
     if let Err(e) = status_summary::save(cache_dir, unit, &merged) {
@@ -1236,16 +1235,13 @@ async fn populate_perf_fields_from_provider(
     } else {
         "CAST(NULL AS BIGINT)"
     };
-    ctx.register_table(
-        datafusion::common::TableReference::bare(perf_table),
-        table_provider,
-    )
-    .map_err(|e| {
-        tinyfs::Error::Other(format!(
-            "status_grid perf register_table('{}'): {}",
-            perf_table, e
-        ))
-    })?;
+    let registration = provider::TemporaryTable::register(ctx, perf_table, table_provider)
+        .map_err(|e| {
+            tinyfs::Error::Other(format!(
+                "status_grid perf register_table('{}'): {}",
+                perf_table, e
+            ))
+        })?;
 
     let sql = format!(
         "SELECT \"timer.active\" AS timer_active, \
@@ -1260,10 +1256,10 @@ async fn populate_perf_fields_from_provider(
         df.collect().await
     }
     .await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(perf_table));
-
-    let batches = result
-        .map_err(|e| tinyfs::Error::Other(format!("status_grid perf latest-row query: {e}")))?;
+    let batches = registration.finish_with(
+        result.map_other_context("status_grid perf latest-row query"),
+        tinyfs::Error::Other,
+    )?;
     let scalar_i64 =
         |batches: &[datafusion::arrow::array::RecordBatch], col: usize| -> Option<i64> {
             batches.iter().find_map(|b| {
