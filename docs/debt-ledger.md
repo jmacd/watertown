@@ -18,7 +18,7 @@ All numbered repairs in the [station ingest retrospective](watertown-otlp-retros
 
 | What remains | What clears it |
 |---|---|
-| **Live status reports (§§2, 7)** | Keep the build copies: staging and production still served snapshots on 2026-12-13. Verify producer publication and both live routes as described in [§7](#7-casparwater-deployment) before removing the copies and duplicate monitor-state calculation. |
+| **Live status reports (§§2, 7)** | Staging has a compatible image; production still needs promotion. Deploy and verify the reports in [§7](#7-casparwater-deployment) before removing the build copies and duplicate monitor-state calculation. |
 | **Script promotion (§7)** | Decide how to try a script change in staging before it reaches production. Images already promote separately; both tiers still run the same deployed scripts. |
 | **Legacy storage compatibility (§5)** | Confirm the affected ponds and remotes have completed their migrations before retiring the compatibility paths listed below. |
 
@@ -130,13 +130,15 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 
 ## 7. caspar.water deployment
 
-**Status copies: still needed on both sites.** At 06:42 UTC on 2026-12-13, water's published `/pond-status/water/status.json` was two hours behind the corresponding Watershop `/monitor/water-{staging,prod}/status.json` on each site (`generated_at` 04:28 vs. 06:28 UTC). The three published sensor reports returned `Cache-Control: no-cache`, the static site's header; all four `/pond-status/<pond>/run.json` URLs returned 404 on both sites. A successful status GET alone does not establish live serving.
+**Status copies: still needed on both sites.** On 2026-12-13, the water report on each site was two hours behind its producer (`generated_at` 04:28 vs. 06:28 UTC), and all four published `run.json` URLs returned 404 on both sites. At 07:14 UTC, both water timers were active and their last runs had succeeded. Watershop's installed `pond@` unit had no `ExecStopPost` recorder, the `pond-prod-status` service and timer were absent, and none of the eight pond directories contained `run.json`. Neither Caddyfile referenced the live route; the cloud monitor directory did not exist.
 
-Before changing the shared `run.sh`:
+**Image prerequisite.** Watershop's cached image digests matched the ARM64 registry tags. Staging (`latest-arm64`, `7507e54a`) supports `pond run --read-only`; production (`prod-arm64`, `44019f6e`) predates that flag (`05db7f18`). Pulling the current production tag again would fetch the same image.
 
-1. Start on Watershop: its direct `/monitor/water-staging/run.json` and `/monitor/water-prod/run.json` URLs also returned 404. Verify that completed `pond@` runs write `run.json`, then that `pond-prod-status.service` syncs all seven production files to the cloud monitor directory: `status.json` for water, septic and noyo, and `run.json` for those three plus site. Check the files before routing public traffic to them.
-2. Verify the staging and cloud Caddy routes: all seven URLs on each site must return JSON with `Cache-Control: no-store`. Observe a newer producer `generated_at` at the public URL while `/pond-status/site/status.json` still describes the same build.
-3. Then remove the producer copies and the duplicate state rule in §2 together. Keep the **Site build** outcome with the pages, including when a failed build republishes the last successful pages.
+Follow the [deployment runbook](https://github.com/jmacd/caspar.water/blob/59fa8a6/README.operations.md#status-freshness-and-failed-runs) in this order:
+
+1. Verify the compatible image in staging, then promote that revision before enabling production's read-only monitor timers on Watershop. Confirm that completed `pond@` runs publish `run.json` in both tiers.
+2. Before switching cloud Caddy, require a successful `pond-prod-status.service` run and all seven files at the destination: `status.json` for water, septic and noyo, and `run.json` for those three plus site.
+3. On both sites, require all seven URLs to return JSON with `Cache-Control: no-store`. Observe a producer's `generated_at` advance while `/pond-status/site/status.json` still describes the same build. Only then remove the producer copies and the duplicate state rule in §2; keep the **Site build** outcome with the pages even when a failed build republishes the last successful pages.
 
 **One `run.sh` for staging and production.**
 `caspar.water:config/systemd/pond@.service:9` runs the same deployed script
