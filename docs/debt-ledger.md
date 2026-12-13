@@ -18,7 +18,7 @@ All numbered repairs in the [station ingest retrospective](watertown-otlp-retros
 
 | What remains | What clears it |
 |---|---|
-| **Live status reports (§§2, 7)** | Confirm the `terraform/station/cloud` configuration is applied and Caddy serves the live producer reports. Then remove the per-build status copies and duplicate monitor-state calculation together, preserving the site-build outcome. |
+| **Live status reports (§§2, 7)** | Keep the build copies: staging and production still served snapshots on 2026-12-13. Verify producer publication and both live routes as described in [§7](#7-casparwater-deployment) before removing the copies and duplicate monitor-state calculation. |
 | **Script promotion (§7)** | Decide how to try a script change in staging before it reaches production. Images already promote separately; both tiers still run the same deployed scripts. |
 | **Legacy storage compatibility (§5)** | Confirm the affected ponds and remotes have completed their migrations before retiring the compatibility paths listed below. |
 
@@ -130,12 +130,19 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 
 ## 7. caspar.water deployment
 
-- **Status copies.** Every site build copies the producer `status.json` files into `pond-status/`; a missing report fails the build. The cloud Caddy configuration serves live producer reports at those URLs, while the site's own build outcome stays with its pages. Confirm live serving after the `terraform/station/cloud` apply before removing the copies and the duplicate state rule in §2.
-- **One `run.sh` for staging and production.**
-  `caspar.water:config/systemd/pond@.service:9` runs the same deployed script
-  for both, and any watershop apply pushes all of `config/`, so a script change
-  reaches production with its first deploy. Images already promote separately
-  (`prod-<arch>`); scripts have no equivalent gate.
+**Status copies: still needed on both sites.** At 06:42 UTC on 2026-12-13, water's published `/pond-status/water/status.json` was two hours behind the corresponding Watershop `/monitor/water-{staging,prod}/status.json` on each site (`generated_at` 04:28 vs. 06:28 UTC). The three published sensor reports returned `Cache-Control: no-cache`, the static site's header; all four `/pond-status/<pond>/run.json` URLs returned 404 on both sites. A successful status GET alone does not establish live serving.
+
+Before changing the shared `run.sh`:
+
+1. Start on Watershop: its direct `/monitor/water-staging/run.json` and `/monitor/water-prod/run.json` URLs also returned 404. Verify that completed `pond@` runs write `run.json`, then that `pond-prod-status.service` syncs all seven production files to the cloud monitor directory: `status.json` for water, septic and noyo, and `run.json` for those three plus site. Check the files before routing public traffic to them.
+2. Verify the staging and cloud Caddy routes: all seven URLs on each site must return JSON with `Cache-Control: no-store`. Observe a newer producer `generated_at` at the public URL while `/pond-status/site/status.json` still describes the same build.
+3. Then remove the producer copies and the duplicate state rule in §2 together. Keep the **Site build** outcome with the pages, including when a failed build republishes the last successful pages.
+
+**One `run.sh` for staging and production.**
+`caspar.water:config/systemd/pond@.service:9` runs the same deployed script
+for both, and any watershop apply pushes all of `config/`, so a script change
+reaches production with its first deploy. Images already promote separately
+(`prod-<arch>`); scripts have no equivalent gate.
 
 **Script coverage merged in [jmacd/caspar.water#84](https://github.com/jmacd/caspar.water/pull/84).** The [deployment CI job](https://github.com/jmacd/caspar.water/blob/59fa8a6/.github/workflows/ci.yml) runs the scripts against temporary instance directories. The measurement and updater fixtures use a network-isolated container so `/usr/bin/pond` and package installation on the host are untouched.
 
