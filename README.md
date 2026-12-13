@@ -72,7 +72,7 @@ POND_SPRINTR_DIR="$PWD/target/csv-sum-0001" target/debug/pond cat \
   -d "$PWD/testsuite/examples/csv-query" 'host+csv:///readings.csv' \
   --format=csv --sql 'SELECT SUM(temperature) AS total FROM source'
 cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
-  --features browser --bin sprintr-serve -- target/csv-sum-0001
+  --features browser --bin sprintr-serve -- target/csv-sum-0001 --symbols target/debug/pond
 ```
 
 The sum is `75.0`. In **Trace waterfall**, choose `AggregateExec [partition 0]`
@@ -93,8 +93,18 @@ bash scripts/init-sprintr.sh
 cargo build --locked --bin pond --features sprintr
 PATH="$PWD/target/debug:$PATH" bash scripts/record-rollup.sh target/rollup-0001
 cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
-  --features browser --bin sprintr-serve -- target/rollup-0001/append
+  --features browser --bin sprintr-serve -- target/rollup-0001/append --symbols target/debug/pond
 ```
+
+For caller names, keep the exact `pond` binary and its debug information with
+the capture. On macOS and glibc Linux, `pond` saves the originating process's
+module map before publishing the recording. `--symbols FILE` matches the
+Mach-O UUID or ELF build ID before translating addresses. Repeat it for
+libraries, or supply the matching dSYM's DWARF file. For a macOS development
+build, `dsymutil --flat target/debug/pond -o pond.dwarf` collects the available
+line information while the matching build objects still exist; pass
+`--symbols pond.dwarf` instead of `--symbols target/debug/pond`. Frame zero comes from
+the statement itself. Older captures without a map still display raw PCs.
 
 Open the printed loopback address, select a log message in **Timeline**, and
 choose **Trace waterfall** in **Record details**. The SVG fills the window.

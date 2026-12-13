@@ -172,6 +172,16 @@ pub(super) fn record(
         if let Some(message) = failure {
             return Err(std::io::Error::other(message));
         }
+        // Return PCs are meaningful only in this execution's address space.
+        if sprintr_prototype::DEFAULT_STACK_DEPTH != 0 {
+            let guid = utilities::recording::execution_guid();
+            let file =
+                fs::File::create_new(staging.path().join(format!("modules-{guid:032x}.json")))?;
+            serde_json::to_writer(
+                file,
+                &sprintr_prototype::symbols::ModuleMap::current_process()?,
+            )?;
+        }
         // Reserve the requested name exclusively, then replace our empty
         // directory with the completed recording on the same filesystem.
         fs::create_dir(dest)?;
