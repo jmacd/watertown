@@ -216,22 +216,8 @@ fn reusable_prior_leaf(
     metadata: &VersionMeta,
     logical_attributes: Option<&str>,
 ) -> Option<(CapsuleObject, CapsuleLeaf, Option<ObjectHash>)> {
-    let CapsuleNode::Physical {
-        payload_kind: prior_kind,
-        schema_fingerprint: _,
-        objects,
-        leaves,
-        ..
-    } = prior_node?
-    else {
-        return None;
-    };
-    if *prior_kind != payload_kind || objects.len() != leaves.len() {
-        return None;
-    }
-    objects
-        .iter()
-        .zip(leaves)
+    prior_node?
+        .inheritable_leaf_pairs(payload_kind)
         .find(|(object, leaf)| {
             object.hash == source_hash
                 && leaf.source_timestamp == metadata.timestamp.unwrap_or_default()

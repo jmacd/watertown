@@ -247,6 +247,45 @@ async fn builds_portable_live_inventory_with_ordered_series_leaves() {
     let _ = steward::push_content_to_remote(&ship, &mut remote, "main")
         .await
         .expect("incremental native push");
+
+    // Dropping the common schema is valid. Changing an unstaged leaf's own
+    // schema is not, even if the new manifest has a consistent series root.
+    let mut altered = incremental.manifest.clone();
+    let table = altered
+        .entries
+        .iter_mut()
+        .find(|e| e.path == table_series.path)
+        .expect("table series");
+    let CapsuleNode::Physical {
+        payload_kind,
+        schema_fingerprint,
+        logical_root,
+        leaves,
+        ..
+    } = &mut table.node
+    else {
+        panic!("expected physical table series");
+    };
+    let appended_schema = leaves
+        .last()
+        .expect("appended table leaf")
+        .schema_fingerprint;
+    assert_ne!(leaves[0].schema_fingerprint, appended_schema);
+    leaves[0].schema_fingerprint = appended_schema;
+    *logical_root = sync_store::capsule_series_root(*payload_kind, *schema_fingerprint, leaves);
+    let error = remote
+        .publish_capsule_incremental(
+            &altered,
+            incremental.payloads.objects_dir(),
+            &capsule.manifest,
+        )
+        .await
+        .expect_err("an unstaged leaf must keep its schema");
+    assert!(
+        error.to_string().contains("unstaged capsule leaf changed"),
+        "{error}"
+    );
+
     let _ = remote
         .publish_capsule_incremental(
             &incremental.manifest,
