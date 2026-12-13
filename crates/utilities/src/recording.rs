@@ -14,6 +14,12 @@ sprintr_prototype::attributes! {
     pub previous_sources: u64 = "watertown.rollup.previous_sources";
     /// TinyFS file identity, including its partition and originating pond
     pub file: str = "watertown.file.id";
+    /// Path of the resolved file
+    pub file_path: str = "watertown.file.path";
+    /// TinyFS entry type of the resolved node
+    pub file_type: str = "watertown.file.entry_type";
+    /// Original command-line argument vector, including the executable
+    pub command_args: [String] = "process.command_args";
     /// Oplog version requested by a committed lookup
     pub file_version: u64 = "watertown.file.version";
     /// The accepted lookup span that requested this work
@@ -59,6 +65,23 @@ pub fn span_role(
         .export(execution_guid())
         .ok_or_else(|| std::io::Error::other("operation span start was not accepted"))?;
     role.context(&target)
+}
+
+/// Within a recorded file operation, bind the resolved TinyFS identity rather
+/// than re-resolving a path (which may be a glob or name a different version).
+#[macro_export]
+macro_rules! pond_file_trace_await {
+    ($future:expr, $node:expr, $message:literal) => {
+        $crate::pond_trace_await!(
+            $future,
+            attributes = [
+                $crate::recording::file.bind($node.id().to_string()),
+                $crate::recording::file_path.bind($node.path.to_string_lossy()),
+                $crate::recording::file_type.bind($node.entry_type().as_str()),
+            ],
+            $message
+        )
+    };
 }
 
 #[cfg(feature = "sprintr")]

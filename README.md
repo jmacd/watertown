@@ -64,6 +64,27 @@ directory for one invocation. Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
+For a small waterfall, sum the three temperatures in the checked-in CSV.
+From the Watertown root, with `pond` built as above:
+
+```bash
+POND_SPRINTR_DIR="$PWD/target/csv-sum-0001" target/debug/pond cat \
+  -d "$PWD/testsuite/examples/csv-query" 'host+csv:///readings.csv' \
+  --format=csv --sql 'SELECT SUM(temperature) AS total FROM source'
+cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
+  --features browser --bin sprintr-serve -- target/csv-sum-0001
+```
+
+The sum is `75.0`. In **Trace waterfall**, choose `AggregateExec [partition 0]`
+to zoom from the whole query to one operator and its recorded metrics.
+Hover a span to see the named attributes on its ancestor chain; **A** pins
+the overlay. New recordings put the original argv (including the executable)
+on `pond cat` as `process.command_args: [string]`. Arguments, including SQL
+and URL parameters, are recorded verbatim; protect recordings accordingly.
+TinyFS file operations carry `watertown.file.path`, `watertown.file.id`, and
+`watertown.file.entry_type` for the node actually resolved. Direct host opens
+have a path but no fabricated TinyFS identity.
+
 From the Watertown root, this example uses the DuckDB CLI to create two small
 input files, then runs the same query before and after a pond-native append:
 

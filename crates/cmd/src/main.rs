@@ -331,6 +331,7 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
                 query.as_deref(),
                 explain,
             ),
+            attributes = [utilities::recording::command_args.bind(&original_args)],
             "pond cat"
         )?,
 

@@ -541,7 +541,7 @@ async fn open_pond_url_bounded(
             bounds.event_time_lo = Some(oldest);
         }
     }
-    let reader = node.as_file().await?.async_reader_bounded(bounds).await?;
+    let reader = node.open_reader_bounded(bounds).await?;
     format::compression::decompress(reader, url.compression())
 }
 
@@ -558,9 +558,12 @@ pub async fn open_host_url(url: &Url) -> Result<Pin<Box<dyn AsyncRead + Send>>> 
     }
 
     let path = url.path();
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;
+    let file = utilities::pond_trace_await!(
+        tokio::fs::File::open(path),
+        attributes = [utilities::recording::file_path.bind(path)],
+        "open host file"
+    )?
+    .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;
 
     let reader: Pin<Box<dyn AsyncRead + Send>> = Box::pin(file);
 

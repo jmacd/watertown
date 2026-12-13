@@ -331,7 +331,11 @@ impl Provider {
             return Ok(None);
         }
 
-        let provider = read_pond_node_as_parquet(&node_path).await?;
+        let provider = utilities::pond_file_trace_await!(
+            read_pond_node_as_parquet(&node_path),
+            node_path,
+            "open Parquet file"
+        )??;
         Ok(Some(provider))
     }
 
@@ -373,10 +377,12 @@ impl Provider {
             ))
         })?;
 
-        let table_provider = queryable_file
-            .as_table_provider_bounded(node_path.id(), provider_context, bounds)
-            .await
-            .map_err(|e| Error::InvalidUrl(format!("Failed to create table provider: {}", e)))?;
+        let table_provider = utilities::pond_file_trace_await!(
+            queryable_file.as_table_provider_bounded(node_path.id(), provider_context, bounds),
+            node_path,
+            "open table provider"
+        )?
+        .map_err(|e| Error::InvalidUrl(format!("Failed to create table provider: {}", e)))?;
 
         drop(file_guard);
         Ok(table_provider)
@@ -648,6 +654,27 @@ impl Provider {
         current_contents_only: bool,
     ) -> Result<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> {
         let node_path = self.resolve_url_node(url).await?;
+        utilities::pond_file_trace_await!(
+            self.cache_node_versions(
+                &node_path,
+                url,
+                format_provider,
+                cache_dir,
+                current_contents_only
+            ),
+            node_path,
+            "resolve cached file versions"
+        )?
+    }
+
+    async fn cache_node_versions(
+        &self,
+        node_path: &tinyfs::NodePath,
+        url: &Url,
+        format_provider: &dyn FormatProvider,
+        cache_dir: &std::path::Path,
+        current_contents_only: bool,
+    ) -> Result<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> {
         let file_id = node_path.id();
         let node_id = file_id.node_id();
 
@@ -655,8 +682,8 @@ impl Provider {
         // persistence records.  Read them directly via their File handle and
         // synthesize a single version from metadata.
         if file_id.entry_type().is_dynamic() {
-            let version_info = dynamic_version_info(&node_path).await?;
-            self.cache_dynamic_version(url, &node_path, &version_info, format_provider, cache_dir)
+            let version_info = dynamic_version_info(node_path).await?;
+            self.cache_dynamic_version(url, node_path, &version_info, format_provider, cache_dir)
                 .await?;
             return Ok((node_id, vec![version_info]));
         }
