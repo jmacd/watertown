@@ -76,12 +76,13 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
 ```
 
 Open the printed loopback address, select a log message in **Timeline**, and
-choose **Trace waterfall** in **Record details**. Time runs down the canvas.
-Crowded regions show a count, their most common span names, and a profile
-of when those spans were active. Click one to zoom in; sparse regions show
-individual spans. Scroll to zoom, drag to pan, or use **Whole trace**.
+choose **Trace waterfall** in **Record details**. The SVG fills the window.
+Time runs left to right; parents sit above their children in start order.
+The overview keeps the same span positions and ancestry colors as the close-up.
+The translucent color key shows which depths and example spans are in view.
+Click a band of spans or scroll to zoom, drag to pan, or press **Home** to fit the trace.
 
-Choose **Entity graph** to follow references from a particular event.
+Press **G** on the waterfall to open the **Entity graph** and follow references from an event.
 Shared entities occupy type columns on the right, aligned to their recorded
 timestamps; definitions published before the trace root appear above it.
 Opening from an event centers it at detail scale. **Selection details** shows
