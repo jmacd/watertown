@@ -18,7 +18,7 @@ All numbered repairs in the [station ingest retrospective](watertown-otlp-retros
 
 | What remains | What clears it |
 |---|---|
-| **Live status reports (§§2, 7)** | Staging serves all seven live reports. Promote the verified revision and confirm the production transfer and cloud route in [§7](#7-casparwater-deployment) before removing the build copies and duplicate monitor-state calculation. |
+| **Live status reports (§§2, 7)** | Staging serves all seven live reports. The same image is promoted; confirm the production transfer and cloud route in [§7](#7-casparwater-deployment) before removing the build copies and duplicate monitor-state calculation. |
 | **Script promotion (§7)** | Decide how to try a script change in staging before it reaches production. Images already promote separately; both tiers still run the same deployed scripts. |
 | **Legacy storage compatibility (§5)** | Confirm the affected ponds and remotes have completed their migrations before retiring the compatibility paths listed below. |
 
@@ -132,11 +132,11 @@ The `temporal_reduce` split is [Step 6 of the retrospective](watertown-otlp-retr
 
 **Staging serves live reports.** With image `7507e54a`, all three read-only monitors succeeded, and the water, septic, noyo and site scheduled runs each published a successful outcome. All seven live URLs returned JSON with `Cache-Control: no-store`. The septic report advanced by five minutes while the published **Site build** report stayed unchanged.
 
-**Production still needs the build copies.** The staging apply installed the shared `pond@` run recorder but left the production monitor and transfer timers disabled. Cloud Caddy still served water's build snapshot (`no-cache`) and returned 404 for its `run.json`. The observed production image (`44019f6e`) predates `pond run --read-only` (`05db7f18`).
+**Production still needs the build copies.** [Image promotion](https://github.com/jmacd/watertown/actions/runs/49211727992) published the staged revision (`sha-7507e54`) as the production image and Debian package for both architectures. Watershop has all seven source reports, including the four scheduled-run outcomes written by the shared `pond@` recorder. The production monitor and transfer timers still await deployment; cloud Caddy serves the build snapshots.
 
 Remaining [production rollout](https://github.com/jmacd/caspar.water/blob/59fa8a6/README.operations.md#status-freshness-and-failed-runs):
 
-1. Promote the staged revision (`source: sha-7507e54`), then deploy the production monitor and transfer timers on Watershop. Confirm that completed production `pond@` runs publish `run.json`.
+1. Let scheduled production work finish, then deploy the production monitor and transfer timers on Watershop without resetting any pond.
 2. Before switching cloud Caddy, require a successful `pond-prod-status.service` run and all seven files at the destination: `status.json` for water, septic and noyo, and `run.json` for those three plus site.
 3. Repeat the staging check on the public site: require all seven URLs to return JSON with `Cache-Control: no-store` and a producer's `generated_at` to advance while `/pond-status/site/status.json` still describes the same build. Only then remove the producer copies and the duplicate state rule in §2; keep the **Site build** outcome with the pages even when a failed build republishes the last successful pages.
 
