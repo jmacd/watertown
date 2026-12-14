@@ -73,7 +73,14 @@ fn observe(
         }
         return Ok(Arc::clone(prior));
     }
-    let node = match parent {
+    // Optimizers may replace a scan plan. Only an exact surviving Arc carries
+    // provider provenance; matching by operator name would misattribute scans.
+    let provider = crate::recording_provider::scan_role(&plan);
+    let mut capture = Context::current();
+    if let Some(role) = &provider {
+        capture.insert(role.clone());
+    }
+    let node = capture.in_scope(|| match parent {
         Some(parent) => context!(
             "{} at {}, child of {}",
             operator_name = plan.name(),
@@ -85,7 +92,7 @@ fn observe(
             operator_name = plan.name(),
             node_path = path
         ),
-    };
+    });
     let definition = GlobalRecordRef {
         guid: execution_guid(),
         record: node.origin().ok_or_else(|| {
@@ -116,15 +123,22 @@ fn observe(
     let wrapped: Arc<dyn ExecutionPlan> = Arc::new(ObservedExec {
         inner: plan,
         definition,
+        provider,
     });
     _ = seen.insert(key, Arc::clone(&wrapped));
     Ok(wrapped)
 }
 
-#[derive(Debug)]
 struct ObservedExec {
     inner: Arc<dyn ExecutionPlan>,
     definition: GlobalRecordRef,
+    provider: Option<sprintr_prototype::EntityContext>,
+}
+
+impl fmt::Debug for ObservedExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
 }
 
 impl ObservedExec {
@@ -132,6 +146,7 @@ impl ObservedExec {
         Arc::new(Self {
             inner,
             definition: self.definition,
+            provider: self.provider.clone(),
         })
     }
 }
@@ -224,11 +239,17 @@ impl ExecutionPlan for ObservedExec {
         if Context::current().span().is_none() {
             return self.inner.execute(p, task);
         }
-        let owner = span!(
-            "{} [partition {}]",
-            operator_name = self.inner.name(),
-            partition = p as u64
-        );
+        let mut capture = Context::current();
+        if let Some(role) = &self.provider {
+            capture.insert(role.clone());
+        }
+        let owner = capture.in_scope(|| {
+            span!(
+                "{} [partition {}]",
+                operator_name = self.inner.name(),
+                partition = p as u64
+            )
+        });
         let mut active = owner.context().clone();
         active.insert(span_role(&owner, &operator_context)?);
         let stream = active.in_scope(|| {

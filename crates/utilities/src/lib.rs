@@ -17,6 +17,8 @@ pub mod query_session;
 pub mod recording;
 #[cfg(feature = "sprintr")]
 mod recording_plan;
+#[cfg(feature = "sprintr")]
+mod recording_provider;
 pub mod test_helpers;
 
 #[cfg(feature = "sprintr")]

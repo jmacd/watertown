@@ -512,16 +512,18 @@ impl FileProvider for tinyfs::FS {
         url: &Url,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
-        open_pond_url_bounded(&self.root().await?, url, bounds).await
+        let root = self.root().await?;
+        let node = root.get_node_path(url.path()).await?;
+        open_pond_node_bounded(&root, &node, url, bounds).await
     }
 }
 
-async fn open_pond_url_bounded(
+async fn open_pond_node_bounded(
     root: &tinyfs::WD,
+    node: &tinyfs::NodePath,
     url: &Url,
     mut bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
-    let node = root.get_node_path(url.path()).await?;
     if node.id().entry_type() == tinyfs::EntryType::FilePhysicalSeries
         && let Some(lo) = bounds.event_time_lo
         && let Some(rule) = contribution::ContributionRule::for_format_scheme(url.scheme())

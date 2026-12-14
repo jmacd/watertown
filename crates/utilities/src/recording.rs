@@ -36,6 +36,18 @@ sprintr_prototype::attributes! {
     pub plan_node: entity(sprintr_prototype::schema::log_record) = "datafusion.plan_node";
     /// Definition record for the parent node in the optimized plan
     pub parent_node: entity(sprintr_prototype::schema::log_record) = "datafusion.parent_node";
+    /// The table provider instance being resolved, registered or scanned
+    pub provider_instance: entity(table_provider) = "datafusion.provider";
+    /// Member provider used to construct a composite logical table
+    pub input_provider: entity(table_provider) = "datafusion.input_provider";
+    /// Catalog name used to register a provider
+    pub table_alias: str = "datafusion.table.alias";
+    /// Requested projection indices, in order (asterisk means all columns)
+    pub scan_projection: [String] = "datafusion.scan.projection";
+    /// Predicates supplied to the provider by DataFusion
+    pub scan_filters: [String] = "datafusion.scan.filters";
+    /// Maximum rows requested by this scan
+    pub scan_limit: u64 = "datafusion.scan.limit";
     /// Output partition passed to ExecutionPlan::execute
     pub partition: u64 = "datafusion.partition";
     /// Tokio's task ID observed on the executing worker, not on the submitting task
@@ -54,6 +66,76 @@ sprintr_prototype::attributes! {
     pub object: str = "watertown.io.object";
     /// Number of bytes returned by a successful range read
     pub bytes_read: u64 = "watertown.io.bytes_read";
+}
+
+#[cfg(feature = "sprintr")]
+sprintr_prototype::entities! {
+    /// One DataFusion TableProvider instance, independent of its catalog aliases
+    #[anonymous]
+    pub table_provider = "datafusion.table_provider";
+}
+
+use datafusion::{catalog::TableProvider, prelude::SessionContext};
+use std::sync::Arc;
+
+pub fn resolved_provider(
+    provider: Arc<dyn TableProvider>,
+    url: &impl std::fmt::Display,
+    inputs: impl Iterator<Item = (String, String)>,
+    event_time_lo: Option<i64>,
+    version_gt: Option<i64>,
+) -> std::io::Result<Arc<dyn TableProvider>> {
+    #[cfg(feature = "sprintr")]
+    if sprintr_prototype::Context::current().span().is_some() {
+        return crate::recording_provider::resolved(
+            provider,
+            url,
+            inputs,
+            event_time_lo,
+            version_gt,
+        );
+    }
+    let _ = (url, inputs, event_time_lo, version_gt);
+    Ok(provider)
+}
+
+pub fn register_source(
+    session: &SessionContext,
+    provider: Arc<dyn TableProvider>,
+) -> datafusion::error::Result<()> {
+    #[cfg(feature = "sprintr")]
+    let role = crate::recording_provider::role(&provider);
+    let _ = session.register_table("source", provider)?;
+    #[cfg(feature = "sprintr")]
+    if sprintr_prototype::Context::current().span().is_some()
+        && let Some(role) = role
+    {
+        role.in_scope(|| sprintr_prototype::info!("registered table {}", table_alias = "source"));
+    }
+    Ok(())
+}
+
+pub fn provider_inputs(
+    composite: &Arc<dyn TableProvider>,
+    inputs: &[(String, Arc<dyn TableProvider>)],
+) -> std::io::Result<()> {
+    #[cfg(feature = "sprintr")]
+    if sprintr_prototype::Context::current().span().is_some()
+        && let Some(role) = crate::recording_provider::role(composite)
+    {
+        return role.in_scope(|| {
+            for (path, input) in inputs {
+                let target = crate::recording_provider::target(input)
+                    .ok_or_else(|| std::io::Error::other("missing observed composite input"))?;
+                input_provider.context(target)?.in_scope(|| {
+                    sprintr_prototype::info!("combined input {}", file_path = path.as_str())
+                });
+            }
+            Ok(())
+        });
+    }
+    let _ = (composite, inputs);
+    Ok(())
 }
 
 #[cfg(feature = "sprintr")]
