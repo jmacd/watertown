@@ -85,6 +85,30 @@ TinyFS file operations carry `watertown.file.path`, `watertown.file.id`, and
 `watertown.file.entry_type` for the node actually resolved. Direct host opens
 have a path but no fabricated TinyFS identity.
 
+In the **Entity graph** (**G**), choose a `datafusion.table_provider` under
+**Application entities**. Its column names, data types and nullability are
+stored once. **Related records** shows where that instance was resolved, which
+inputs were identified, which name was registered, and which scans it handled.
+To see one provider used twice, run the CSV example into a fresh recording
+directory with `--sql 'SELECT a.temperature, b.humidity FROM source a JOIN source b ON a.timestamp = b.timestamp'`.
+Follow either `scan table provider` span's `datafusion.provider` link from the
+pinned scope panel. Projections and pushed filters belong to each scan, not
+to the shared provider.
+
+An optimizer may use a view's logical plan directly instead of calling
+`scan`. The recording distinguishes exposing a logical plan from asking for
+a physical scan. A physical plan node gets an explicit provider link when
+the actual plan object returned by a scan survives optimization with a unique
+provider; an operator name or a nearby TinyFS read is not proof of that link.
+During recording, URL resolution returns a delegating `TableProvider` wrapper;
+outside recording it returns the original provider unchanged.
+
+For a small graph with several provider instances, run
+`PATH="$PWD/target/debug:$PATH" bash scripts/record-providers.sh target/providers-0001`
+and open `target/providers-0001/trace` in the viewer. This joins east and west
+CSV readings through a single `source` alias. A **combined input** record
+connects the composite provider to a specific member via `datafusion.input_provider`.
+
 From the Watertown root, this example uses the DuckDB CLI to create two small
 input files, then runs the same query before and after a pond-native append:
 
