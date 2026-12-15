@@ -135,9 +135,6 @@ ls -lh "${BINARY_PATH}"
 # Copy binary to experiments directory for Docker build
 cp "${BINARY_PATH}" "${SCRIPT_DIR}/pond"
 
-# Copy vendor download script for Docker build (downloaded inside Docker, not from host)
-cp "${REPO_ROOT}/crates/sitegen/vendor/download.sh" "${SCRIPT_DIR}/vendor-download.sh"
-
 echo ""
 echo "=== Building Docker image ==="
 cd "${SCRIPT_DIR}"
@@ -150,6 +147,7 @@ ln -sf pond1 "${SCRIPT_DIR}/helpers/pond2" 2>/dev/null || true
 
 ${CONTAINER_RT} build \
     -f Dockerfile \
+    --build-context "sitegen-vendor=${REPO_ROOT}/crates/sitegen/vendor" \
     -t watertown-test:latest \
     .
 
@@ -157,13 +155,13 @@ echo ""
 echo "=== Building MinIO test image ==="
 ${CONTAINER_RT} build \
     -f Dockerfile \
+    --build-context "sitegen-vendor=${REPO_ROOT}/crates/sitegen/vendor" \
     --target minio-server \
     -t watertown-minio-test:latest \
     .
 
-# Clean up copied binary and scripts
+# Clean up copied binary
 rm -f "${SCRIPT_DIR}/pond"
-rm -f "${SCRIPT_DIR}/vendor-download.sh"
 
 echo ""
 echo "=== Build complete ==="

@@ -13,7 +13,7 @@
 # Same mechanism as the production Dockerfile.
 FROM node:22-slim AS vendor
 WORKDIR /vendor
-COPY vendor-download.sh download.sh
+COPY --from=sitegen-vendor /download.sh /package.json /package-lock.json ./
 RUN bash download.sh
 
 FROM golang:1.24.8-bookworm AS minio-builder
@@ -139,7 +139,7 @@ RUN mkdir -p /var/log/watertown /var/log/experiment
 COPY pond /usr/local/bin/pond
 RUN chmod +x /usr/local/bin/pond
 
-# Copy vendor assets (DuckDB-WASM, Observable Plot, D3) for sitegen
+# Copy vendor assets (DuckDB-WASM and Vega-Lite) for sitegen
 COPY --from=vendor /vendor/dist/ /usr/local/share/watertown/vendor/
 
 # Create experiment workspace

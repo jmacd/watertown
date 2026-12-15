@@ -1,8 +1,7 @@
-# Vendor stage — download JS/WASM dependencies for sitegen (DuckDB-WASM,
-# Observable Plot, D3).  Runs in parallel with the Rust build.
+# Vendor stage — bundle DuckDB-WASM and Vega-Lite in parallel with the Rust build.
 FROM node:22-bookworm-slim AS vendor
 WORKDIR /vendor
-COPY crates/sitegen/vendor/download.sh .
+COPY crates/sitegen/vendor/download.sh crates/sitegen/vendor/package*.json ./
 RUN bash download.sh
 
 # Build against the same glibc ABI as the runtime. An unqualified rust tag can
