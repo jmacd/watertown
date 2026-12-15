@@ -8,9 +8,9 @@ maintained separately.
 
 ## Reporting a vulnerability
 
-Please report suspected vulnerabilities privately through GitHub's
-**Security** tab using **Report a vulnerability**. Include reproduction steps,
-affected versions, impact, and any suggested mitigation.
+Please [report suspected vulnerabilities privately](https://github.com/jmacd/watertown/security/advisories/new)
+through GitHub. Include reproduction steps, affected versions, impact, and any
+suggested mitigation.
 
 Please do not open a public issue for an unpatched vulnerability. We will
 acknowledge the report, investigate it, and coordinate disclosure after a fix is
