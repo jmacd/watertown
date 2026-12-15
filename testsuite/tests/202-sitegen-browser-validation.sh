@@ -14,8 +14,8 @@
 # For manual inspection instead, run:
 #   cd testsuite/browser && SITE_ROOT=/tmp/test-output npm run serve
 #
-# Prerequisites: Node.js >=18, Docker
-# First-time:    cd testsuite/browser && npm install
+# Prerequisites: Node.js >=22, Docker
+# First-time:    cd testsuite/browser && npm ci
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
