@@ -22,7 +22,7 @@ ENV WATERTOWN_VERSION=${WATERTOWN_VERSION}
 RUN cargo build --locked --release --bin pond
 
 # Runtime stage
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 ARG WATERTOWN_VERSION=""
 ARG WATERTOWN_SOURCE_REVISION=""
