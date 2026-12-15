@@ -32,7 +32,7 @@ jobs:
 
       - name: Install cargo-zigbuild
         run: |
-          pip3 install ziglang
+          pip3 install --require-hashes --only-binary=:all: -r .github/requirements.txt
           cargo install cargo-zigbuild
 
       - name: Build test image
