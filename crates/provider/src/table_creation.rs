@@ -19,6 +19,8 @@ use std::sync::Arc;
 use tinyfs::{FileID, ProviderContext};
 
 use crate::Result;
+#[cfg(feature = "sprintr")]
+use crate::recording_io::StoreTrace;
 use crate::{TableProviderKey, TableProviderOptions, VersionSelection};
 
 /// Create a TableProvider from a FileID with configurable options
@@ -66,23 +68,59 @@ pub async fn pruned_version_urls(
     bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Option<Vec<String>>> {
     let versions = context.persistence.list_file_versions(file_id).await?;
-    let mut urls: Vec<String> = versions
-        .iter()
-        .filter(|v| bounds.retains_version(v, v.recorded_contribution()))
-        .map(|v| crate::TinyFsPathBuilder::url_specific_version(&file_id, v.record_name()))
-        .collect();
-    if urls.is_empty()
-        && let Some(newest) = versions.iter().max_by_key(|v| v.version)
-    {
+    #[cfg(feature = "sprintr")]
+    let trace = StoreTrace::for_session(context);
+    #[cfg(feature = "sprintr")]
+    if let Some(t) = &trace {
+        t.selecting(file_id, &VersionSelection::AllVersions, bounds)?;
+    }
+    #[cfg(feature = "sprintr")]
+    let mut retained = HashSet::new();
+    let mut urls = Vec::new();
+    for v in &versions {
+        if bounds.retains_version(v, v.recorded_contribution()) {
+            #[cfg(feature = "sprintr")]
+            if trace.is_some() {
+                _ = retained.insert(v.record_name());
+            }
+            urls.push(crate::TinyFsPathBuilder::url_specific_version(
+                &file_id,
+                v.record_name(),
+            ));
+        }
+    }
+    let fallback = if urls.is_empty() {
+        versions.iter().max_by_key(|v| v.version)
+    } else {
+        None
+    };
+    if let Some(newest) = fallback {
         urls.push(crate::TinyFsPathBuilder::url_specific_version(
             &file_id,
             newest.record_name(),
         ));
     }
+    #[cfg(feature = "sprintr")]
+    if let Some(t) = trace {
+        for v in &versions {
+            let decision = if retained.contains(&v.record_name()) {
+                "retained"
+            } else if fallback.is_some_and(|newest| newest.record_name() == v.record_name()) {
+                "fallback"
+            } else {
+                "pruned"
+            };
+            _ = t.candidate(file_id, v, decision)?;
+        }
+    }
     Ok(if urls.is_empty() { None } else { Some(urls) })
 }
 
 struct SelectedVersion {
+    #[cfg(feature = "sprintr")]
+    record: tinyfs::RecordName,
+    #[cfg(feature = "sprintr")]
+    scope: Option<utilities::sprintr::Context>,
     url: String,
     schema_fingerprint: Option<String>,
     retained: bool,
@@ -95,6 +133,12 @@ async fn selected_versions(
     bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Vec<SelectedVersion>> {
     let versions = context.persistence.list_file_versions(file_id).await?;
+    #[cfg(feature = "sprintr")]
+    let trace = StoreTrace::for_session(context);
+    #[cfg(feature = "sprintr")]
+    if let Some(t) = &trace {
+        t.selecting(file_id, selection, bounds)?;
+    }
     let mut selected: Vec<_> = versions.iter().filter(|version| version.size > 0).collect();
 
     match selection {
@@ -116,6 +160,10 @@ async fn selected_versions(
     let mut selected: Vec<_> = selected
         .into_iter()
         .map(|version| SelectedVersion {
+            #[cfg(feature = "sprintr")]
+            record: version.record_name(),
+            #[cfg(feature = "sprintr")]
+            scope: None,
             url: crate::TinyFsPathBuilder::url_specific_version(&file_id, version.record_name()),
             schema_fingerprint: version
                 .extended_metadata
@@ -126,10 +174,35 @@ async fn selected_versions(
         .collect();
     // Keep the existing conservative row fallback, but never let pruning
     // remove a live version from the logical schema.
-    if !selected.iter().any(|version| version.retained)
-        && let Some(index) = fallback
-    {
+    let fallback = fallback.filter(|_| !selected.iter().any(|version| version.retained));
+    if let Some(index) = fallback {
         selected[index].retained = true;
+    }
+    #[cfg(feature = "sprintr")]
+    if let Some(t) = trace {
+        let mut choices = selected.iter_mut().enumerate().peekable();
+        for v in &versions {
+            if let Some((index, s)) = choices.next_if(|(_, s)| s.record == v.record_name()) {
+                let decision = if Some(index) == fallback {
+                    "fallback"
+                } else if s.retained {
+                    "retained"
+                } else {
+                    "pruned"
+                };
+                s.scope = Some(t.candidate(file_id, v, decision)?);
+            } else {
+                _ = t.candidate(
+                    file_id,
+                    v,
+                    if v.size == 0 {
+                        "empty"
+                    } else {
+                        "excluded by selection"
+                    },
+                )?;
+            }
+        }
     }
     utilities::pond_trace_event!(
         "file {}: retained {} of {} version inputs",
@@ -189,6 +262,12 @@ pub async fn create_table_provider(
         .to_cache_string();
 
         if let Some(cached_provider) = context.get_table_provider_cache(&cache_key) {
+            #[cfg(feature = "sprintr")]
+            if crate::recording_io::active()
+                && let Some(role) = utilities::recording::provider_role(&cached_provider)
+            {
+                role.in_scope(|| utilities::sprintr::info!("reused cached TinyFS provider"));
+            }
             debug!(
                 "[GO] CACHE HIT: Returning cached TableProvider for file_id: {}",
                 file_id.node_id()
@@ -209,6 +288,8 @@ pub async fn create_table_provider(
     } else {
         None
     };
+    #[cfg(feature = "sprintr")]
+    let mut schema_records = HashSet::new();
 
     // Use explicit version URLs so DataFusion's list-files cache cannot hide a
     // version completed after an earlier provider was built.
@@ -227,7 +308,7 @@ pub async fn create_table_provider(
                 version
                     .schema_fingerprint
                     .as_ref()
-                    .map(|fingerprint| (fingerprint, &version.url))
+                    .map(|fingerprint| (fingerprint, version))
             })
             .collect();
         let mut table_urls = Vec::new();
@@ -242,12 +323,16 @@ pub async fn create_table_provider(
             {
                 continue;
             }
-            let schema_url = version
+            let representative = version
                 .schema_fingerprint
                 .as_ref()
                 .and_then(|fingerprint| retained_schemas.get(fingerprint).copied())
-                .unwrap_or(&version.url);
-            schema_sources.push(ListingTableUrl::parse(schema_url)?);
+                .unwrap_or(version);
+            schema_sources.push(ListingTableUrl::parse(&representative.url)?);
+            #[cfg(feature = "sprintr")]
+            if representative.scope.is_some() {
+                _ = schema_records.insert(representative.record);
+            }
         }
 
         let debug_info = format!("{} explicit version URL(s)", table_urls.len());
@@ -285,6 +370,42 @@ pub async fn create_table_provider(
         coherence,
         provider_generation,
     );
+    #[cfg(feature = "sprintr")]
+    let table_provider = if crate::recording_io::active() {
+        let table = utilities::recording::resolved_provider(
+            table_provider,
+            &file_id,
+            std::iter::empty(),
+            options.bounds.event_time_lo,
+            options.bounds.version_gt,
+        )?;
+        let role = utilities::recording::provider_role(&table).expect("observed TinyFS provider");
+        if let Some(versions) = selected_versions {
+            for v in versions {
+                if let Some(mut scope) = v.scope {
+                    scope.insert(role.clone());
+                    if v.retained {
+                        crate::recording_io::input(&scope, "rows");
+                    }
+                    if schema_records.contains(&v.record) {
+                        crate::recording_io::input(&scope, "schema");
+                    }
+                }
+            }
+        } else {
+            role.in_scope(|| {
+                for url in &options.additional_urls {
+                    utilities::sprintr::info!(
+                        "explicit schema and row input {}",
+                        utilities::recording::object = url.as_str()
+                    );
+                }
+            });
+        }
+        table
+    } else {
+        table_provider
+    };
 
     log::debug!("[LIST] CREATED TableProvider: file_id={file_id}, urls={debug_info}");
 

@@ -19,6 +19,8 @@ mod format_registry;
 pub mod partial_aggregate_cache;
 mod provider_api;
 pub mod query_foundation_adapter;
+#[cfg(feature = "sprintr")]
+mod recording_io;
 pub mod series_append;
 pub mod size_tier;
 mod sql_transform;

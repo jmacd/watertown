@@ -64,8 +64,16 @@ sprintr_prototype::attributes! {
     pub retained: u64 = "watertown.scan.retained_versions";
     /// Versioned TinyFS object store location
     pub object: str = "watertown.io.object";
-    /// Number of bytes returned by a successful range read
+    /// Number of bytes returned by a range read or streamed body chunk
     pub bytes_read: u64 = "watertown.io.bytes_read";
+    /// Inclusive start of a returned byte interval
+    pub byte_offset: u64 = "watertown.io.offset";
+    /// Size of the object addressed by the request
+    pub object_size: u64 = "watertown.io.size";
+    /// TinyFS request whose resolution triggered this work
+    pub io_request: entity(sprintr_prototype::schema::span) = "watertown.io.request";
+    /// Modification time returned by the store or supplied for cache insertion
+    pub object_modified: str = "watertown.io.last_modified";
 }
 
 #[cfg(feature = "sprintr")]
@@ -112,7 +120,15 @@ pub fn register_source(
     {
         role.in_scope(|| sprintr_prototype::info!("registered table {}", table_alias = "source"));
     }
+
     Ok(())
+}
+
+#[cfg(feature = "sprintr")]
+pub fn provider_role(
+    provider: &Arc<dyn TableProvider>,
+) -> Option<sprintr_prototype::EntityContext> {
+    crate::recording_provider::role(provider)
 }
 
 pub fn provider_inputs(

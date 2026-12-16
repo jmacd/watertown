@@ -151,6 +151,23 @@ Select a DataFusion task spawned by a committed version lookup and follow
 **watertown.requested_by** in its start record to the exact lookup, including
 the file ID and version. Tasks spawned outside that lookup carry no such link.
 
+In the append trace, choose **Application entities → object_store.object**
+and select `2.parquet`. Its chart shows request time left to right and byte
+offsets from top to bottom. Teal rectangles cover the whole object; amber
+rectangles cover part of it. Click a rectangle or a listed half-open interval
+to open its exact return event in the waterfall. Hover and press **A** to
+compare the original `get_ranges` list with the coalesced range GET. Only
+returned ranges and streamed body chunks count toward logical bytes; HEAD,
+LIST and the batch itself add none. These counts describe the TinyFS API,
+not disk traffic.
+
+`watertown.io.request` connects nested work to the request that started it.
+The store, file, version and object roles distinguish the registered store,
+the full pond/partition/node identity, the resolved record (including the
+occurrence of a repeated version number), and its versioned address. A
+provider's **rows** and **schema** records show which inputs it actually uses;
+pruning a version's rows can still leave it as a schema representative.
+
 In **Span lanes**, use **Label rows by** to switch between the recorded name,
 `watertown.operation` (for example **Find bucket bounds**, **Write sealed
 segment**, or **Recompute hot window**) and `datafusion.operator_context`.
