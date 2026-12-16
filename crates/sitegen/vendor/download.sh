@@ -8,7 +8,7 @@
 # If brotli and gzip are available, pre-compressed (.br, .gz) variants
 # are created alongside the originals for production serving.
 #
-# Prerequisites: Node.js >= 18, npm
+# Prerequisites: Node.js >= 22.12, npm
 # Optional: brotli (for .br pre-compression), gzip (for .gz)
 #
 # Usage:

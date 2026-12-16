@@ -9,6 +9,8 @@
 // import, encoding inference, spec construction, and row sanitization keeps the
 // two render paths from diverging.
 
+export const VEGA_LITE_SCHEMA = "https://vega.github.io/schema/vega-lite/v6.json";
+
 let vegaEmbedFn = null;
 
 // Escape a data column name for use as a Vega-Lite field reference. Vega-Lite
@@ -27,8 +29,9 @@ export function escapeField(name) {
 // is large, so callers should invoke this only when a chart is first shown.
 export async function loadVega() {
   if (vegaEmbedFn) return vegaEmbedFn;
+  // Sites cache /vendor/ as immutable. Avoid reusing the old Vega 5 bundle.
   const mod = await import(
-    /* @vite-ignore */ new URL("./vendor/vega-bundle.mjs", import.meta.url).href
+    /* @vite-ignore */ new URL("./vendor/vega-bundle.mjs?v=6", import.meta.url).href
   );
   vegaEmbedFn = mod.vegaEmbed;
   return vegaEmbedFn;
@@ -75,7 +78,7 @@ export function buildLineSpec(fields, rows, opts = {}) {
   }
   const multi = yCols.length > 1;
   const spec = {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height: opts.height || 340,
     // Match the gauge default: fit the y extent rather than forcing a zero
@@ -181,7 +184,7 @@ export function buildMetricChartSpec(opts) {
     }
   }
   return {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height,
     config: themeConfig(theme),
@@ -256,7 +259,7 @@ export function buildDailyStackedAreaSpec(rows, opts = {}) {
   return {
     summary: { windowTotal, latestDay: latest.day, latestTotal: latest.total },
     spec: {
-      $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+      $schema: VEGA_LITE_SCHEMA,
       width: "container",
       height: 340,
       config: themeConfig(theme),
@@ -323,7 +326,7 @@ export function buildBrushOverviewSpec(opts) {
     theme,
   } = opts;
   return {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height,
     config: themeConfig(theme),
@@ -424,7 +427,7 @@ export function buildMultiLineSpec(opts) {
     theme,
   } = opts;
   return {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height,
     config: themeConfig(theme),
@@ -474,7 +477,7 @@ export function buildDotLineSpec(opts) {
     ...domainScale(yDomain),
   };
   return {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height,
     config: themeConfig(theme),
@@ -605,7 +608,7 @@ export function buildBandSpec(opts) {
     { field: midField, type: "quantitative", title: yTitle, format: ".3~f" },
   ];
   return {
-    $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+    $schema: VEGA_LITE_SCHEMA,
     width: "container",
     height,
     config: themeConfig(theme),
