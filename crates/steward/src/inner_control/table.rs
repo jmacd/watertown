@@ -144,7 +144,7 @@ pub struct DataCommittedMetadata {
     /// `None` on records written before the content-graph spine existed,
     /// and on commits that do not stamp a spine (compaction, factory
     /// sub-transactions, control rebuilds).  See
-    /// `docs/content-addressed-pond-design.md` Section 5.3.
+    /// `docs/planning/0081-content-addressing/content-addressed-pond-design.md` Section 5.3.
     #[serde(default)]
     pub root_tree_hash: Option<String>,
     /// Hex BLAKE3 of the previous commit on this pond's linear chain, or

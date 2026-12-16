@@ -2955,7 +2955,7 @@ async fn pond_remote_add_overwrite_same_name_same_path_succeeds() {
     .expect("--overwrite of same name + same path must succeed");
 }
 
-/// D5.8.9 / docs/d5.8-resume.md step 7: 3-deep cross-pond chain pins the
+/// D5.8.9 / docs/planning/0077-remote-redesign/d5.8-resume.md step 7: 3-deep cross-pond chain pins the
 /// non-transitive replication invariant.
 ///
 /// Setup:

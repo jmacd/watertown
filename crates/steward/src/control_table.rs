@@ -98,7 +98,7 @@ struct PostCommitMetadata {
 /// the pond's linear chain (`None` at genesis), and this commit object's own
 /// hash.  Computed by [`crate::compute_content_tree_for_table`] plus a
 /// [`sync_store::content::Commit`] fold in the commit path.  See
-/// `docs/content-addressed-pond-design.md` Section 5.3.
+/// `docs/planning/0081-content-addressing/content-addressed-pond-design.md` Section 5.3.
 #[derive(Debug, Clone)]
 pub struct CommitSpine {
     /// Hex BLAKE3 of the commit's root directory tree.

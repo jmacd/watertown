@@ -630,7 +630,7 @@ async fn bidirectional_selects_both_on_a_backup_and_is_refused_on_a_remote() {
 }
 
 // ===========================================================================
-// Storage profiles (docs/storage-profile-design.md)
+// Storage profiles (docs/planning/0096-storage-profiles/storage-profile-design.md)
 // ===========================================================================
 
 /// A profile and an inline connection field together must be refused at apply

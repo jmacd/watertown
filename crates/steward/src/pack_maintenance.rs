@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Production, pack-only physical maintenance for `pond maintain
-//! --collapse-versions N` (`docs/logical-series-identity-design.md`).
+//! --collapse-versions N` (`docs/planning/0097-logical-series/logical-series-identity-design.md`).
 //!
 //! This module never rewrites or deletes an Oplog append row, never
 //! changes a `watertown.series.v3` manifest/tree/commit root, Delta version, or txn
@@ -56,7 +56,7 @@
 //! in both paths: a leaf may span several physical objects, or several
 //! leaves may share one, with leaf boundaries preserved only in each
 //! pack's [`sync_store::content::PackLeafDescriptor`]s -- exactly as
-//! `docs/logical-series-identity-design.md`'s pack design already
+//! `docs/planning/0097-logical-series/logical-series-identity-design.md`'s pack design already
 //! specifies and as existing dual readers
 //! ([`crate::content_pull::fetch_and_verify_file_pack`]) already assume.
 //!

@@ -4,7 +4,7 @@
 //! logical series, and the verification helper that checks a pack against a
 //! decoded series manifest.
 //!
-//! `docs/logical-series-identity-design.md` delivery gate 2. A [`PackIndex`]
+//! `docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 2. A [`PackIndex`]
 //! is deliberately excluded from logical content identity -- it is derived
 //! storage metadata, like Delta file layout -- but it must still prove that
 //! the physical objects it names really do reconstruct a contiguous,
@@ -1008,7 +1008,7 @@ pub fn effective_leaf_schema_fingerprint(
 /// [`super::series_leaf::table_leaf_hash`] over decoded Parquet row groups).
 ///
 /// This performs exactly four checks, matching
-/// `docs/logical-series-identity-design.md`'s pack-acceptance rules:
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`'s pack-acceptance rules:
 ///
 /// 1. **Series hash binding**: `pack.series_hash()` must equal
 ///    `manifest_hash` (the hash under which `manifest` was actually fetched
@@ -1174,7 +1174,7 @@ pub fn verify_complete_pack_against_manifest(
 
 /// Deterministically choose a minimal exact cover of `[0, total_leaf_count)`
 /// from a set of candidate pack indexes already known to belong to
-/// `manifest_hash` (`docs/logical-series-identity-design.md` delivery gate
+/// `manifest_hash` (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate
 /// 3: "Exact-cover selection is deterministic").
 ///
 /// `candidates` is `(pack_hash, decoded PackIndex)` pairs -- `pack_hash` is

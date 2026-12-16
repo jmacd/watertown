@@ -19,7 +19,8 @@ SHORTCODES="${SITE}/reference/sitegen/shortcodes.html"
 for page in "${SITE}/index.html" "${FACTORY}" "${GIT_FACTORY}" "${CSV}" "${GUIDE}" "${SHORTCODES}" "${SITE}/guides/architecture.html"; do
     check '[[ -f "${page}" ]]' "pilot page $(basename "${page}") generated"
 done
-check '[[ "$(find "${SITE}" -name "*.html" -type f | wc -l | tr -d " ")" = 49 ]]' "complete manual renders 49 pages"
+check_contains "${SITE}/index.html" "capsule recovery is navigable" 'href="/watertown/guides/capsule-recovery.html"'
+check_contains "${SITE}/index.html" "instance settings are navigable" 'href="/watertown/reference/settings.html"'
 for format in csv excelhtml hledger jsonlogs oteljson weblog xls; do
     check '[[ -f "${SITE}/reference/formats/${format}.html" ]]' "individual ${format} format page generated"
     check_contains "${SITE}/index.html" "${format} has a direct sidebar link" "href=\"/watertown/reference/formats/${format}.html\""
@@ -58,14 +59,17 @@ mkdir -p "${INPUT}/docs" "${INPUT}/testsuite"
 cp -R "${REPO_ROOT}/docs/manual" "${REPO_ROOT}/docs/templates" "${INPUT}/docs/"
 cp "${REPO_ROOT}/docs/site.yaml" "${REPO_ROOT}/docs/documentation-inventory.json" "${INPUT}/docs/"
 cp -R "${EXAMPLES_ROOT}" "${INPUT}/testsuite/examples"
-python3 - "${REPO_ROOT}" "${INPUT}" <<'PY'
+python3 - "${REPO_ROOT}" "${INPUT}" "${SITE}" <<'PY'
 import json
 from pathlib import Path
 import shutil
 import sys
-root, target = map(Path, sys.argv[1:])
+root, target, site = map(Path, sys.argv[1:])
 catalog = json.loads((root / "docs/documentation-inventory.json").read_text())
+expected = {Path("index.html")}
 for page in catalog["pages"].values():
+    path = Path(page.get("output", page["path"])).relative_to("docs/manual")
+    expected.add(path.with_suffix(".html"))
     if "output" not in page:
         continue
     source = Path(page["path"])
@@ -75,6 +79,9 @@ for page in catalog["pages"].values():
     example = source.with_name("default.yaml")
     if (root / example).is_file():
         shutil.copyfile(root / example, target / example)
+rendered = {path.relative_to(site) for path in site.rglob("*.html")}
+if rendered != expected:
+    raise SystemExit(f"Missing manual pages: {expected - rendered}; unexpected: {rendered - expected}")
 PY
 mkdir -p "${INPUT}/docs/manual/reference/_generated"
 printf '{{ this_must_not_be_discovered /}}\n' > "${INPUT}/docs/manual/reference/_generated/fragment.md"

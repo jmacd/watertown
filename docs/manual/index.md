@@ -8,7 +8,7 @@ Watertown is a small data lake for querying, transforming, and publishing
 industrial telemetry. This is the **current development manual**, not a
 versioned stable-release contract. Public interfaces have compiled reference
 coverage, but cloud/API workflows and full browser interactions are not all
-end-to-end verified. Migration cleanup remains in D11.
+end-to-end verified.
 
 ## Start here
 
@@ -20,6 +20,10 @@ offline example. Learn the exact interfaces in the
 Build a [timeseries site](guides/timeseries-site.md), publish a
 [blog/RSS feed](guides/blog.md), or practice [backup/recovery](guides/operations.md).
 These packages create fresh workspaces and assert results in numbered tests.
+
+For an existing pond, [diagnose a failed job](guides/operations.md#if-a-job-fails),
+check [retention and memory settings](reference/settings.md), or follow the
+[capsule recovery runbook](guides/capsule-recovery.md) for a new identity.
 
 ## Reference
 
@@ -47,10 +51,10 @@ authority, directory locality, query/cache services, transaction boundaries,
 and how to extend the platform without duplicating its infrastructure.
 
 See the [authoring workflow](https://github.com/jmacd/watertown/blob/main/docs/README.md)
-and [migration inventory](https://github.com/jmacd/watertown/blob/main/docs/documentation-inventory.json).
-Only `docs/manual/` is selected as page content; archives and design notes are
-not published. Generated fragments under `_generated/` are excluded from page
-discovery.
+and [documentation inventory](https://github.com/jmacd/watertown/blob/main/docs/documentation-inventory.json).
+The build combines manual pages with component references from the crates.
+[Planning history](https://github.com/jmacd/watertown/tree/main/docs/planning)
+and generated fragments are not standalone manual pages.
 
 [Download compiled metadata](/docs/manual/_generated/inventory.json).
 The footer records the renderer/documentation version and publication source

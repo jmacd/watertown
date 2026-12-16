@@ -263,7 +263,7 @@ async fn test_directory_tree_single_version_per_node() {
         } else if node_id == tinyfs::INDEX_NODE_UUID {
             // The reserved node-manifest index node is created on this first
             // write transaction, so it carries v1 (design
-            // `docs/incremental-content-tree-design.md` Phase 2).
+            // `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Phase 2).
             assert_eq!(
                 versions[0], 1,
                 "Index node ({}) should have v1 when first created",
@@ -304,7 +304,7 @@ async fn test_directory_tree_single_version_per_node() {
 
 #[tokio::test]
 async fn test_index_node_phase2() {
-    // Phase 2 (docs/incremental-content-tree-design.md): the reserved
+    // Phase 2 (docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md): the reserved
     // node-manifest index node is created on the first write, updated as a
     // single collapsed live version thereafter, carries the full node
     // manifest, is excluded from the fold, and is hidden from listings.

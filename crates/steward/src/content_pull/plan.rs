@@ -174,7 +174,7 @@ pub(super) enum ApplyOp {
     /// Unlink a target node that is absent from the source.
     Delete { parent_path: String, name: String },
     /// Create (adopting `node_id`) or append to a native `watertown.series.v3`
-    /// logical series (`docs/logical-series-identity-design.md`, release
+    /// logical series (`docs/planning/0097-logical-series/logical-series-identity-design.md`, release
     /// blocker item 1). Unlike [`ApplyOp::File`], a v2 series carries no
     /// buffered version list here: apply resolves `manifest_hash` back into
     /// the graph's authenticated [`FetchedSeriesV2`], then fetches only pack
@@ -805,7 +805,7 @@ fn replicated_mtime(entry: &ManifestEntry) -> Option<i64> {
 }
 
 /// Decide the suffix of a v2 logical series' leaves the target still needs
-/// (release blocker item 1, `docs/logical-series-identity-design.md`).
+/// (release blocker item 1, `docs/planning/0097-logical-series/logical-series-identity-design.md`).
 ///
 /// A `watertown.series.v3` series' `child_hash` is its manifest hash, which is a pure
 /// function of its whole logical content (leaf hashes, aggregate bounds,

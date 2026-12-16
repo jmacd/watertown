@@ -68,7 +68,7 @@ fn expected_payload_kind(entry_type: EntryType) -> PayloadKind {
 }
 
 /// Fetch, discover, and authenticate a `watertown.series.v3` logical series
-/// (`docs/logical-series-identity-design.md` delivery gate 4).
+/// (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 4).
 ///
 /// This is the series-chain reader. It:
 ///

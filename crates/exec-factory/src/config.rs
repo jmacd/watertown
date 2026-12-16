@@ -4,7 +4,7 @@
 
 //! Configuration schema for the `exec` factory.
 //!
-//! See `docs/exec-factory-design.md` for the full design. This module is
+//! See `docs/planning/0104-exec-factory/exec-factory-design.md` for the full design. This module is
 //! deliberately simpler than that document's sketch in one respect: `inputs`
 //! and `outputs` are exact pond paths or directory prefixes (trailing `/`),
 //! not full glob patterns. Reinventing a glob engine was judged not worth it
@@ -103,7 +103,7 @@ pub struct ExecConfig {
     /// the sandboxed program injecting fake keystrokes back at the
     /// controlling terminal (`TIOCSTI`) -- acceptable only because running
     /// a program interactively is already an explicit, attended choice by
-    /// the operator. See docs/exec-factory-design.md's interactive sessions
+    /// the operator. See docs/planning/0104-exec-factory/exec-factory-design.md's interactive sessions
     /// section.
     #[serde(default)]
     pub interactive: bool,

@@ -54,7 +54,7 @@ pub enum FetchedObject {
     /// object's hash; only its presence is recorded here.
     External,
     /// A verified `watertown.series.v3` logical series
-    /// (`docs/logical-series-identity-design.md` delivery gate 4).
+    /// (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 4).
     ///
     /// By the time this variant exists in [`FetchedGraph::objects`], the
     /// series manifest and selected v4 pack metadata have been fetched and

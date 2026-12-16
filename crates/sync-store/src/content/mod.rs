@@ -3,7 +3,7 @@
 //! Content-addressed object model (the SPACE and spine layers).
 //!
 //! This module implements the pure, lineage-independent hashing primitives
-//! described in `docs/content-addressed-pond-design.md`.  It deals only in
+//! described in `docs/planning/0081-content-addressing/content-addressed-pond-design.md`.  It deals only in
 //! bytes and hashes; it knows nothing about Delta Lake, partitions, or
 //! transactions.  Three object kinds are modeled here:
 //!
@@ -190,7 +190,7 @@ pub(crate) fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Append a `u64`-length-prefixed byte field to `buf`.
 ///
-/// Used by [`series_leaf`] for the fields `docs/logical-series-identity-design.md`
+/// Used by [`series_leaf`] for the fields `docs/planning/0097-logical-series/logical-series-identity-design.md`
 /// specifies as `u64`-framed (the canonical row/file payload and each
 /// variable-width scalar), which can exceed what a `u32` length can address.
 pub(crate) fn push_len_prefixed_u64(buf: &mut Vec<u8>, bytes: &[u8]) {

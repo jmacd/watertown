@@ -7,7 +7,7 @@
 //! The selfmon dashboard renders one card per systemd unit from an append-only
 //! journal `FilePhysicalSeries`. Reading the whole series on every ~1-min build
 //! costs O(total history) memory (see
-//! `docs/journal-status-bounded-memory-design.md`). This module keeps a small,
+//! `docs/planning/0090-journal-status/journal-status-bounded-memory-design.md`). This module keeps a small,
 //! durable sidecar per unit -- last ok/err/peak `(ts, message)`, last-seen, and
 //! a bounded message tail -- maintained by a **version watermark**: each build
 //! folds only journal versions newer than the highest already processed, so the

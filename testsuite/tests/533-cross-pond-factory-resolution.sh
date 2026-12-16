@@ -57,7 +57,7 @@
 # History:
 #   Revived D5.8.6 from a DISABLED-D4 stub that exercised a much-older
 #   set of dynamic-dir / timeseries-join scenarios.  Reset to focus on
-#   D5.7b invariant 2 as documented in docs/d5.8-resume.md § 3.
+#   D5.7b invariant 2 as documented in docs/planning/0077-remote-redesign/d5.8-resume.md § 3.
 #   Modeled on the Rust integration test
 #   `foreign_post_commit_factories_skipped_in_auto_exec` in
 #   crates/cmd/tests/test_remote_cli.rs.

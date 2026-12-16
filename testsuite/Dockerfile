@@ -89,7 +89,7 @@ RUN apt-get update && \
         bubblewrap \
         # Plaintext-accounting tool exercised by the exec factory's
         # series_outputs (append-only Ledger-format journal), see
-        # docs/exec-factory-design.md
+        # docs/planning/0104-exec-factory/exec-factory-design.md
         hledger \
         hledger-ui \
     && rm -rf /var/lib/apt/lists/*

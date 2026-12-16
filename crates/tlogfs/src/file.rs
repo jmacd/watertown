@@ -240,7 +240,7 @@ pub struct OpLogFileWriter {
     opening_record_count: usize,
     /// Exact canonical logical-attributes bytes to persist verbatim, set by
     /// [`FileMetadataWriter::set_logical_attributes`] (release blocker
-    /// item 2, `docs/logical-series-identity-design.md`). Independent of
+    /// item 2, `docs/planning/0097-logical-series/logical-series-identity-design.md`). Independent of
     /// `precomputed_metadata`'s `timestamp_column`-only reconstruction and
     /// applied on top of it in `store_file_content_ref`, so it round-trips
     /// arbitrary attribute keys a source leaf carried, not just the single

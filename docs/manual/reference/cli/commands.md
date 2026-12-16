@@ -33,10 +33,32 @@ commands group their documented subcommands. Global options are listed
 | `emergency erase-bucket` | Destructive external-storage deletion requiring explicit dangerous confirmation. Never part of quickstart, recovery, or routine validation. |
 
 Use the [operations guide](../../guides/operations.md) for ordering, recovery
-boundaries, capsule activation, and maintenance risks. Service-dependent
-commands are not reported as offline-tested just because their parser is
+and maintenance, [instance settings](../settings.md) for retention and memory,
+and the [capsule runbook](../../guides/capsule-recovery.md) for activation.
+Service-dependent commands are not reported as offline-tested just because their parser is
 compiled. Test `214` covers file-backed backup/restore/pull and subsequent
 updates; tests `057`/`100` cover the small query/install workflows.
+
+## Troubleshooting reads
+
+| Symptom | What to check |
+|---|---|
+| A pattern matches nothing | Quote the pattern so the shell passes it to `pond`. Inspect the parent with `pond list` and check the [effective root](../concepts.md#patterns-and-effective-roots). |
+| Output changes when redirected | `cat --format auto` displays queryable data as a table on a terminal but uses raw output when piped. Choose `--format table` or `--format csv` for text. A raw SQL result is Parquet; ordinary raw file reads return bytes. |
+| Copying a CSV as `host+table` fails | `copy` takes its entry type from the source URL. For raw CSV use `host:///path/readings.csv` and query the stored bytes with `csv:///path/in/pond`. `host+table` alone expects Parquet. |
+| A query or reduction cannot find a column | Use `pond describe` on the input and `pond cat --explain` with the same format and pattern as the query. Check column names, time units and the source path before changing the SQL. |
+| A dynamic series looks stale | Check the newest committed input first. Reading a dynamic node doesn't run its collector, pull an upstream pond, or republish a site. See [pipeline troubleshooting](../../guides/timeseries-site.md#diagnose-a-stale-or-empty-chart). |
+
+For a raw file, select the [format provider](../formats/providers.md) that
+matches its contents. For example, with `readings.csv` under a host directory:
+
+```bash
+pond -d "$INPUT_DIR" cat host+csv:///readings.csv --explain
+pond -d "$INPUT_DIR" cat host+csv:///readings.csv --format table --sql 'SELECT * FROM source LIMIT 10'
+```
+
+`LIMIT` restricts the returned rows. It does not guarantee that schema
+discovery or decoding will read only ten records.
 
 <!-- docs:reference cli:commands -->
 ## apply

@@ -85,7 +85,7 @@ pub enum TLogFSError {
     ContentMissingHash,
 
     #[error(
-        "row-rewriting collapse is unsupported for logical-series-v2 (docs/logical-series-identity-design.md): {reason}"
+        "row-rewriting collapse is unsupported for logical-series-v2 (docs/planning/0097-logical-series/logical-series-identity-design.md): {reason}"
     )]
     CollapseUnsupported { reason: String },
 
@@ -93,7 +93,7 @@ pub enum TLogFSError {
     /// real, decodable schema/footer) that decoded to zero rows. This is
     /// rejected at the write choke point rather than allowed through and
     /// left for steward's fold to discover: per
-    /// `docs/logical-series-identity-design.md`'s nonempty-leaf invariant,
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`'s nonempty-leaf invariant,
     /// a table leaf must contain at least one row. Unlike a
     /// `FilePhysicalSeries`, a `TablePhysicalSeries` has no genuinely
     /// leafless append at all (see
@@ -114,7 +114,7 @@ pub enum TLogFSError {
     /// A genuinely empty (zero-byte, leafless) append is only legitimate as
     /// a `FilePhysicalSeries` node's very first version -- release blocker
     /// item 1's zero-leaf-series-materialization support
-    /// (`docs/logical-series-identity-design.md`) depends on that being a
+    /// (`docs/planning/0097-logical-series/logical-series-identity-design.md`) depends on that being a
     /// valid, materializable state. A leafless append to an ALREADY
     /// existing series (`version > 1`) is a different, unsupported case:
     /// steward's source-side content-tree fold (`build_series_manifest`)

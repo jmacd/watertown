@@ -33,7 +33,7 @@ async fn malformed_retention_stops_maintenance_before_compaction() {
 }
 
 /// `Ship::collapse_versions` now performs real, pack-only physical
-/// maintenance instead of gating (`docs/logical-series-identity-design.md`):
+/// maintenance instead of gating (`docs/planning/0097-logical-series/logical-series-identity-design.md`):
 /// once a series exceeds the requested threshold's physical object
 /// count, it is repacked into a bounded physical pack published under
 /// this pond's own `data/_packs`, while every Oplog row, the series'

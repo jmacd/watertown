@@ -22,6 +22,32 @@ roots host URL paths at that directory; `host+csv:///readings.csv` then reads
 host execution or can mutate a pond. A host sitegen build explicitly writes
 the chosen output directory.
 
+## Factory paths and execution
+
+Installing a factory stores a configuration. A dynamic table computes its
+result when read; an executable collector needs a `pond run` invocation.
+Use the absolute path in scripts. For a bare name, `pond run` looks in
+`/system/run/` before `/system/etc/`.
+
+| Pond path | Role |
+|---|---|
+| `/system/run/` | Local executable factories discovered after a changed write. Numeric prefixes such as `00-monitor` set lexical order. |
+| `/system/etc/` | A convention for explicit jobs such as `20-hydrovu` or `90-sitegen`. Other absolute paths work too. |
+| `/system/site/` | A convention for ordinary site inputs such as Markdown and templates. |
+| `/sys/remotes/` | Replicated attachment documents managed by [backup and remote commands](../guides/operations.md#backup-versus-import), not executable factories. |
+
+On an ordinary changed write, Steward commits the data, runs the owning
+pond's automatic factories in path order, then attempts remote publication.
+Read-only hooks share the new committed snapshot; mutating hooks use separate
+write transactions. An imported producer's hooks do not become consumer
+jobs. A failed hook is reported even if the subsequent backup succeeds.
+A write with no changes skips the hooks but can retry publication.
+
+`pond run --read-only /system/run/00-monitor push` reevaluates a configured
+[monitor](factories/monitor-report.md) without collecting data or opening a
+write transaction. Only factories registered for read-only execution support
+this mode. A fresh evaluation timestamp does not imply a fresh observation.
+
 ## URL layers and entry types
 
 URLs have empty authority: `scheme:///path`, not `scheme://hostname/path`.

@@ -7,7 +7,7 @@
 #     - FilePhysicalVersion: a parquet file copied in raw via host:// .
 #     - FileDynamic:         a parquet file exposed by git-ingest.
 #   Cross BOTH cast entry types (series and table) = 4 combinations.
-#   See docs/url-entry-type-casting.md. The same byte-cast powers HydroVu
+#   See docs/planning/0057-hydrovu-archive/url-entry-type-casting.md. The same byte-cast powers HydroVu
 #   resume (find_youngest reading archive max(timestamp) over series://).
 # EXPECTED: All 4 casts query cleanly; a non-Parquet data file casts to a clear
 #   Parquet error rather than an opaque "not queryable" error.

@@ -326,7 +326,7 @@ async fn rebuild_control_preserves_content_roots() -> Result<()> {
 /// Native writes are now always logical-series-v2 (delivery gate 7):
 /// `Ship::collapse_versions` runs pack-only physical maintenance (repacking
 /// over-threshold series into bounded physical packs under `_packs/`,
-/// `docs/logical-series-identity-design.md`) rather than the old
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`) rather than the old
 /// row-rewriting merge, so it succeeds instead of gating, and it still never
 /// produces `collapsed_from`/`collapsed_through` rows on the user's own
 /// `/events.series` -- pack-only maintenance never touches an Oplog row.

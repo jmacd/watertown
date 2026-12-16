@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "Reviewed compiled reference covers public interfaces; D11 migration cleanup remains. Coverage levels describe evidence, not completeness of service/browser testing.",
+  "status": "The manual owns current public interfaces and operator guidance. Coverage levels describe evidence, not completeness of service/browser testing.",
   "metadata_contract": {
     "component_ids": "namespace:name; CLI subcommands use slash-separated paths",
     "page_frontmatter": "doc_id is a plain scalar matching the page key below",
@@ -238,7 +238,7 @@
         "testsuite/tests/502-remote-storage-options-env-expansion.sh",
         "testsuite/tests/003-list-patterns.sh"
       ],
-      "gaps": "Shared concepts and recovery guide are authoritative; D11 retains final historical/duplicate migration cleanup."
+      "gaps": "The file-backed recovery example covers ordinary restore and pull, not portable capsule cutover or cloud operations."
     }
   },
   "exclusions": [
@@ -561,6 +561,12 @@
       ],
       "coverage": "offline-e2e"
     },
+    "guide:capsule-recovery": {
+      "path": "docs/manual/guides/capsule-recovery.md",
+      "components": [],
+      "examples": [],
+      "coverage": "unverified"
+    },
     "guide:operations": {
       "path": "docs/manual/guides/operations.md",
       "components": [],
@@ -736,6 +742,12 @@
     },
     "reference:sql": {
       "path": "docs/manual/reference/factories/sql.md",
+      "components": [],
+      "examples": [],
+      "coverage": "unverified"
+    },
+    "reference:settings": {
+      "path": "docs/manual/reference/settings.md",
       "components": [],
       "examples": [],
       "coverage": "unverified"

@@ -4,7 +4,7 @@
 
 //! `storage-minio` factory: declares how to reach a MinIO deployment.
 //!
-//! See `docs/storage-profile-design.md`.  Like `rate-limit`, a storage profile
+//! See `docs/planning/0096-storage-profiles/storage-profile-design.md`.  Like `rate-limit`, a storage profile
 //! is a **leaf config node**: nothing to compute, nothing to execute.  It
 //! exists so that "this is the MinIO on watershop" is stated once, in the
 //! pond, and referenced by path from every remote that talks to it.

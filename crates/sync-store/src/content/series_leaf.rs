@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Canonical logical-series encoding: `docs/logical-series-identity-design.md`
+//! Canonical logical-series encoding: `docs/planning/0097-logical-series/logical-series-identity-design.md`
 //! delivery gate 1 (schema encoding freeze).
 //!
 //! This module is pure content hashing, exactly like its siblings [`super::tree`]
@@ -46,7 +46,7 @@
 //!   declared width, and present variable-width scalars are a `u64` byte
 //!   length followed by bytes, per the RFC's canonical-scalar rules.
 //! - The leaf preimage itself (built by [`table_leaf_hash`] and
-//!   [`file_leaf_hash`]) follows `docs/logical-series-identity-design.md`'s
+//!   [`file_leaf_hash`]) follows `docs/planning/0097-logical-series/logical-series-identity-design.md`'s
 //!   `logical_leaf` framing exactly: `LEAF_MAGIC`, payload kind, the
 //!   length-prefixed schema fingerprint (empty for a file leaf), the `u64`
 //!   logical count, the length-prefixed canonical payload, explicit
@@ -77,7 +77,7 @@ const SCHEMA_MAGIC: &[u8] = b"watertown.series-schema.v1\n";
 const ROWS_MAGIC: &[u8] = b"watertown.series-rows.v1\n";
 
 /// Domain-separation tag for a leaf preimage, exactly as specified in
-/// `docs/logical-series-identity-design.md`.
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`.
 const LEAF_MAGIC: &[u8] = b"watertown.series-leaf.v1\n";
 
 /// `payload_kind` byte for a table leaf.
@@ -286,7 +286,7 @@ pub(crate) fn encode_canonical_schema_with_magic(
 /// Compute a schema's fingerprint: `blake3` of [`encode_canonical_schema`].
 ///
 /// This is the fixed-size value the `logical_leaf` preimage in
-/// `docs/logical-series-identity-design.md` calls `schema_fingerprint` for a
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md` calls `schema_fingerprint` for a
 /// table leaf.
 ///
 /// # Errors
@@ -606,7 +606,7 @@ pub(crate) fn validate_canonical_attributes(bytes: &[u8]) -> Result<(), String> 
 }
 
 /// Build the `logical_leaf` preimage exactly as specified in
-/// `docs/logical-series-identity-design.md`, and return its `blake3` hash.
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`, and return its `blake3` hash.
 #[allow(clippy::too_many_arguments)]
 fn leaf_hash_with_magic(
     magic: &[u8],
@@ -749,7 +749,7 @@ pub(crate) fn table_leaf_hash_canonical_with_magic(
 /// appended byte range, aggregate event-time bounds, and logical attributes.
 ///
 /// The schema fingerprint is empty and `logical_count` is `bytes.len()`, per
-/// `docs/logical-series-identity-design.md`. See [`table_leaf_hash`] for the
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`. See [`table_leaf_hash`] for the
 /// bounds/attributes absent-vs-empty distinction.
 ///
 /// # Errors
@@ -998,7 +998,7 @@ impl IncrementalTableLeafHasher {
 /// the identical `blake3` leaf hash from a byte stream fed in arbitrary-sized
 /// chunks, rather than requiring the whole leaf's bytes in one buffer.
 ///
-/// `docs/logical-series-identity-design.md` delivery gate 4: a file pack's
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 4: a file pack's
 /// physical objects stream in from a remote blob store and a single logical
 /// leaf may cross a physical-object boundary, so a reader must be able to
 /// hash a leaf's bytes as they arrive rather than buffering the whole leaf
@@ -1098,7 +1098,7 @@ impl IncrementalFileLeafHasher {
     /// worth, as convenient. Callers that must partition a physical object's
     /// bytes across leaf boundaries should feed only the slice belonging to
     /// this leaf at the moment; see the leaf-partitioning contract in
-    /// `docs/logical-series-identity-design.md`'s pack section.
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`'s pack section.
     ///
     /// # Errors
     ///

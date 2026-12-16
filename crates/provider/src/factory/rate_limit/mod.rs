@@ -4,7 +4,7 @@
 
 //! Rate-limit factory: declares a consumption budget as a pond node.
 //!
-//! See `docs/rate-limiter-design.md`.  A `rate-limit` node is a **leaf config
+//! See `docs/planning/0095-rate-limits/rate-limiter-design.md`.  A `rate-limit` node is a **leaf config
 //! node**: it has no content to compute and nothing to execute.  It exists so
 //! that a budget is declared in the pond -- versioned and replicated like any
 //! other config -- and can be referenced by path from whatever it governs.
@@ -38,7 +38,7 @@
 //!
 //! Byte scales are binary only.  An operator who writes `MB` gets an error
 //! naming `MiB` rather than a silent factor-of-1.048576 surprise in a cost
-//! control; see `docs/fallback-antipattern-philosophy.md`.
+//! control; see `AGENTS.md` under "Reviewing storage and catalog reads".
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -7,7 +7,7 @@
 #   full ingest history every build."  The site (consumer) pond mounts
 #   producer ponds read-through and reads their raw oteljson ingest files
 #   through a format provider on every sitegen build.  The format cache
-#   (docs/format-cache-design.md) is supposed to make this incremental:
+#   (docs/planning/0061-format-cache/format-cache-design.md) is supposed to make this incremental:
 #   each immutable file version is parsed once, cached as Parquet under
 #   {POND}/cache/, and reused on later reads.
 #

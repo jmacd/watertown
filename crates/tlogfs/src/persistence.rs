@@ -1274,7 +1274,7 @@ impl State {
     /// through the same stamp/validate choke point every internal write path
     /// uses, or a caller could silently commit a `FilePhysicalSeries`/
     /// `TablePhysicalSeries` row with no logical leaf identity (item 5,
-    /// `docs/logical-series-identity-design.md`).
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`).
     pub async fn add_oplog_entry(&self, mut entry: OplogEntry) -> Result<(), TLogFSError> {
         let _mutation = self.begin_mutation()?;
         // Commit assigns unstamped rows to the local pond. Make that identity
@@ -1318,7 +1318,7 @@ impl State {
     /// directory modified this transaction.  Combined with the committed Delta
     /// rows, this is exactly the post-commit live state, so the steward content
     /// fold can run before the transaction is finalized (design
-    /// `docs/incremental-content-tree-design.md` Section 4, Approach A).
+    /// `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 4, Approach A).
     ///
     /// Read-only: it neither flushes, allocates versions, nor mutates any
     /// transaction state.  Synthesized directory rows carry `version = i64::MAX`
@@ -2690,7 +2690,7 @@ impl InnerState {
     /// Stamp the v2 logical-series identity onto a freshly-constructed
     /// `OplogEntry` and enforce the persisted-leaf invariant before it is
     /// queued for commit (BLOCKER 3,
-    /// `docs/logical-series-identity-design.md`). This is the single choke
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`). This is the single choke
     /// point every write path that can construct a `FilePhysicalSeries` /
     /// `TablePhysicalSeries` row must go through -- `self.records.push`
     /// must never be called directly with such an entry, or a future write
@@ -2719,7 +2719,7 @@ impl InnerState {
     /// (`version > 1`) of an already-existing series -- unlike the
     /// first-version case, that state cannot be reproduced by the v2
     /// replication fold (release blocker item 2,
-    /// `docs/logical-series-identity-design.md`). Returns
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`). Returns
     /// [`TLogFSError::SeriesTableRequiresSchemaBearingFirstVersion`] if a
     /// `TablePhysicalSeries` append is genuinely empty at ANY version
     /// (including the first): unlike a file series, a table series can
@@ -3042,7 +3042,7 @@ impl InnerState {
             entry.collapsed_through = Some(sentinel);
         }
 
-        // Release blocker item 2 (`docs/logical-series-identity-design.md`):
+        // Release blocker item 2 (`docs/planning/0097-logical-series/logical-series-identity-design.md`):
         // adopt exact canonical logical-attributes bytes, when the caller
         // supplied them, in place of whatever `metadata`'s
         // `timestamp_column`-only reconstruction above produced -- done
@@ -3050,7 +3050,7 @@ impl InnerState {
         // the hash from the exact bytes the caller committed to.
         apply_exact_logical_attributes(&mut entry, exact_logical_attributes)?;
 
-        // v2 logical-series identity (`docs/logical-series-identity-design.md`,
+        // v2 logical-series identity (`docs/planning/0097-logical-series/logical-series-identity-design.md`,
         // BLOCKER 3): every write path that can construct a
         // FilePhysicalSeries/TablePhysicalSeries row must go through the
         // shared stamp-then-validate choke point rather than pushing
@@ -4273,7 +4273,7 @@ mod series_bounds_tests;
 #[cfg(test)]
 mod collapse_window_tests;
 
-/// BLOCKER 3 (`docs/logical-series-identity-design.md`): every write path
+/// BLOCKER 3 (`docs/planning/0097-logical-series/logical-series-identity-design.md`): every write path
 /// that can construct a `FilePhysicalSeries`/`TablePhysicalSeries` row must
 /// go through [`InnerState::push_stamped_entry`], not `self.records.push`
 /// directly, so a corrupt (nonempty-but-leafless) row can never reach

@@ -4,7 +4,7 @@
 
 //! Limiter: enforce a `rate-limit` node's policy against ephemeral state.
 //!
-//! See `docs/rate-limiter-design.md`.  The split of responsibilities is the
+//! See `docs/planning/0095-rate-limits/rate-limiter-design.md`.  The split of responsibilities is the
 //! whole point of the design:
 //!
 //! - **Policy lives in the pond.**  A `rate-limit` factory node
