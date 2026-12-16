@@ -12,7 +12,7 @@ The station used to stop ingesting when a device sent a valid message with no me
 | Let the format decide which records contribute rows, identify individual records even when version numbers repeat, and tie derived cache keys to the reader's output. | Steps 3–5 are on `main`: [jmacd/watertown#235](https://github.com/jmacd/watertown/pull/235) and [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236). |
 | Point a wildcard configuration at the correct factory and separate source selection, query planning, and directory handling. | Step 6 merged in [jmacd/watertown#237](https://github.com/jmacd/watertown/pull/237). All numbered repairs are now on `main`. |
 
-The sections below explain the incident and the decisions made at the time. The [debt ledger](debt-ledger.md#where-we-stand) tracks follow-up work separately: all seven [storage and transaction module splits](debt-ledger.md#6-modules-too-large-to-change-safely) are complete on Watertown's `jmacd/more_stable3`, and [deployment-script coverage](debt-ledger.md#7-casparwater-deployment) is on caspar.water's `jmacd/more_stable2`. Those changes have separate merge and deployment decisions.
+**The incident repair plan is complete.** The sections below preserve the diagnosis and the original acceptance criteria. The later storage and transaction cleanup, including all seven module splits, merged in [jmacd/watertown#238](https://github.com/jmacd/watertown/pull/238). Deployment-script coverage merged in [jmacd/caspar.water#84](https://github.com/jmacd/caspar.water/pull/84). For the remaining migration and deployment work, use the [debt ledger status](debt-ledger.md#where-we-stand).
 
 ## Summary
 
@@ -211,7 +211,7 @@ These comments mark seams where two code paths must agree. Each repair step dele
 
 ## Part 3: Repair plan
 
-Keep the steps separately reviewable on the development branch. A step changes behavior only to fix a defect listed above, and the Step 0a harness decides when it is done.
+This is the original plan for the repairs now on `main`. Each step targeted a defect listed above; the Step 0a harness supplied the acceptance criteria.
 
 | Step | Work | Resolves | Depends on |
 |---|---|---|---|
@@ -225,7 +225,7 @@ Keep the steps separately reviewable on the development branch. A step changes b
 | 5 | One resolved read plan per site; derived cache identity | D1, D6 | 3, 4 |
 | 6 | Factory naming; production split of `temporal_reduce` | D8, D9 | 5 |
 
-Steps 0a, 0b, and 0c are independent of each other. Once 0a lands, Steps 1 and 4 can proceed in parallel, and Step 2 joins them when 0b lands.
+Steps 0a, 0b, and 0c were independent. Steps 1 and 4 depended on 0a, and Step 2 depended on both 0a and 0b.
 
 ### Step 0a: Differential harness
 
@@ -303,7 +303,7 @@ Give each live record an identity (for example, its version number plus a record
 
 Resolve once per site and transaction: the contributing records, the decision for each, and each excluded input with its reason. Schema discovery, execution, freshness, lineage, and sidecars all consume that plan. Cache identity becomes the plan's hash plus one declared semantic version per reader or recipe, kept beside the reader and pinned by a golden-output test, so an output change without a version change fails CI. **Done when:** `captured_sites`, `discover_sources`, `resolve_source_files`, `schema_representative`, and `source_range` read the plan, each D6 salt is a declared reader or recipe version under a golden-output test, and harness scenario 3 passes.
 
-**Shipped in [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236), as two shared operations rather than one plan value.** `provider::sources` selects files; `Provider::discover_node_contents` caches record listings used for discovery, lineage and cached reads. Event-time metadata still has a direct listing, and schema inference can create a separate memo. Seven `provider::cache_identity::Recipe` versions are hashes of golden output and replace the hand-edited D6 salts. Harness scenario 3 covers two distinct derived files, an alias and a dangling terminal link. The [debt ledger](debt-ledger.md) tracks remaining callers and coverage.
+**Shipped in [jmacd/watertown#236](https://github.com/jmacd/watertown/pull/236), as two shared operations rather than one plan value.** `provider::sources` selects files; `Provider::discover_node_contents` caches record listings used for discovery, lineage and cached reads. Event-time metadata still has a direct listing, and schema inference can create a separate memo. Seven `provider::cache_identity::Recipe` versions are hashes of golden output and replace the hand-edited D6 salts. Harness scenario 3 covers two distinct derived files, an alias and a dangling terminal link. The ledger records the later [source-selection cleanup](debt-ledger.md#2-rules-with-more-than-one-owner) and [derived-source coverage](debt-ledger.md#4-coverage-left-by-step-5).
 
 ### Step 6: Factory naming and the production split
 
@@ -315,10 +315,10 @@ The exact-source error names `temporal-reduce` as the glob-capable alternative; 
 
 - **Ship correctness apart from optimization.** Archiving the envelope and advancing the offset fixed the stall, and a version without a proof is read in full and gives the right answer. That fix could have merged first; the warm-rollup work would follow in its own PR and pass the harness before merging.
 - **Write the three-line contract first:** what changes in the archive, what changes in the query result, and what work the cache may skip. Name one example that changes only the bytes and one that changes only membership.
-- **Fix the class, then the instance.** When review finds a disagreement, list every copy of the rule before changing one. Until Steps 3 and 5 land, a PR that changes what a version contributes updates every D1 site and lists them in its description.
+- **Fix the class, then the instance.** When review finds a disagreement, list every copy of the rule before changing one. Steps 3 and 5 moved the contribution and source-selection rules out of the D1 call sites so later changes can use their shared implementations.
 - **Make configuration errors name the fix,** and run harness scenarios that use real factory configurations early in CI.
 
 ## Checked and sound
 
 - [`collapse_file_series_for_test`](https://github.com/jmacd/watertown/blob/ad9f75e3/crates/tlogfs/src/persistence.rs#L1518-L1530) writes merged rows that keep only the timestamp column among their attributes, and it is a `#[cfg(test)]` fixture. Its doc comment records that the row-rewriting production collapse is retired, that native-v2 production user series cannot create the merged shape, and that only the reserved manifest index uses the full-history sentinel. OTLP readers treat a version without a proof or `gauge_columns` as unknown and read it in full.
-- The non-required [Audit Rust dependencies](https://github.com/jmacd/watertown/blob/ad9f75e3/.github/workflows/rust-ci.yml#L23-L36) check reports the same 21 RUSTSEC advisories on `main` ([run 46032683436](https://github.com/jmacd/watertown/actions/runs/46032683436)) as on jmacd/watertown#232. Clearing them turns the check green on `main`, so a new advisory shows as a change.
+- At the incident revision, the non-required [Audit Rust dependencies](https://github.com/jmacd/watertown/blob/ad9f75e3/.github/workflows/rust-ci.yml#L23-L36) check reported the same 21 RUSTSEC advisories on `main` ([run 46032683436](https://github.com/jmacd/watertown/actions/runs/46032683436)) as on jmacd/watertown#232.

@@ -9,7 +9,7 @@
 # 210 against a subdir site to verify base_url handling.
 #
 # Prerequisites: Node.js >=22, Docker
-# First-time:    cd testsuite/browser && npm install
+# First-time:    cd testsuite/browser && npm ci
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,6 +17,11 @@ TESTSUITE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TESTS_DIR="${SCRIPT_DIR}/tests"
 PORT=4174
 VITE_PID=""
+
+if [[ ! -d "${SCRIPT_DIR}/node_modules" ]]; then
+    echo "Installing browser test dependencies..."
+    (cd "${SCRIPT_DIR}" && npm ci)
+fi
 
 node --test "${TESTS_DIR}"/*.test.mjs
 
@@ -61,12 +66,6 @@ cleanup() {
     stop_vite
 }
 trap cleanup EXIT
-
-# Ensure dependencies are installed
-if [[ ! -d "${SCRIPT_DIR}/node_modules" ]]; then
-    echo "Installing browser test dependencies..."
-    (cd "${SCRIPT_DIR}" && npm install)
-fi
 
 run_test() {
     local test_file="$1"
