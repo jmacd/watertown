@@ -25,13 +25,29 @@ use tinyfs::PersistenceLayer;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-/// File series information for ObjectStore registry
-#[derive(Debug, Clone)]
-struct FileSeriesInfo {
-    /// FileID for the file series
-    file_id: tinyfs::FileID,
-    /// Version information for all versions in the series
-    versions: Vec<tinyfs::FileVersionInfo>,
+fn object_meta(
+    location: ObjectPath,
+    info: &tinyfs::FileVersionInfo,
+) -> ObjectStoreResult<ObjectMeta> {
+    let last_modified =
+        chrono::DateTime::from_timestamp_micros(info.timestamp).ok_or_else(|| {
+            object_store::Error::Generic {
+                store: "TinyFS",
+                source: format!(
+                    "Invalid timestamp {} (Unix microseconds) for {location} record {}",
+                    info.timestamp,
+                    info.record_name()
+                )
+                .into(),
+            }
+        })?;
+    Ok(ObjectMeta {
+        location,
+        last_modified,
+        size: info.size,
+        e_tag: None,
+        version: None,
+    })
 }
 
 /// TinyFS-backed ObjectStore implementation.
@@ -50,55 +66,6 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
     #[must_use]
     pub fn new(persistence: P) -> Self {
         Self { persistence }
-    }
-
-    /// Create ObjectMeta for a specific version
-    fn create_object_meta_for_version(
-        &self,
-        location: &ObjectPath,
-        series_info: &FileSeriesInfo,
-        version_num: Option<tinyfs::RecordName>,
-    ) -> ObjectStoreResult<ObjectMeta> {
-        match version_num {
-            Some(version) => {
-                // Find the specific version info
-                let version_info = series_info
-                    .versions
-                    .iter()
-                    .find(|v| v.record_name() == version)
-                    .ok_or_else(|| object_store::Error::NotFound {
-                        path: location.to_string(),
-                        source: format!("Version {} not found", version).into(),
-                    })?;
-
-                Ok(ObjectMeta {
-                    location: location.clone(),
-                    last_modified: chrono::Utc::now(), // TODO: use version timestamp
-                    size: version_info.size,
-                    e_tag: None,
-                    version: None,
-                })
-            }
-            None => {
-                // For non-versioned access, use the latest version
-                let latest_version = series_info
-                    .versions
-                    .iter()
-                    .max_by_key(|v| v.record_name())
-                    .ok_or_else(|| object_store::Error::NotFound {
-                        path: location.to_string(),
-                        source: "No versions found".into(),
-                    })?;
-
-                Ok(ObjectMeta {
-                    location: location.clone(),
-                    last_modified: chrono::Utc::now(),
-                    size: latest_version.size,
-                    e_tag: None,
-                    version: None,
-                })
-            }
-        }
     }
 
     /// Extract node ID from ObjectStore path
@@ -228,10 +195,11 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         } else {
             None
         };
-        let versions = if let Some(version) = &resolved {
-            vec![version.info().clone()]
+        let metadata;
+        let info = if let Some(version) = &resolved {
+            version.info()
         } else {
-            match version_num {
+            metadata = match version_num {
                 Some(version) => self
                     .persistence
                     .file_version_info(parsed_path.file_id, version)
@@ -240,9 +208,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                         store: "TinyFS",
                         source: format!("Failed to read file version {version} metadata: {e}")
                             .into(),
-                    })?
-                    .into_iter()
-                    .collect(),
+                    })?,
                 None => self
                     .persistence
                     .list_file_versions(parsed_path.file_id)
@@ -250,27 +216,28 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                     .map_err(|e| object_store::Error::Generic {
                         store: "TinyFS",
                         source: format!("Failed to list file versions: {e}").into(),
-                    })?,
+                    })?
+                    .into_iter()
+                    .max_by_key(tinyfs::FileVersionInfo::record_name),
             }
-        };
-
-        if versions.is_empty() {
-            return Err(object_store::Error::NotFound {
+            .ok_or_else(|| object_store::Error::NotFound {
                 path: location.to_string(),
                 source: "No file versions found".into(),
+            })?;
+            &metadata
+        };
+
+        let version_to_read = info.record_name();
+        if let Some(version) = version_num
+            && version != version_to_read
+        {
+            return Err(object_store::Error::NotFound {
+                path: location.to_string(),
+                source: format!("Version {version} not found").into(),
             });
         }
 
-        // Create FileSeriesInfo dynamically
-        let series_info = FileSeriesInfo {
-            file_id: parsed_path.file_id,
-            versions,
-        };
-        debug!("ObjectStore dynamically discovered file series for series_key: {series_key}");
-
-        // Get version-specific metadata
-        let object_meta =
-            self.create_object_meta_for_version(location, &series_info, version_num)?;
+        let object_meta = object_meta(location.clone(), info)?;
         let size = object_meta.size;
         debug!("ObjectStore file metadata - size: {size}");
         options.check_preconditions(&object_meta)?;
@@ -285,23 +252,6 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             });
         }
 
-        // Read the specific version using persistence layer
-        let version_to_read = match version_num {
-            Some(v) => v,
-            None => {
-                // If no version specified, use the latest available version
-                series_info
-                    .versions
-                    .iter()
-                    .map(tinyfs::FileVersionInfo::record_name)
-                    .max()
-                    .ok_or_else(|| object_store::Error::NotFound {
-                        path: location.to_string(),
-                        source: "No versions available for file series".into(),
-                    })?
-            }
-        };
-
         let response_range = match options.range.as_ref() {
             Some(range) => range
                 .as_range(size)
@@ -315,14 +265,14 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         if options.range.is_some() {
             debug!(
                 "ObjectStore reading version {version_to_read} range {response_range:?} from {}",
-                series_info.file_id
+                parsed_path.file_id
             );
             let bytes = match resolved {
                 Some(version) => version.read_range(response_range.clone()).await,
                 None => {
                     self.persistence
                         .read_file_version_range(
-                            series_info.file_id,
+                            parsed_path.file_id,
                             version_to_read,
                             response_range.clone(),
                         )
@@ -350,7 +300,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             Some(version) => version.open().await,
             None => {
                 self.persistence
-                    .open_file_version(series_info.file_id, version_to_read)
+                    .open_file_version(parsed_path.file_id, version_to_read)
                     .await
             }
         }
@@ -450,21 +400,8 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                                     continue;
                                 }
 
-                                // Use clean path (DataFusion-compatible format)
-                                let clean_path = version_path.clone();
-
-                                debug!("ObjectStore discovered version: {version_path}");
-
-                                let object_meta = ObjectMeta {
-                                    location: ObjectPath::from(clean_path.clone()),
-                                    last_modified: chrono::Utc::now(), // TODO: use actual timestamp from version_info
-                                    size: version_info.size,
-                                    e_tag: None,
-                                    version: None,
-                                };
-                                let size = version_info.size;
-                                debug!("ObjectStore yielding ObjectMeta: path={clean_path}, size={size}");
-                                yield Ok(object_meta);
+                                debug!("ObjectStore yielding ObjectMeta: path={version_path}, size={}", version_info.size);
+                                yield object_meta(ObjectPath::from(version_path), &version_info);
                             }
                         }
                         Err(e) => {
@@ -649,7 +586,12 @@ mod tests {
     use object_store::{GetRange, ObjectStoreExt};
     use tinyfs::{EntryType, FileID, MemoryPersistence, PartID};
 
-    async fn test_store() -> (TinyFsObjectStore<MemoryPersistence>, ObjectPath, Vec<u8>) {
+    async fn test_store() -> (
+        TinyFsObjectStore<MemoryPersistence>,
+        FileID,
+        ObjectPath,
+        Vec<u8>,
+    ) {
         let persistence = MemoryPersistence::default();
         let id = FileID::new_in_partition(
             PartID::root(),
@@ -665,13 +607,11 @@ mod tests {
             &id,
             tinyfs::RecordName::first(1),
         ));
-        (TinyFsObjectStore::new(persistence), path, content)
+        (TinyFsObjectStore::new(persistence), id, path, content)
     }
 
     #[tokio::test]
     async fn each_record_sharing_a_version_number_has_its_own_path() {
-        use futures::TryStreamExt;
-
         let persistence = MemoryPersistence::default();
         let id = FileID::new_in_partition(
             PartID::root(),
@@ -687,35 +627,168 @@ mod tests {
         let records = persistence.list_file_versions(id).await.unwrap();
         let store = TinyFsObjectStore::new(persistence);
 
-        let mut listed: Vec<String> = store
-            .list(Some(&ObjectPath::from(TinyFsPathBuilder::all_versions(
-                &id,
-            ))))
-            .map_ok(|meta| meta.location.to_string())
-            .try_collect()
-            .await
-            .unwrap();
-        listed.sort();
-        let mut expected: Vec<String> = records
-            .iter()
-            .map(|r| TinyFsPathBuilder::specific_version(&id, r.record_name()))
-            .collect();
-        expected.sort();
-        assert_eq!(listed, expected);
-        assert!(listed[1].ends_with("/version/1_1.parquet"), "{listed:?}");
+        let prefix = ObjectPath::from(TinyFsPathBuilder::all_versions(&id));
+        let listed: Vec<_> = store.list(Some(&prefix)).try_collect().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .any(|m| m.location.as_ref().ends_with("/version/1_1.parquet"))
+        );
 
         let mut contents = Vec::new();
-        for path in &listed {
-            let bytes = store.get(&ObjectPath::from(path.as_str())).await.unwrap();
-            contents.push(bytes.bytes().await.unwrap().to_vec());
+        for record in records {
+            let path = ObjectPath::from(TinyFsPathBuilder::specific_version(
+                &id,
+                record.record_name(),
+            ));
+            let head = store.head(&path).await.unwrap();
+            assert_eq!(head.location, path);
+            assert_eq!(head.size, record.size);
+            assert_eq!(head.last_modified.timestamp_micros(), record.timestamp);
+            assert!(listed.contains(&head), "{head:?} missing from {listed:?}");
+            assert_eq!(store.head(&path).await.unwrap(), head);
+            let result = store.get(&path).await.unwrap();
+            assert_eq!(result.meta, head);
+            contents.push(result.bytes().await.unwrap().to_vec());
         }
         contents.sort();
         assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[tokio::test]
+    async fn append_updates_latest_without_changing_the_previous_version() {
+        let (store, id, path, _) = test_store().await;
+        let latest = ObjectPath::from(TinyFsPathBuilder::all_versions(&id));
+        let first = store.head(&path).await.unwrap();
+        assert_eq!(
+            store.head(&latest).await.unwrap(),
+            ObjectMeta {
+                location: latest.clone(),
+                ..first.clone()
+            }
+        );
+
+        store
+            .persistence
+            .store_file_version(id, 2, b"new".to_vec())
+            .await
+            .unwrap();
+        let second = store
+            .persistence
+            .file_version_info(id, tinyfs::RecordName::first(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let new_path = ObjectPath::from(TinyFsPathBuilder::specific_version(
+            &id,
+            second.record_name(),
+        ));
+        let head = store.head(&new_path).await.unwrap();
+        assert_eq!(head.last_modified.timestamp_micros(), second.timestamp);
+        assert_eq!(store.head(&path).await.unwrap(), first);
+        let listed: Vec<_> = store.list(Some(&latest)).try_collect().await.unwrap();
+        assert!(listed.contains(&first) && listed.contains(&head));
+
+        let result = store.get(&latest).await.unwrap();
+        assert_eq!(
+            result.meta,
+            ObjectMeta {
+                location: latest,
+                ..head
+            }
+        );
+        assert_eq!(result.bytes().await.unwrap().as_ref(), b"new");
+    }
+
+    #[tokio::test]
+    async fn conditional_get_uses_the_timestamp_returned_by_head() {
+        let (store, _, path, content) = test_store().await;
+        let head = store.head(&path).await.unwrap();
+        let modified = GetOptions::new().with_if_modified_since(Some(head.last_modified));
+        assert!(matches!(
+            store.get_opts(&path, modified).await,
+            Err(object_store::Error::NotModified { .. })
+        ));
+        assert_eq!(store.persistence.metrics().version_opens, 0);
+
+        let unmodified = GetOptions::new().with_if_unmodified_since(Some(head.last_modified));
+        let result = store.get_opts(&path, unmodified).await.unwrap();
+        assert_eq!(result.meta, head);
+        assert_eq!(result.bytes().await.unwrap().as_ref(), content);
+    }
+
+    #[tokio::test]
+    async fn invalid_timestamp_reports_the_path_and_value() {
+        let (store, id, path, _) = test_store().await;
+        let mut info = store
+            .persistence
+            .list_file_versions(id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        info.timestamp = i64::MAX;
+        let error = object_meta(path.clone(), &info).unwrap_err().to_string();
+        assert!(error.contains(path.as_ref()), "{error}");
+        assert!(error.contains(&info.timestamp.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn datafusion_reuses_the_footer_across_exact_version_heads() {
+        use crate::factory::test_support::create_parquet_from_batch;
+        use arrow_array::record_batch;
+
+        let persistence = MemoryPersistence::default();
+        let fs = tinyfs::FS::new(persistence.clone()).await.unwrap();
+        let batch = record_batch!(("value", Int64, [1_i64, 2])).unwrap();
+        let id = create_parquet_from_batch(&fs, "/data", &batch, EntryType::TablePhysicalVersion)
+            .await
+            .unwrap();
+        let session = utilities::query_session::pond_session().unwrap();
+        let store = register_tinyfs_object_store(&session, persistence.clone()).unwrap();
+        let cache = session
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let prefix = ObjectPath::from(TinyFsPathBuilder::all_versions(&id));
+        let path = store
+            .list(Some(&prefix))
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .location;
+        let url = format!("tinyfs:///{path}");
+
+        assert!(cache.get(&path).is_none());
+        persistence.reset_metrics();
+        _ = session
+            .read_parquet(url.as_str(), Default::default())
+            .await
+            .unwrap();
+        assert!(persistence.metrics().range_reads > 0);
+
+        let cached = cache.get(&path).expect("missing Parquet footer");
+        let current = store.head(&path).await.unwrap();
+        assert!(
+            cached.is_valid_for(&current),
+            "stale footer: cached={:?}, current={current:?}",
+            cached.meta
+        );
+        persistence.reset_metrics();
+        _ = session
+            .read_parquet(url.as_str(), Default::default())
+            .await
+            .unwrap();
+        let metrics = persistence.metrics();
+        assert!(metrics.version_info_reads > 0, "{metrics:?}");
+        assert_eq!(metrics.range_reads, 0, "refetched the footer: {metrics:?}");
+    }
+
+    #[tokio::test]
     async fn get_range_returns_only_requested_version_bytes() {
-        let (store, path, content) = test_store().await;
+        let (store, _, path, content) = test_store().await;
         let bytes = store.get_range(&path, 10..16).await.unwrap();
         assert_eq!(bytes.as_ref(), &content[10..16]);
 
@@ -725,7 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_opts_honors_offset_and_suffix_ranges() {
-        let (store, path, content) = test_store().await;
+        let (store, _, path, content) = test_store().await;
 
         let result = store
             .get_opts(
