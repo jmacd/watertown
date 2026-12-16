@@ -276,7 +276,7 @@ check_contains "${OUTDIR}/explore.js" "vega chart view" 'renderChart'
 check '[ -f "${OUTDIR}/vega-shared.js" ]' "vega-shared.js asset shipped"
 check_contains "${OUTDIR}/explore.js" "explorer imports shared vega module" './vega-shared.js'
 check_contains "${OUTDIR}/vega-shared.js" "vega lazy import" 'vega-bundle.mjs'
-check_contains "${OUTDIR}/vega-shared.js" "vega-lite spec" 'vega-lite/v5'
+check_contains "${OUTDIR}/vega-shared.js" "vega-lite spec" 'vega-lite/v6'
 check_contains "${OUTDIR}/vega-shared.js" "shared spec builder" 'export function buildLineSpec'
 check_contains "${OUTDIR}/explore.js" "editable spec panel" 'explore-spec-editor'
 check_contains "${OUTDIR}/explore.js" "spec apply control" 'Apply spec'

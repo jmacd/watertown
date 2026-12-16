@@ -13,7 +13,7 @@
 // one partition boundary, meaning at most 2 files are fetched per render.
 
 import { initDuckdb, createFileRegistry, rowsToCsv } from "./duckdb-shared.js";
-import { loadVega, buildMetricChartSpec, escapeField } from "./vega-shared.js";
+import { loadVega, buildMetricChartSpec, escapeField, VEGA_LITE_SCHEMA } from "./vega-shared.js";
 
 (async function () {
   "use strict";
@@ -490,7 +490,7 @@ import { loadVega, buildMetricChartSpec, escapeField } from "./vega-shared.js";
     const cols = avgCols.map(escapeField);
     const multi = cols.length > 1;
     return {
-      $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+      $schema: VEGA_LITE_SCHEMA,
       width: "container",
       height: 340,
       // Fit the y extent rather than forcing a zero baseline (meaningless for
