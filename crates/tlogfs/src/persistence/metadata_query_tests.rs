@@ -502,6 +502,97 @@ async fn object_store_version_reads_resolve_record_once() {
 }
 
 #[tokio::test]
+async fn append_preserves_committed_parquet_footer() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::datasource::listing::ListingTableUrl;
+    use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+    use provider::TinyFsPathBuilder;
+    use tokio::io::AsyncWriteExt;
+
+    async fn append(
+        root: &tinyfs::WD,
+        time_ms: i64,
+        mtime: i64,
+    ) -> crate::test_utils::StdTestResult {
+        let bytes =
+            utilities::test_helpers::generate_parquet_with_timestamps(vec![(time_ms, 1.0)])?;
+        let mut writer = root
+            .async_writer_path_with_type("/cpu.series", EntryType::TablePhysicalSeries)
+            .await?;
+        writer.set_mtime(mtime);
+        writer.write_all(&bytes).await?;
+        _ = writer.infer_temporal_bounds().await?;
+        Ok(())
+    }
+
+    const MTIME: i64 = 1_700_000_000_123_456;
+    let (_dir, mut persistence, _) = fixture().await;
+    let tx = persistence.begin_test().await?;
+    let root = tx.root().await?;
+    append(&root, 1000, MTIME).await?;
+    let id = root.get_node_path("/cpu.series").await?.id();
+    tx.commit_test().await?;
+
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let session = &state.session_context;
+    let runtime = session.runtime_env();
+    let version_url = |v| {
+        ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
+            &id,
+            RecordName::first(v),
+        ))
+    };
+    let url = version_url(1)?;
+    let store = runtime.object_store(&url)?;
+    let prefix = Path::from(TinyFsPathBuilder::all_versions(&id));
+    let path = url.prefix();
+    let first = store.head(path).await?;
+    assert_eq!(first.last_modified.timestamp_micros(), MTIME);
+    assert_eq!(store.get(path).await?.meta, first);
+    let listed: Vec<_> = store.list(Some(&prefix)).try_collect().await?;
+    assert_eq!(listed, [first.clone()]);
+
+    let scans = record_scans(&state).await;
+    let reads_content = |scan: &Scan| scan.columns.iter().any(|column| column == "content");
+    _ = session
+        .read_parquet(url.as_str(), Default::default())
+        .await?;
+    assert!(
+        scans.lock().expect("scans").iter().any(reads_content),
+        "cold inference must fetch the footer"
+    );
+    let cache = runtime.cache_manager.get_file_metadata_cache();
+    let cached = cache.get(path).expect("cached v1 footer");
+
+    // A replicated append can have an earlier mtime than the preceding version.
+    append(&tx.root().await?, 2000, MTIME - 1).await?;
+    let second = store.head(version_url(2)?.prefix()).await?;
+    assert_eq!(second.last_modified.timestamp_micros(), MTIME - 1);
+    let current = store.head(path).await?;
+    assert_eq!(current, first);
+    assert!(cached.is_valid_for(&current));
+
+    scans.lock().expect("scans").clear();
+    _ = session
+        .read_parquet(url.as_str(), Default::default())
+        .await?;
+    {
+        let scans = scans.lock().expect("scans");
+        assert!(
+            !scans.iter().any(reads_content),
+            "warm inference read payload: {scans:?}"
+        );
+    }
+    tx.commit_test().await?;
+
+    let tx = persistence.begin_test().await?;
+    let store = provider::TinyFsObjectStore::new(tx.state()?);
+    let listed: Vec<_> = store.list(Some(&prefix)).try_collect().await?;
+    assert_eq!(listed, [first, second]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn object_store_metadata_checks_precede_content_access() {
     use object_store::{GetOptions, GetRange, ObjectStore, path::Path};
 
