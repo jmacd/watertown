@@ -573,7 +573,7 @@ impl<'a> PackSuffix<'a> {
 
 /// Materialize a verified `watertown.series.v3` logical series into the destination
 /// as native tlogfs rows (release blocker item 1,
-/// `docs/logical-series-identity-design.md`).
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`).
 ///
 /// Writes exactly one Oplog append per logical leaf
 /// (`crates/tlogfs/src/series_identity.rs`), in leaf order, skipping every
@@ -636,7 +636,7 @@ async fn materialize_series_v2(
 /// wrote -- exact bytes via
 /// [`tinyfs::FileMetadataWriter::set_logical_attributes`], not just
 /// the single `timestamp_column` key `set_temporal_metadata` alone can
-/// carry (release blocker item 2, `docs/logical-series-identity-design.md`)
+/// carry (release blocker item 2, `docs/planning/0097-logical-series/logical-series-identity-design.md`)
 /// -- so the destination's own `stamp_logical_leaf` recomputes the
 /// identical leaf hash from identical inputs (`min_event_time`,
 /// `max_event_time`, `extended_attributes`).
@@ -698,7 +698,7 @@ fn parse_node_id(node_id: &str) -> Result<NodeID, StewardError> {
 }
 
 /// Stream an external physical object's bytes into a spooled, unlinked
-/// temporary file (`docs/logical-series-identity-design.md` delivery gate
+/// temporary file (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate
 /// 4), verifying its content hash as bytes pass through, so a table pack's
 /// Parquet decoder -- which needs seekable [`parquet::file::reader::ChunkReader`] access, not a
 /// one-pass [`tokio::io::AsyncRead`] -- can be pointed at a real file rather

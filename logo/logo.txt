@@ -19,7 +19,7 @@ FILES
 -----
   logo/watertown-scene-badge.svg  Square rounded badge, viewBox 0 0 256 256.
   logo/watertown-banner.svg       Wide banner: badge (left) + "Watertown" wordmark.
-  logo/PALETTE.md                Color reference.
+  docs/planning/0079-duckpond-logo/PALETTE.md  Color reference.
 
 ==================================================================
 PART 1 - THE BADGE  (logo/watertown-scene-badge.svg)

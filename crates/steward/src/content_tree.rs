@@ -7,7 +7,7 @@
 //! This module reads a pond's live filesystem and folds it into a single
 //! `root_tree_hash` using the content-addressed object model from
 //! [`sync_store::content`].  It is the read-only counterpart to the
-//! commit-time fold described in `docs/content-addressed-pond-design.md`
+//! commit-time fold described in `docs/planning/0081-content-addressing/content-addressed-pond-design.md`
 //! Section 5: it proves the object model against real ponds and answers the
 //! comparison question (Goal 2) -- two ponds (or two subtrees) are identical
 //! iff their tree hashes match -- without persisting anything.
@@ -224,7 +224,7 @@ pub(crate) struct ContentTreeIndex {
     pub series_versions: HashMap<NodeKey, Vec<ObjectHash>>,
     /// Per series node, its ordered *logical leaf* hashes (ascending
     /// version, skipping leafless metadata-only rows) --
-    /// `docs/logical-series-identity-design.md` v2 identity, distinct from
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md` v2 identity, distinct from
     /// `series_versions`' physical blob identity above. Full clone/rebuild and
     /// explicit diagnostics may compare this complete list. Ordinary
     /// incremental pulls instead compare the prior persisted
@@ -949,7 +949,7 @@ fn version_meta(
 /// produces valid hex, so a decode failure here means the persisted row is
 /// corrupt -- a `None` fallback would silently drop a leaf from the series
 /// identity, which is exactly the class of bug
-/// `docs/logical-series-identity-design.md` requires being loud about.
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md` requires being loud about.
 fn parse_optional_object_hash(
     hex: Option<&str>,
     field: &str,
@@ -1094,7 +1094,7 @@ fn hash_child(
                 // versions by hash (D7). Physical blobs stay available for
                 // initial pack publication/fetch even though the series'
                 // identity is now the manifest hash, not a hash over these
-                // blobs (`docs/logical-series-identity-design.md`).
+                // blobs (`docs/planning/0097-logical-series/logical-series-identity-design.md`).
                 sink.put_inline(ContentObjectKind::SeriesManifest, hash, manifest.encode())?;
                 for v in versions.iter() {
                     record_blob(sink, v.blob_hash, v.content.as_deref())?;

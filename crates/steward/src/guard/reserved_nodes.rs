@@ -13,12 +13,12 @@ use tlogfs::transaction_guard::TransactionGuard;
 /// under the root.  Paired with the reserved [`tinyfs::LOG_NODE_UUID`]; each
 /// version is one transparency-log leaf (one encoded commit object).  Excluded
 /// from the content-tree fold and hidden from enumeration (design
-/// `docs/incremental-content-tree-design.md` Section 10, Decision D9).
+/// `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 10, Decision D9).
 const LOG_NODE_NAME: &str = ".pond-commit-log";
 
 /// Persist the pond's node manifest into the reserved index node as part of
 /// this write transaction, before it is finalized (design
-/// `docs/incremental-content-tree-design.md` Phase 2, Approach A).
+/// `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Phase 2, Approach A).
 ///
 /// Write the pond's two reserved nodes -- the derived node-manifest INDEX
 /// node and the authoritative commit-LOG node -- as part of this

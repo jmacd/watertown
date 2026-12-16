@@ -6,7 +6,7 @@
 //! pond input into a sandbox, run a trivial program against it, and commit
 //! the declared output back into the pond as one transaction.
 //!
-//! Requires `bwrap` and Linux namespaces (see `docs/exec-factory-design.md`);
+//! Requires `bwrap` and Linux namespaces (see `docs/planning/0104-exec-factory/exec-factory-design.md`);
 //! ignored on other platforms so `cargo test` passes on macOS dev machines.
 //! Validate on macOS via the Docker loop documented there.
 

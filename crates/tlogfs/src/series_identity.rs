@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Write-time stamping of the v2 logical-series identity
-//! (`docs/logical-series-identity-design.md`) onto `OplogEntry` rows.
+//! (`docs/planning/0097-logical-series/logical-series-identity-design.md`) onto `OplogEntry` rows.
 //!
 //! Every nonempty `FilePhysicalSeries`/`TablePhysicalSeries` append is a
 //! logical leaf. Its identity -- `blake3` over project-defined canonical
@@ -18,7 +18,7 @@
 //!
 //! An **empty** append (the existing "extended-attributes-only" write,
 //! e.g. touching only temporal metadata with zero appended bytes/rows)
-//! creates no logical leaf: `docs/logical-series-identity-design.md`'s
+//! creates no logical leaf: `docs/planning/0097-logical-series/logical-series-identity-design.md`'s
 //! nonempty-leaf invariant disallows an empty logical leaf, so such a row
 //! is stamped with `logical_leaf_hash`/`logical_count` left `None` rather
 //! than being rejected outright, and the fold simply skips rows with no
@@ -46,7 +46,7 @@ use tinyfs::EntryType;
 /// hashing never calls this -- see [`hash_file_series_content`], which
 /// streams external content through [`sync_store::content::IncrementalFileLeafHasher`]
 /// instead of buffering it whole (item 5,
-/// `docs/logical-series-identity-design.md`).
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`).
 async fn load_content_bytes(pond_path: &Path, entry: &OplogEntry) -> Result<Vec<u8>, TLogFSError> {
     if let Some(content) = &entry.content {
         return Ok(content.clone());
@@ -220,7 +220,7 @@ fn decode_parquet_batches(
 /// crate that need to decode a `TablePhysicalSeries` version's Parquet bytes
 /// back into a schema and `RecordBatch`es using the exact same decoder this
 /// module stamps leaf identity from -- currently, steward's initial series
-/// pack publication (`docs/logical-series-identity-design.md`), which must
+/// pack publication (`docs/planning/0097-logical-series/logical-series-identity-design.md`), which must
 /// reconstruct the same logical content this module already hashed at write
 /// time, not a second, possibly-divergent decode path.
 ///

@@ -260,7 +260,7 @@ async fn empty_series_append_stays_leafless_without_erroring() {
     assert!(pending[0].logical_count.is_none());
 }
 
-/// Release blocker item 2 (`docs/logical-series-identity-design.md`): a
+/// Release blocker item 2 (`docs/planning/0097-logical-series/logical-series-identity-design.md`): a
 /// genuinely empty (leafless) append to a `FilePhysicalSeries` node is
 /// only supported as the node's very first version (release blocker
 /// item 1's empty-series-creation state); a LATER leafless append would

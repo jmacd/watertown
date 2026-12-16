@@ -163,7 +163,7 @@ pub async fn named_tables(
 /// The entry types a pattern of `url`'s scheme reads in place of each
 /// `requested` table type. Format schemes read raw files that the format
 /// decodes; an explicit `+series`/`+table` cast also reads data files as
-/// Parquet (docs/url-entry-type-casting.md).
+/// Parquet (docs/planning/0057-hydrovu-archive/url-entry-type-casting.md).
 pub(crate) fn readable_entry_types(
     url: &Url,
     requested: &[EntryType],

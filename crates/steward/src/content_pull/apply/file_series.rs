@@ -222,7 +222,7 @@ async fn feed_file_chunk<'d>(
                 // malicious/corrupt remote could name an enormous count
                 // purely to force a huge allocation before that check ever
                 // runs (release blocker item 3,
-                // `docs/logical-series-identity-design.md`). Grow the
+                // `docs/planning/0097-logical-series/logical-series-identity-design.md`). Grow the
                 // buffer from empty instead of preallocating from it.
                 Some(Vec::new())
             } else {

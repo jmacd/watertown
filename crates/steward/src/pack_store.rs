@@ -4,7 +4,7 @@
 
 //! Local, on-disk `_packs` namespace: the physical-pack-object sidecar and
 //! series/pack advertisement directory a pond's own `pond maintain
-//! --collapse-versions` writes into (`docs/logical-series-identity-design.md`,
+//! --collapse-versions` writes into (`docs/planning/0097-logical-series/logical-series-identity-design.md`,
 //! pack-only physical maintenance).
 //!
 //! This is distinct from [`sync_store::ContentRemote`]'s content-addressed
@@ -650,7 +650,7 @@ pub(crate) async fn read_table_layout_marker(
 /// layout and would otherwise accumulate forever across repeated
 /// append-then-maintain cycles.
 ///
-/// **Concurrent-reader-availability grace period** (`docs/logical-series-identity-design.md`):
+/// **Concurrent-reader-availability grace period** (`docs/planning/0097-logical-series/logical-series-identity-design.md`):
 /// a `pond://` reader ([`crate::content_source::LocalPondSource`]) may have
 /// already listed `series_hash`'s advertisements -- including one this call
 /// is about to find no longer selected -- moments before this maintenance

@@ -2,7 +2,7 @@
 
 //! Pure pack builder/repacker: turns logical leaves already in hand into
 //! physical objects plus a self-verified [`PackIndex`]
-//! (`docs/logical-series-identity-design.md` delivery gate 5).
+//! (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 5).
 //!
 //! This module is exactly as pure as its siblings [`super::series_leaf`],
 //! [`super::series_manifest`], and [`super::series_pack`]: it knows nothing
@@ -914,7 +914,7 @@ fn deterministic_writer_properties(schema: &Schema) -> Result<WriterProperties, 
 /// this module is written with.
 ///
 /// Exposed beyond this module for `steward`'s native v2 materialization
-/// (`docs/logical-series-identity-design.md`), which must re-encode a
+/// (`docs/planning/0097-logical-series/logical-series-identity-design.md`), which must re-encode a
 /// fetched-and-verified table leaf's decoded rows into valid Parquet bytes
 /// before writing them through the destination pond's ordinary series
 /// writer -- using the same deterministic encoder this module already

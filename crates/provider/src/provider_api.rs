@@ -171,7 +171,7 @@ impl Provider {
             // queryable (a data archetype, e.g. a git-ingested FileDynamic
             // Parquet file) reinterprets its bytes as Parquet.  This is the pond
             // analogue of the host cast above and requires no ProviderContext.
-            // See docs/url-entry-type-casting.md.
+            // See docs/planning/0057-hydrovu-archive/url-entry-type-casting.md.
             if matches!(url.entry_type(), Some("table") | Some("series"))
                 && let Some(provider) = self.try_cast_data_node_to_parquet(&url).await?
             {
@@ -1326,7 +1326,7 @@ fn require_versions(
 /// `MemTable`.  This is the shared implementation behind both the pond
 /// `+series`/`+table` cast (`Provider::try_cast_data_node_to_parquet`) and the
 /// timeseries-join builtin path (`SqlDerivedFile::cast_data_node_to_parquet_provider`).
-/// Requires no `ProviderContext`.  See `docs/url-entry-type-casting.md`.
+/// Requires no `ProviderContext`.  See `docs/planning/0057-hydrovu-archive/url-entry-type-casting.md`.
 pub(crate) async fn read_pond_node_as_parquet(
     node_path: &tinyfs::NodePath,
 ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {

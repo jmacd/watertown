@@ -67,7 +67,7 @@ pub struct StewardTransactionGuard<'a> {
     /// `/system/run/*` factory configs and `/sys/remotes/*` attachments
     /// verbatim (they are ordinary namespace entries the capsule preserves),
     /// but the design requires normal dispatch to stay inert until the
-    /// operator explicitly unseals the target (`docs/recovery-capsule-design.md`,
+    /// operator explicitly unseals the target (`docs/planning/0098-recovery-capsules/recovery-capsule-design.md`,
     /// "Active remote safety"). Without this flag, committing a restored
     /// push-mode remote or run config mid-staging would push or execute
     /// against a not-yet-verified, not-yet-sealed pond.

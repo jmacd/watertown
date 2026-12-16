@@ -6,7 +6,7 @@
 //! directory, run an external program inside a sandbox, and commit the
 //! program's declared output files back into the pond as one transaction.
 //!
-//! See `docs/exec-factory-design.md` for the full design; `config.rs` for
+//! See `docs/planning/0104-exec-factory/exec-factory-design.md` for the full design; `config.rs` for
 //! the config schema (and its one deliberate simplification vs. the design
 //! doc: exact paths / directory prefixes, not glob patterns); `stage.rs` for
 //! the pure host-side staging/diff helpers this module drives; `sandbox.rs`

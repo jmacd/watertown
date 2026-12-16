@@ -16,7 +16,7 @@
 //! itself persists with stale contents and is truncated/rewritten by
 //! the next acquirer.
 //!
-//! Reads are intentionally not locked.  See `docs/d5.7-resume.md` for
+//! Reads are intentionally not locked.  See `docs/planning/0077-remote-redesign/d5.7-resume.md` for
 //! the design discussion.
 
 use std::fs::{File, OpenOptions};

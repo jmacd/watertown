@@ -1865,7 +1865,7 @@ async fn test_file_physical_series_version_concatenation() {
 /// Row-rewriting collapse of a multi-version `FilePhysicalSeries` must be
 /// rejected outright: a merged row cannot carry the single persisted logical
 /// leaf hash the persisted-leaf invariant requires (see
-/// `docs/logical-series-identity-design.md` and
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md` and
 /// `TLogFSError::CollapseUnsupported`). This replaces the previous coverage
 /// of a successful collapse-then-append, which committed an unstamped merged
 /// row and is no longer a legal production outcome.  The rejection must not
@@ -2528,7 +2528,7 @@ async fn bounded_and_unbounded_providers_do_not_share_a_cache_entry() {
 /// valid collapse *candidates* for reporting/discovery purposes), but actually
 /// invoking it must be rejected: a re-encoded merged row cannot carry the
 /// single persisted logical leaf hash the persisted-leaf invariant requires
-/// (see `docs/logical-series-identity-design.md` and
+/// (see `docs/planning/0097-logical-series/logical-series-identity-design.md` and
 /// `TLogFSError::CollapseUnsupported`). Every row and its row count must
 /// survive the rejected attempt untouched.
 #[tokio::test]
@@ -3432,7 +3432,7 @@ async fn commit_no_op_returns_none() {
     );
 }
 
-/// Phase-4 memory-plateau guard (see docs/journal-status-bounded-memory-design.md
+/// Phase-4 memory-plateau guard (see docs/planning/0090-journal-status/journal-status-bounded-memory-design.md
 /// §6 "Memory regression guard"). An append-only `FilePhysicalSeries` grows one
 /// version per tick forever. A full read materializes O(total history); an
 /// event-time-bounded read (the fix) must materialize only the versions inside

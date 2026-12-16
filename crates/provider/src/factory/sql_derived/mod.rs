@@ -32,7 +32,7 @@
 //! that cannot use ListingTable, but all file-based operations use the ListingTable approach.
 //!
 //! For detailed architecture, performance analysis, and predicate pushdown strategies,
-//! see [`crates/docs/sql-derived-design.md`](../docs/sql-derived-design.md).
+//! see [`docs/planning/0027-sql-derived/sql-derived-design.md`](https://github.com/jmacd/watertown/blob/main/docs/planning/0027-sql-derived/sql-derived-design.md).
 
 use tinyfs::FileID;
 use tinyfs::ResultExt;
@@ -751,7 +751,7 @@ impl SqlDerivedFile {
     ///
     /// This is the pond analogue of `create_host_parquet_table_provider`:
     /// reached only when a `+series`/`+table` URL cast matched a data file
-    /// (see step 1 in `docs/url-entry-type-casting.md`).  A data file cast as
+    /// (see step 1 in `docs/planning/0057-hydrovu-archive/url-entry-type-casting.md`).  A data file cast as
     /// a series/table yields a single Parquet version read fully into a
     /// `MemTable`.  A non-Parquet file produces a clear "not a valid Parquet
     /// file" error rather than the opaque "not queryable" error.
@@ -943,7 +943,7 @@ impl SqlDerivedFile {
             }
         } else {
             // Not natively queryable.  Under a +series/+table URL cast (step 1 in
-            // docs/url-entry-type-casting.md) a data-archetype node (e.g. a
+            // docs/planning/0057-hydrovu-archive/url-entry-type-casting.md) a data-archetype node (e.g. a
             // git-ingested FileDynamic Parquet archive) reached here; cast it by
             // reading its bytes as Parquet.
             drop(file_guard);
@@ -4133,7 +4133,7 @@ query: ""
 
     /// A data-archetype Parquet node (e.g. a git-ingested FileDynamic archive)
     /// is not natively queryable, but a `series:///` URL cast must read it as a
-    /// single-version series.  See docs/url-entry-type-casting.md.
+    /// single-version series.  See docs/planning/0057-hydrovu-archive/url-entry-type-casting.md.
     #[tokio::test]
     async fn test_series_cast_over_single_data_parquet_file() {
         let (fs, provider_context) = create_test_environment().await;

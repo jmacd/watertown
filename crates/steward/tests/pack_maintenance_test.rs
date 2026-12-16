@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Focused coverage for `steward::pack_maintenance` (`Ship::collapse_versions`,
-//! `docs/logical-series-identity-design.md`) not already exercised by
+//! `docs/planning/0097-logical-series/logical-series-identity-design.md`) not already exercised by
 //! `crates/steward/src/ship.rs`'s own unit tests (file-series repack,
 //! unchanged root/version/manifest, repeat settlement) or
 //! `content_source_pack_test.rs` (fetching a maintenance-published pack's

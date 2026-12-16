@@ -14,7 +14,7 @@ describes the current interfaces on `main`. For a different revision, use the
 | Tune retention or query memory | [Instance settings](manual/reference/settings.md) |
 | Check flags, paths or formats | [Commands](manual/reference/cli/commands.md), [global options](manual/reference/cli/global-options.md), [shared concepts](manual/reference/concepts.md) |
 | Extend Watertown | [Architecture](manual/guides/architecture.md) and [working rules](../AGENTS.md) |
-| Trace a design to its implementation or replacement | [Planning history](planning/README.md) and [source inventory](planning/inventory.md) |
+| Trace a design to its implementation or replacement | [Planning history](planning/README.md) or [find a document by its old path](planning/inventory.md) |
 
 ## Where to make a change
 
@@ -27,7 +27,8 @@ manual, so some source links work only in a preview or on the published site.
 
 Use [site.yaml](site.yaml) for navigation and [the shared fixtures](../testsuite/examples/README.md)
 for executable examples. Edit generated fields at their Rust definitions.
-The overview, planning documents and archive are outside the published manual.
+Historical plans and investigations belong in [numbered effort folders](planning/README.md#adding-to-the-history).
+The overview and planning history are outside the published manual.
 
 ## Obtaining a compatible binary
 

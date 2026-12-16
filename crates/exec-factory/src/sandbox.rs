@@ -4,7 +4,7 @@
 
 //! Linux sandbox invocation via `bubblewrap` (`bwrap`).
 //!
-//! See `docs/exec-factory-design.md` §4. `bwrap` itself is located via
+//! See `docs/planning/0104-exec-factory/exec-factory-design.md` §4. `bwrap` itself is located via
 //! `$PATH` (it is a trusted system sandboxing tool, not the user-supplied
 //! program being sandboxed); the program being run inside the sandbox is
 //! always an absolute path from `ExecConfig`, never `$PATH`-searched.
@@ -24,7 +24,7 @@ const READONLY_SYSTEM_DIRS: &[&str] = &["/usr", "/lib", "/lib64", "/bin", "/sbin
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error(
-        "bwrap not found on $PATH; the exec factory requires Linux + bubblewrap (see docs/exec-factory-design.md)"
+        "bwrap not found on $PATH; the exec factory requires Linux + bubblewrap (see docs/planning/0104-exec-factory/exec-factory-design.md)"
     )]
     BwrapNotFound,
     #[error("failed to spawn sandboxed process: {0}")]
@@ -239,7 +239,7 @@ mod tests {
     }
 
     // Exercises the real `bwrap` binary; only meaningful on Linux (see
-    // docs/exec-factory-design.md) and ignored elsewhere so `cargo test`
+    // docs/planning/0104-exec-factory/exec-factory-design.md) and ignored elsewhere so `cargo test`
     // doesn't fail on macOS dev machines without bwrap installed.
     #[tokio::test]
     #[cfg_attr(not(target_os = "linux"), ignore)]

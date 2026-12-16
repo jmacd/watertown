@@ -22,7 +22,7 @@ use tlogfs::schema::OplogEntry;
 
 /// One v2 series node's manifest plus its ordered live versions, captured
 /// during materialization so a later, separate step can mint an "initial"
-/// pack (`docs/logical-series-identity-design.md`) from the exact same
+/// pack (`docs/planning/0097-logical-series/logical-series-identity-design.md`) from the exact same
 /// content the fold already read, without a second pass over the pond.
 ///
 /// Initial publication uses this to make the current complete series
@@ -47,7 +47,7 @@ pub(crate) struct SeriesPackMaterial {
 /// One version of a series, carrying both its physical blob identity
 /// (materialization/replica-divergence bookkeeping, keyed on raw bytes) and,
 /// when present, its persisted v2 logical-leaf identity
-/// (`docs/logical-series-identity-design.md`). Shared by the full fold
+/// (`docs/planning/0097-logical-series/logical-series-identity-design.md`). Shared by the full fold
 /// and incremental folds so both read the same inputs to the [`SeriesManifest`].
 #[derive(Debug, Clone)]
 pub(crate) struct SeriesVersionData {
@@ -313,7 +313,7 @@ pub(super) fn append_series_manifest(
 /// (skipped when building the ordered leaf sequence and the
 /// `logical_count`/event-bounds aggregates) ONLY when it is truly empty
 /// (`blob_size == 0`) -- a genuine metadata-only touch. A NONEMPTY leafless
-/// live version is corruption (BLOCKER 3, `docs/logical-series-identity-design.md`:
+/// live version is corruption (BLOCKER 3, `docs/planning/0097-logical-series/logical-series-identity-design.md`:
 /// every public write path stamps `stamp_logical_leaf` before a nonempty
 /// series row can commit) and is rejected with an error rather than
 /// silently dropped, since silently skipping it would erase a real logical
@@ -324,7 +324,7 @@ pub(super) fn append_series_manifest(
 /// manifest.
 ///
 /// The returned `VersionMeta` -- the *one* series-level metadata record a v2
-/// series tree entry carries (`docs/logical-series-identity-design.md`,
+/// series tree entry carries (`docs/planning/0097-logical-series/logical-series-identity-design.md`,
 /// rather than one per physical version as v1 did) -- takes its timestamp
 /// and attributes from the latest version that contributed a leaf (the
 /// latest *logical* append), alongside the aggregate event bounds.
@@ -460,7 +460,7 @@ pub(crate) fn build_series_manifest(
 /// publishes (inline or external, [`super::hash_child`]'s
 /// `record_blob` call) alongside the persisted logical leaf hash/count/
 /// schema/bounds/attrs
-/// (`docs/logical-series-identity-design.md`'s persisted-leaf invariant).
+/// (`docs/planning/0097-logical-series/logical-series-identity-design.md`'s persisted-leaf invariant).
 /// The pack index is therefore built by pairing each leaf-bearing version's
 /// already-published physical object with its own persisted per-leaf
 /// metadata -- the exact "one-object-per-append" physical stream, never

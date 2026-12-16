@@ -5,7 +5,7 @@
 //! `storage-azure` factory: declares how to reach an Azure Blob Storage
 //! account.
 //!
-//! See `docs/storage-profile-design.md` §3.2.  Like [`super::storage_minio`],
+//! See `docs/planning/0096-storage-profiles/storage-profile-design.md` §3.2.  Like [`super::storage_minio`],
 //! a storage profile is a **leaf config node**: nothing to compute, nothing to
 //! execute.  It exists so that "this is our Azure account" is stated once, in
 //! the pond, and referenced by path from every remote that talks to it.

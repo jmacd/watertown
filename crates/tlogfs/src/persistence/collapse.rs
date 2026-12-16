@@ -100,7 +100,7 @@ impl State {
         }
 
         // Row-rewriting collapse cannot represent the persisted-leaf
-        // invariant (`docs/logical-series-identity-design.md`): every
+        // invariant (`docs/planning/0097-logical-series/logical-series-identity-design.md`): every
         // nonempty `FilePhysicalSeries` row is exactly one immutable
         // logical leaf with its own persisted `logical_leaf_hash`/
         // `logical_count`, and merging several rows into one physical row
@@ -356,7 +356,7 @@ impl State {
         }
 
         // Row-rewriting collapse cannot represent the persisted-leaf
-        // invariant (`docs/logical-series-identity-design.md`): every
+        // invariant (`docs/planning/0097-logical-series/logical-series-identity-design.md`): every
         // nonempty `TablePhysicalSeries` row is exactly one immutable
         // logical leaf with its own persisted `logical_leaf_hash`/
         // `logical_count`/schema fingerprint, and merging several rows into

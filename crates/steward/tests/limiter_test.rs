@@ -6,7 +6,7 @@
 //! from the pond, window held in the control table, enforcement on a live
 //! push, and usage emitted back into the pond as a durable metric.
 //!
-//! See `docs/rate-limiter-design.md`.
+//! See `docs/planning/0095-rate-limits/rate-limiter-design.md`.
 
 use object_store::memory::InMemory;
 use object_store::{ObjectStoreExt, PutPayload, path::Path as ObjectPath};

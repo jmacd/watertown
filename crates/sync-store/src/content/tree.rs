@@ -7,7 +7,7 @@
 //! `child_hash`) is what gives the design its load-bearing property: equal
 //! `tree_hash` means an identical subtree in a single comparison, and any
 //! change to any descendant changes every ancestor hash on the path to the
-//! root.  See `docs/content-addressed-pond-design.md` Section 4.2.
+//! root.  See `docs/planning/0081-content-addressing/content-addressed-pond-design.md` Section 4.2.
 //!
 //! # `child_hash` by node kind (Section 9)
 //!

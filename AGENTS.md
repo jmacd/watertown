@@ -27,8 +27,8 @@ rules below apply everywhere.
 ## 3. Change discipline
 
 These rules come from jmacd/watertown#232, whose review rounds kept fixing one
-copy of a rule while missing others (see
-`docs/watertown-otlp-retrospective.md`).
+copy of a rule while missing others (see the
+[OTLP retrospective](docs/planning/0107-cleanup-dec-2026/watertown-otlp-retrospective.md)).
 
 - **One concern per commit.** A branch may carry several concerns. Each commit
   holds one, and a correctness fix is its own commit, ahead of any

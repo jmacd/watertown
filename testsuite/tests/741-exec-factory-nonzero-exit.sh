@@ -6,7 +6,7 @@
 #   - `pond run` on an exec node whose program exits nonzero reports an error.
 #   - The output path the program wrote to inside the sandbox is NOT present
 #     in the pond: a failed run commits nothing, by design (see
-#     docs/exec-factory-design.md, "Deletions, failure, and commit semantics").
+#     docs/planning/0104-exec-factory/exec-factory-design.md, "Deletions, failure, and commit semantics").
 set -e
 source check.sh
 

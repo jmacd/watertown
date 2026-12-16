@@ -417,7 +417,7 @@ async fn feed_table_batch(
                 // footer, which would silently diverge from whatever
                 // (nonexistent) bounds the source actually committed to
                 // (release blocker item 2,
-                // `docs/logical-series-identity-design.md`).
+                // `docs/planning/0097-logical-series/logical-series-identity-design.md`).
                 match (d.min_event_time(), d.max_event_time()) {
                     (Some(_), Some(_)) => {
                         let metadata = apply_descriptor_bounds(&mut writer, d);

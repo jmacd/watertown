@@ -1537,7 +1537,7 @@ async fn rebuild_reproduces_source_content() {
 /// the full round trip: the rebuilt pond is content-equal to the source,
 /// materializing every logical leaf in order so the read-side fold's root
 /// tree hash matches (design Section 8.5.3, release blocker item 1 --
-/// `docs/logical-series-identity-design.md`).
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md`).
 #[tokio::test]
 async fn rebuild_reproduces_multi_version_series() {
     let (_t, mut src) = new_pond("series-src").await;
@@ -1827,7 +1827,7 @@ async fn incremental_repull_is_idempotent() {
 /// Appending a version to a source series is mirrored as a suffix-append,
 /// not a recreate: the consumer keeps the leaves it already materialized
 /// and writes only the new one(s) (design Section 8.5.3, release blocker
-/// item 1 -- `docs/logical-series-identity-design.md`).
+/// item 1 -- `docs/planning/0097-logical-series/logical-series-identity-design.md`).
 #[tokio::test]
 async fn series_repull_appends_only_suffix() {
     let (_t, mut src) = new_pond("ser-src").await;

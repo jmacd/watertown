@@ -265,7 +265,7 @@ impl Ship {
     /// whose current physical representation exceeds `threshold` physical
     /// objects into a smaller, bounded set of content-addressed physical
     /// pack objects, published to this pond's own `data/_packs` namespace
-    /// (`docs/logical-series-identity-design.md`).
+    /// (`docs/planning/0097-logical-series/logical-series-identity-design.md`).
     ///
     /// **This never rewrites or deletes a user Oplog append row, never changes
     /// a `watertown.series.v3` manifest/tree/commit root or txn sequence, and
