@@ -16,6 +16,8 @@ pub mod perf_trace;
 pub mod query_session;
 pub mod recording;
 #[cfg(feature = "sprintr")]
+mod recording_cache;
+#[cfg(feature = "sprintr")]
 mod recording_plan;
 #[cfg(feature = "sprintr")]
 mod recording_provider;

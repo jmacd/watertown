@@ -168,6 +168,14 @@ occurrence of a repeated version number), and its versioned address. A
 provider's **rows** and **schema** records show which inputs it actually uses;
 pruning a version's rows can still leave it as a schema representative.
 
+A `datafusion.file_metadata_cache` entity represents one shared runtime
+cache. **Related records** shows path lookups and insertions. **Present**
+means the cache returned an entry for DataFusion to validate. **Previous
+stale** means the entry returned by a put fails DataFusion's size and
+modification-time check against the incoming metadata. The store still
+reports the current time; the version entity preserves the original
+timestamp in microseconds.
+
 In **Span lanes**, use **Label rows by** to switch between the recorded name,
 `watertown.operation` (for example **Find bucket bounds**, **Write sealed
 segment**, or **Recompute hot window**) and `datafusion.operator_context`.

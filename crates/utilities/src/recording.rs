@@ -72,6 +72,12 @@ sprintr_prototype::attributes! {
     pub object_size: u64 = "watertown.io.size";
     /// TinyFS request whose resolution triggered this work
     pub io_request: entity(sprintr_prototype::schema::span) = "watertown.io.request";
+    /// File metadata cache instance serving a lookup
+    pub metadata_cache: entity(file_metadata_cache) = "datafusion.metadata_cache";
+    /// Outcome reported by the file metadata cache
+    pub cache_status: str = "datafusion.cache.status";
+    /// Modification time on the cached object metadata
+    pub cached_modified: str = "datafusion.cache.last_modified";
     /// Modification time returned by the store or supplied for cache insertion
     pub object_modified: str = "watertown.io.last_modified";
 }
@@ -81,6 +87,9 @@ sprintr_prototype::entities! {
     /// One DataFusion TableProvider instance, independent of its catalog aliases
     #[anonymous]
     pub table_provider = "datafusion.table_provider";
+    /// Shared DataFusion file metadata cache
+    #[anonymous]
+    pub file_metadata_cache = "datafusion.file_metadata_cache";
 }
 
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
