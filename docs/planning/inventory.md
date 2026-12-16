@@ -834,7 +834,7 @@ Related: [December 2026 cleanup](#december-2026-cleanup)
 
 ### Building the documentation system
 
-**Partial.** [`60a06ff0`][60a06ff0] introduced the pilot, [`22a0302e`][22a0302e] implemented the export and publishing sequence, and [`1577bae4`][1577bae4] separated Pages from the dependency audit. Later work moved component pages beside their implementations ([`d3ee3a97`][d3ee3a97]). [Publishing subsequently succeeded](https://github.com/jmacd/watertown/actions/runs/49694575307); that resolves the opening D10 uncertainty. D11's residual migration still needs review, including the [CLI compatibility index](#cli-compatibility-index). Keep this plan separate from [current authoring instructions](#manual-authoring).
+**Implemented with follow-up.** [`60a06ff0`][60a06ff0] introduced the pilot, [`22a0302e`][22a0302e] implemented the export and publishing sequence, and [`1577bae4`][1577bae4] separated Pages from the dependency audit. Later work moved component pages beside their implementations ([`d3ee3a97`][d3ee3a97]). [Publishing subsequently succeeded](https://github.com/jmacd/watertown/actions/runs/49694575307). The remaining CLI recipes and operator procedures moved into the manual during the [reference cleanup](#current-references). Search remains deferred.
 
 - [watertown/documentation-system.md](../../watertown/documentation-system.md) · [2026-10-29 · `e75a8a74`](https://github.com/jmacd/watertown/blob/e75a8a74c94cd3f0739a5d3d9d1f898e38651b92/watertown/documentation-system.md) · [jmacd/watertown#214][pr214] on 2026-10-29
 
@@ -869,15 +869,15 @@ This is part two of [post-commit monitoring](#post-commit-monitoring), not an un
 
 Related: [Incremental log prefix verification](#incremental-log-prefix-verification)
 
-## Candidates for current reference
+## Current references
 
-These are placement recommendations, not a certification that the contents are current. Confirm their audiences and inbound links before editing or retiring any of them.
+These seven documents were reviewed separately from the plans. For retired files, the filename links to the last edition at the inventory baseline. Follow the links in the commentary for current guidance.
 
-[Back to the index](README.md#current-reference-candidates)
+[Back to the index](README.md#current-references)
 
 ### Repository overview
 
-**Keep and rewrite.** Began as `OVERVIEW.md` alongside [the rewrite brief](#the-rewrite-brief). [`a937f4d2`][a937f4d2] changed the product name; [`33ce10d5`][33ce10d5] added a later format. A new introduction should orient readers and link to [the manual](../manual/index.md) instead of maintaining parallel CLI examples.
+**Rewritten.** Began as `OVERVIEW.md` alongside [the rewrite brief](#the-rewrite-brief). [`a937f4d2`][a937f4d2] changed the product name; [`33ce10d5`][33ce10d5] added a later format. The overview now follows a reading through the system and leaves command syntax to [the manual](../manual/index.md).
 
 - [docs/watertown-overview.md](../watertown-overview.md) · [2025-06-05 · `48099456`](https://github.com/jmacd/watertown/blob/4809945649974f074c9e3ef264a2a38934fe4d97/OVERVIEW.md) from `OVERVIEW.md` · [jmacd/watertown#10][pr10] on 2025-07-27
 
@@ -889,33 +889,33 @@ These are placement recommendations, not a certification that the contents are c
 
 ### CLI compatibility index
 
-**Keep for review.** This is now largely an index of old anchors, not the source of command definitions. The [manual migration](#building-the-documentation-system) left project-specific recipes and troubleshooting to assess. Preserve old links until their destinations are known.
+**Retired.** The [command reference](../manual/reference/cli/commands.md) owns CLI syntax and read troubleshooting. The remaining material moved to [factory paths](../manual/reference/concepts.md#factory-paths-and-execution) and [pipeline examples](../manual/guides/timeseries-site.md#choose-the-pipeline-before-the-chart). The baseline copy preserves the old heading anchors.
 
-- [docs/cli-reference.md](../cli-reference.md) · [2026-02-03 · `9775becb`](https://github.com/jmacd/watertown/blob/9775becb2c9a22d4d19aa05c67dce7aa822d6f01/docs/cli-reference.md) · [jmacd/watertown#46][pr46] on 2026-02-04
+- [docs/cli-reference.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/cli-reference.md) · [2026-02-03 · `9775becb`](https://github.com/jmacd/watertown/blob/9775becb2c9a22d4d19aa05c67dce7aa822d6f01/docs/cli-reference.md) · [jmacd/watertown#46][pr46] on 2026-02-04
 
 Related: [CLI usability experiments](#cli-usability-experiments)
 
 ### Operator guide
 
-**Keep for review.** [`8a7b9de4`][8a7b9de4] replaced the original text and archived [the pre-D6 edition](#the-first-operator-interface). Reconcile surviving procedures with [manual operations](../manual/guides/operations.md) and the recovery runbook before choosing which guidance remains here.
+**Consolidated.** [`8a7b9de4`][8a7b9de4] replaced the original text and archived [the pre-D6 edition](#the-first-operator-interface). The [operations guide](../manual/guides/operations.md) now covers attachment direction, maintenance and failures; [site previews](../manual/guides/timeseries-site.md#preview-with-local-data) live with site generation.
 
-- [docs/operator-guide.md](../operator-guide.md) · [2026-04-06 · `3c0f7ea2`](https://github.com/jmacd/watertown/blob/3c0f7ea2c30eab7dbfaa81b3e3e9429c4c469d72/docs/operator-guide.md) · [jmacd/watertown#61][pr61] on 2026-04-10
+- [docs/operator-guide.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/operator-guide.md) · [2026-04-06 · `3c0f7ea2`](https://github.com/jmacd/watertown/blob/3c0f7ea2c30eab7dbfaa81b3e3e9429c4c469d72/docs/operator-guide.md) · [jmacd/watertown#61][pr61] on 2026-04-10
 
 ### Configurable settings
 
-**Keep for review.** This records an ongoing convention as well as past work. Check the setting ownership and examples against [the control table](../../crates/steward/src/control_table.rs) and the [CLI](../../crates/cmd/src/cli.rs). Its historical motivation belongs with [maintenance](#coordinating-maintenance).
+**Consolidated.** [Instance settings](../manual/reference/settings.md) distinguishes persisted log retention from process memory limits. The original proposal grew out of [maintenance](#coordinating-maintenance).
 
-- [docs/configurable-settings.md](../configurable-settings.md) · [2026-06-21 · `abb16a64`](https://github.com/jmacd/watertown/blob/abb16a6487a73e8c84606f4c39812a3960f5e684/docs/configurable-settings.md) · [jmacd/watertown#89][pr89] on 2026-06-22
+- [docs/configurable-settings.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/configurable-settings.md) · [2026-06-21 · `abb16a64`](https://github.com/jmacd/watertown/blob/abb16a6487a73e8c84606f4c39812a3960f5e684/docs/configurable-settings.md) · [jmacd/watertown#89][pr89] on 2026-06-22
 
 ### Capsule recovery runbook
 
-**Keep for review.** Separate recovery procedures from [the design](#portable-recovery-capsules). Check the supported formats against [`7e2d01a6`][7e2d01a6] and the [restore command](../../crates/cmd/src/commands/restore.rs) before revising instructions.
+**Migrated.** The [current runbook](../manual/guides/capsule-recovery.md) distinguishes portable import from same-identity restore and the legacy extraction recipe. See [the design](#portable-recovery-capsules) and the format retirement in [`7e2d01a6`][7e2d01a6].
 
-- [docs/capsule-recovery-runbook.md](../capsule-recovery-runbook.md) · [2026-08-27 · `9cee4bb5`](https://github.com/jmacd/watertown/blob/9cee4bb559cff6f0214c8b8136019a6ad7d5dbfa/docs/capsule-recovery-runbook.md) · [jmacd/watertown#147][pr147] on 2026-08-29
+- [docs/capsule-recovery-runbook.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/capsule-recovery-runbook.md) · [2026-08-27 · `9cee4bb5`](https://github.com/jmacd/watertown/blob/9cee4bb559cff6f0214c8b8136019a6ad7d5dbfa/docs/capsule-recovery-runbook.md) · [jmacd/watertown#147][pr147] on 2026-08-29
 
 ### Manual authoring
 
-**Keep and revise.** This is the contributor entry point for the current manual. Keep build and source-ownership instructions here, add navigation to the history, and leave the D01-D11 rationale in [the documentation plan](#building-the-documentation-system).
+**Revised.** The [documentation guide](../README.md) now directs readers to the manual, planning history and contributor workflow. The D01-D11 rationale remains in [the documentation plan](#building-the-documentation-system).
 
 - [docs/README.md](../README.md) · [2026-10-29 · `60a06ff0`](https://github.com/jmacd/watertown/blob/60a06ff023af26c5cee20d643420e539d7a2e32f/docs/README.md) · [jmacd/watertown#214][pr214] on 2026-10-29
 

@@ -193,7 +193,7 @@ Includes and unsupported accounting features fail the export rather than
 publishing partial financial data. The provider infers an unambiguous missing
 posting amount but computes no running balances or valuation. Future factories
 can assemble file sets through YAML; journal includes are not followed.
-See [the journal provider schema and limitations](cli-reference.md#hledger-journal-provider).
+See [the journal provider schema and limitations](../crates/provider/src/format/hledger/documentation.md).
 
 ### Route Types
 

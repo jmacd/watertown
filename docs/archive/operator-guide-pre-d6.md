@@ -5,7 +5,7 @@
 > work (`pond sync`, `pond init --from-backup`, `pond mknod remote
 > /system/run/<N>-backup`, etc.).  The current CLI surface for remote
 > sync is `pond remote add/remove/list`, `pond push`, `pond pull` --
-> see [docs/cli-reference.md](cli-reference.md) and
+> see [docs/cli-reference.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/cli-reference.md) and
 > [docs/remote-redesign.md § D4](remote-redesign.md) for the up-to-date
 > reference.  A full rewrite of this guide is tracked under D6.
 

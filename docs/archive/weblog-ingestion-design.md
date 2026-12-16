@@ -526,4 +526,4 @@ Testsuite scripts exercising the full pipeline:
 - [Journal Log Collection Design](journal-log-collection-design.md) -- similar pattern for systemd logs
 - [Sitegen Design](sitegen-design.md) -- static site generation
 - [DuckPond System Patterns](duckpond-system-patterns.md) -- transaction handling, factory patterns
-- [CLI Reference](cli-reference.md) -- URL schemes, format providers
+- [CLI Reference](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/cli-reference.md) -- URL schemes, format providers

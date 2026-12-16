@@ -31,6 +31,13 @@ example paths and check with sources and criteria meaningful for your pond.
 
 Nonempty checks require real sources and semantic validation. Missing or stale data follows each check's contract and must not be interpreted as a healthy zero. Rendered reports are snapshots, not proof of collector health or alert delivery.
 
+For a `rate-while` check, the monitor associates each measurement interval
+with the last condition at or before its start. An old condition or a gap
+longer than the alignment tolerance excludes that interval. Only intervals
+matching the predicate contribute positive counter deltas and active time.
+The reported rate is change per active hour. Before `minimum_active_time`
+is reached the state is `unknown`, not a measured rate of zero.
+
 An exact source such as `series:///well-depth` is required. If it is missing, the run fails and keeps the last published report. Use a wildcard for an optional input: when it matches no files, the check evaluates with no observations.
 
 <!-- docs:reference factory:monitor-report -->

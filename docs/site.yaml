@@ -72,12 +72,16 @@ sidebar:
         href: /guides/blog.html
       - label: Operations
         href: /guides/operations.html
+      - label: Capsule recovery
+        href: /guides/capsule-recovery.html
   - label: Reference
     children:
       - label: CLI
         href: /reference/cli/commands.html
       - label: Shared concepts
         href: /reference/concepts.html
+      - label: Instance settings
+        href: /reference/settings.html
       - label: Export
         href: /reference/export.html
       - label: Factories

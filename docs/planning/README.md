@@ -1,6 +1,6 @@
 # Watertown planning history
 
-This is a **proposed chronology**, not a list of active work. It groups 207 documents into 108 candidate efforts and historical records, with [seven candidates for current reference](#current-reference-candidates). Nothing has been moved or assigned a permanent number. Follow an effort to its [evidence and original documents](inventory.md).
+This is a **proposed chronology**, not a list of active work. It groups 207 documents into 108 candidate efforts and historical records. [Seven reference documents](#current-references) were reviewed separately. The historical groups have not been moved or numbered. Follow an effort to its [evidence and original documents](inventory.md).
 
 **Three ways in:** [How the filesystem took shape](#the-delta-rewrite) · [Why replication changed](#the-remote-rewrite) · [What led to five-minute monitoring](#december-cleanup-and-a-new-proposal)
 
@@ -161,7 +161,7 @@ Measuring requests, separating logical records from their physical packs, and tr
 | 2026-09-16 | [Post-commit monitoring](inventory.md#post-commit-monitoring) | Implemented with deferrals |
 | 2026-09-27 | [Typed incremental queries](inventory.md#typed-incremental-queries) | Implemented |
 | 2026-10-04 | [External programs as factories](inventory.md#external-programs-as-factories) | Implemented |
-| 2026-10-29 | [Building the documentation system](inventory.md#building-the-documentation-system) | Partial |
+| 2026-10-29 | [Building the documentation system](inventory.md#building-the-documentation-system) | Implemented with follow-up |
 | 2026-11-02 | [First-party site analytics](inventory.md#first-party-site-analytics) | Implemented with a change of design |
 
 ## December cleanup and a new proposal
@@ -175,19 +175,19 @@ The newest proposal is a **second monitoring effort**. [The first](inventory.md#
 | 2026-12-03 | [December 2026 cleanup](inventory.md#december-2026-cleanup) | Implemented with deferrals |
 | 2026-12-15 | [Five-minute water monitoring](inventory.md#five-minute-water-monitoring) | Proposed |
 
-## Current reference candidates
+## Current references
 
-Keep the manual-authoring entry point and rewrite the overview. Review the other five for current instructions or compatibility links before deciding what should remain outside the history. The inventory treats the logo palette, Selfmon investigation and documentation-system plan as historical source material.
+The overview and authoring guide are the two entry points in `docs/`. The table links each historical record to its current home. The logo palette, Selfmon investigation and documentation-system plan belong to the history above.
 
-| First record | Document | Recommendation |
+| First record | Document | Current home |
 |---|---|---|
-| 2025-06-05 | [Repository overview](inventory.md#repository-overview) | Keep and rewrite |
+| 2025-06-05 | [Repository overview](inventory.md#repository-overview) | [Overview](../watertown-overview.md) |
 | 2025-08-08 | [Storage and catalog review rule](inventory.md#storage-and-catalog-review-rule) | [Contributor rules](../../AGENTS.md#reviewing-storage-and-catalog-reads) |
-| 2026-02-03 | [CLI compatibility index](inventory.md#cli-compatibility-index) | Keep for review |
-| 2026-04-06 | [Operator guide](inventory.md#operator-guide) | Keep for review |
-| 2026-06-21 | [Configurable settings](inventory.md#configurable-settings) | Keep for review |
-| 2026-08-27 | [Capsule recovery runbook](inventory.md#capsule-recovery-runbook) | Keep for review |
-| 2026-10-29 | [Manual authoring](inventory.md#manual-authoring) | Keep and revise |
+| 2026-02-03 | [CLI compatibility index](inventory.md#cli-compatibility-index) | [Command reference](../manual/reference/cli/commands.md) |
+| 2026-04-06 | [Operator guide](inventory.md#operator-guide) | [Operations](../manual/guides/operations.md) |
+| 2026-06-21 | [Configurable settings](inventory.md#configurable-settings) | [Instance settings](../manual/reference/settings.md) |
+| 2026-08-27 | [Capsule recovery runbook](inventory.md#capsule-recovery-runbook) | [Capsule recovery](../manual/guides/capsule-recovery.md) |
+| 2026-10-29 | [Manual authoring](inventory.md#manual-authoring) | [Documentation guide](../README.md) |
 
 ## Before moving files
 
