@@ -73,6 +73,30 @@ copy of a rule while missing others (see the
   degraded operation observable and cover both the allowed case and a real
   failure at the layer that owns the decision.
 
+### Maintaining the planning history
+
+- **Find prior work first.** Before drafting, implementing or reviewing a
+  plan, search the [planning history](docs/planning/README.md). Point out
+  related efforts, what shipped and what remains open. Recommend whether
+  the work continues an effort or warrants a new one.
+- **Group by effort.** Follow [Adding to the history](docs/planning/README.md#adding-to-the-history).
+  Keep plans, designs, investigations and retrospectives together under
+  `docs/planning/NNNN-description/`. Reuse the folder for related notes.
+  Give a new decision or later redesign the next unused four-digit number
+  and link the efforts both ways. Never renumber existing folders.
+  Keep current procedures in the [manual](docs/README.md#where-to-make-a-change).
+- **Record the outcome.** In the effort's `README.md`, link the original
+  documents, give the first record date (UTC) and distinguish the proposal
+  from implementation, deferrals and deployment. Cite revisions and PRs
+  as evidence becomes available. A merged plan alone is still **Proposed**.
+  When work changes the outcome, update the introduction and chronological
+  index together. Preserve the original documents' dated claims.
+- **Enforce the layout.** Before committing, check the diff for misplaced
+  plans, including loose files at the repository root, in `docs/` or in a
+  revived `docs/archive/`. Verify the index entry, matching status, document
+  links, related efforts and previous/next navigation. Fix omissions in
+  your changes; flag them as blockers when reviewing others' changes.
+
 ## 4. Validation
 
 Agents run the checks CI runs before tests, and leave tests and benchmarks to
@@ -90,5 +114,6 @@ cargo check --workspace --tests
 - [ ] Did I avoid amend and rebase?
 - [ ] Does each commit carry one concern, with its contract stated?
 - [ ] Did I list every copy of a rule I changed?
+- [ ] Do affected plans follow the [planning history rules](#maintaining-the-planning-history)?
 - [ ] Are all required checks green, with any failure diagnosed?
 - [ ] Am I leaving PR creation and merging to the human?
