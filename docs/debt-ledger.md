@@ -42,7 +42,7 @@ The incremental fold also reports a failed parent lookup when ordering changed d
 
 **Prevention.** [TemporaryTable](../crates/provider/src/temporary_table.rs) owns temporary SQL bindings for CLI queries, exports, rollups, status grids, reports, monitors, and HydroVu compaction. Normal cleanup returns catalog errors; early returns and cancelled operations also clean up, logging any removal failure. An already-removed binding is harmless. Registration reports an occupied name instead of first evicting another query's binding.
 
-The required Clippy check rejects direct `SessionContext::deregister_table` calls outside the guard in production code. Other storage and catalog operations are covered by the [review rule](fallback-antipattern-philosophy.md#reviewing-storage-and-catalog-reads), not a blanket lint: check what a discarded `Result` or `.ok()` would hide, and distinguish a missing record from a read failure.
+The required Clippy check rejects direct `SessionContext::deregister_table` calls outside the guard in production code. Other storage and catalog operations are covered by the [review rule](../AGENTS.md#reviewing-storage-and-catalog-reads), not a blanket lint: check what a discarded `Result` or `.ok()` would hide, and distinguish a missing record from a read failure.
 
 ## 2. Rules with more than one owner
 

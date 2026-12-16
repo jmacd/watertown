@@ -47,8 +47,31 @@ copy of a rule while missing others (see
 - **Mechanical guards over prose.** Enforce rules with a type, a Clippy lint
   (for example `disallowed-methods` in `clippy.toml`), or a differential test
   rather than a comment or a doc instruction.
-- **Failures are loud.** Errors fail fast or are logged as errors; nothing
-  degrades quietly to a default. See `docs/fallback-antipattern-philosophy.md`.
+- **Failures are loud.** Return errors to the caller. When that is impossible,
+  log the failed operation, its target and the error.
+
+### Reviewing storage and catalog reads
+
+- Follow each `Result` to its caller. Only a documented absence (`Ok(None)`
+  or a specific not-found error) can mean "empty" or trigger initialization.
+  Never create a replacement, assume version zero or report success on an
+  arbitrary read failure. Preserve permission, corruption and I/O diagnostics.
+- Check what `.ok()`, `.unwrap_or(false)`, `Err(_)`, `let _ =` and `_ =`
+  discard. `_ = operation()?` propagates the error and discards only the
+  successful value. A missing optional setting can have a default; a failed
+  settings read is a different outcome.
+- Make required state explicit. Pass a transaction guard rather than adding
+  an alternate path for a missing transaction. Keep intentional no-change
+  writes distinct from failed writes. Gate incomplete APIs instead of making
+  callers guess which runtime errors mean "not implemented".
+- Give cleanup one owner. Use `provider::TemporaryTable` for temporary SQL
+  bindings. Finish before returning success; use `finish_with` to preserve
+  both query and cleanup errors. Log cleanup failures in `Drop`.
+- A fallback needs a named trigger and a correctness argument. For example,
+  rebuilding a missing derived cache from authoritative data is valid;
+  returning an empty answer when the source cannot be read is not. Make
+  degraded operation observable and cover both the allowed case and a real
+  failure at the layer that owns the decision.
 
 ## 4. Validation
 

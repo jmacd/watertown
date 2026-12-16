@@ -121,7 +121,7 @@ worse than merely tedious:
    therefore drop every credential it was given and surface as an opaque
    authentication failure, with the configuration looking perfectly correct.
    This is exactly the class of failure
-   [`fallback-antipattern-philosophy.md`](fallback-antipattern-philosophy.md)
+   [the fallback review rule](../AGENTS.md#reviewing-storage-and-catalog-reads)
    exists to reject, sitting in the code today, latent until the first non-S3
    backend arrives.
 

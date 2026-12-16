@@ -274,7 +274,7 @@ and explicit:
   that permits nothing is a configuration mistake, not a policy).
 
 Rejecting rather than guessing is the house position; see
-`docs/fallback-antipattern-philosophy.md`.
+[the fallback review rule](../AGENTS.md#reviewing-storage-and-catalog-reads).
 
 ---
 

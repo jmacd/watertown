@@ -883,9 +883,9 @@ These are placement recommendations, not a certification that the contents are c
 
 ### Storage and catalog review rule
 
-**Keep for review.** The [fallback audit](#the-fallback-audit) produced a rule still linked from the December repairs. [`7507e54a`][7507e54a] revised the guidance. Retain the distinction between expected absence and failed reads even if the older examples move into history.
+**Consolidated.** The [fallback audit](#the-fallback-audit) led to a review rule revised in [`7507e54a`][7507e54a]. [AGENTS.md](../../AGENTS.md#reviewing-storage-and-catalog-reads) now owns the distinction between expected absence and failed reads, transaction requirements and cleanup.
 
-- [docs/fallback-antipattern-philosophy.md](../fallback-antipattern-philosophy.md) · [2025-08-08 · `83addb6c`](https://github.com/jmacd/watertown/blob/83addb6c72905958acc0afcc952ea8c0083fc03a/crates/docs/fallback-antipattern-philosophy.md) from `crates/docs/` · [jmacd/watertown#11][pr11] on 2025-09-15
+- [docs/fallback-antipattern-philosophy.md](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/fallback-antipattern-philosophy.md) · [2025-08-08 · `83addb6c`](https://github.com/jmacd/watertown/blob/83addb6c72905958acc0afcc952ea8c0083fc03a/crates/docs/fallback-antipattern-philosophy.md) from `crates/docs/` · [jmacd/watertown#11][pr11] on 2025-09-15
 
 ### CLI compatibility index
 

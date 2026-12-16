@@ -182,7 +182,7 @@ Keep the manual-authoring entry point and rewrite the overview. Review the other
 | First record | Document | Recommendation |
 |---|---|---|
 | 2025-06-05 | [Repository overview](inventory.md#repository-overview) | Keep and rewrite |
-| 2025-08-08 | [Storage and catalog review rule](inventory.md#storage-and-catalog-review-rule) | Keep for review |
+| 2025-08-08 | [Storage and catalog review rule](inventory.md#storage-and-catalog-review-rule) | [Contributor rules](../../AGENTS.md#reviewing-storage-and-catalog-reads) |
 | 2026-02-03 | [CLI compatibility index](inventory.md#cli-compatibility-index) | Keep for review |
 | 2026-04-06 | [Operator guide](inventory.md#operator-guide) | Keep for review |
 | 2026-06-21 | [Configurable settings](inventory.md#configurable-settings) | Keep for review |

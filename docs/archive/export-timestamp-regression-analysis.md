@@ -62,7 +62,7 @@ This change masks the underlying problem: **DataFusion is creating `year=0/month
 
 ## Current Fallback Anti-Patterns
 
-The export code violates DuckPond's [fallback anti-pattern philosophy](fallback-antipattern-philosophy.md) in multiple places:
+The export code violates DuckPond's [fallback anti-pattern philosophy](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/fallback-antipattern-philosophy.md) in multiple places:
 
 ### 1. HashMap Initialization Fallbacks
 

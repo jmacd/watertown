@@ -255,7 +255,7 @@ impl<'tx> TransactionGuard<'tx> {
 ## Related Documents
 
 - [Transaction Guard Implementation Plan](./transaction-guard-implementation-plan.md) - Foundation architecture
-- [Fallback Anti-Pattern Philosophy](./fallback-antipattern-philosophy.md) - Architectural principles guiding this redesign
+- [Fallback Anti-Pattern Philosophy](https://github.com/jmacd/watertown/blob/ad2a76ae/docs/fallback-antipattern-philosophy.md) - Architectural principles guiding this redesign
 
 ## Notes
 

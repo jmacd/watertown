@@ -38,7 +38,7 @@
 //!
 //! Byte scales are binary only.  An operator who writes `MB` gets an error
 //! naming `MiB` rather than a silent factor-of-1.048576 surprise in a cost
-//! control; see `docs/fallback-antipattern-philosophy.md`.
+//! control; see `AGENTS.md` under "Reviewing storage and catalog reads".
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
