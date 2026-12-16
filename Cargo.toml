@@ -100,7 +100,7 @@ serde_json = "1.0.157"
 schemars = "1"
 serde_qs = "1.1"
 serde_repr = "0.1.19"
-serde_yaml = "0.9.34-deprecated"
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 sha2 = "0.11"
 stacker = "0.1"
 tempfile = "3.8"
