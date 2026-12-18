@@ -13,6 +13,62 @@ use sync_store::content::{ObjectHash, PayloadKind};
 pub struct PackWork {
     pub files: PackKindWork,
     pub tables: PackKindWork,
+    /// Metadata-only estimate, independent of actual reads and writes.
+    pub file_prefix: FilePrefixWork,
+}
+
+/// Observations for selected file series. Matching a prefix never authorizes
+/// skipping a payload read or trusting the bytes of an existing object.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilePrefixWork {
+    /// Commits read once across all selected files.
+    pub commits: usize,
+    /// Ordinary append segments inspected.
+    pub segments: usize,
+    /// Encoded commit, segment and parent manifest bytes read from local storage.
+    pub history_bytes: u64,
+    /// Encoded maintenance indexes read under prior manifest hashes.
+    pub index_bytes: u64,
+    /// Files too short for an ancestor to contain a complete object.
+    pub too_short: usize,
+    /// Files without an earlier local cover in the available history.
+    pub no_predecessor: usize,
+    /// Files whose history search stopped at the lookback limit.
+    pub limit_reached: usize,
+    /// Files whose predecessor layout cannot supply a complete prefix.
+    pub incompatible_layout: usize,
+    /// Files with a matching full-object prefix.
+    pub matched: usize,
+    /// Complete prefix objects and their total length, counted per occurrence.
+    pub objects: usize,
+    pub object_bytes: u64,
+    /// Entire leaves ending within those objects. A leaf spanning the cut
+    /// still requires full verification and contributes nothing here.
+    pub whole_leaves: usize,
+    pub whole_leaf_bytes: u64,
+}
+
+impl FilePrefixWork {
+    pub(super) fn finish(&self, phase: PhaseTimer<'_>) {
+        phase.finish(format_args!(
+            "commits={} segments={} history_bytes={} index_bytes={} \
+             too_short={} no_predecessor={} limit_reached={} incompatible_layout={} \
+             matched={} prefix_objects={} prefix_bytes={} whole_leaves={} whole_leaf_bytes={}",
+            self.commits,
+            self.segments,
+            self.history_bytes,
+            self.index_bytes,
+            self.too_short,
+            self.no_predecessor,
+            self.limit_reached,
+            self.incompatible_layout,
+            self.matched,
+            self.objects,
+            self.object_bytes,
+            self.whole_leaves,
+            self.whole_leaf_bytes,
+        ));
+    }
 }
 
 /// Byte counts describe payloads at each boundary, not physical disk I/O.

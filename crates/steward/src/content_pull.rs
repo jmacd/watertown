@@ -24,6 +24,7 @@ pub use fetch::{
     fetch_object_graph, fetch_object_graph_at_publication, fetch_object_graph_from_acknowledgement,
     fetch_object_graph_since,
 };
+pub(crate) use fetch::{verify_series_extension, verify_series_segment};
 use plan::Destination;
 
 use std::collections::{BTreeMap, BTreeSet};

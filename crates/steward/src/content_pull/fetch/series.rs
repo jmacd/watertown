@@ -371,7 +371,7 @@ async fn fetch_pack(
     Ok(pack)
 }
 
-fn verify_series_segment(
+pub(crate) fn verify_series_segment(
     series_hash: ObjectHash,
     manifest: &SeriesManifest,
     pack: &PackIndex,
@@ -397,7 +397,7 @@ fn verify_series_segment(
     Ok(())
 }
 
-fn verify_series_extension(
+pub(crate) fn verify_series_extension(
     parent_hash: ObjectHash,
     parent: &SeriesManifest,
     series_hash: ObjectHash,

@@ -81,6 +81,10 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
     let discovery = phase(&first, "pack", "discover");
     assert!(discovery.contains("selected=1 "));
     assert!(discovery.contains("file_no_cover=1 file_relayout=0"));
+    let prefix = phase(&first, "pack", "prefix");
+    assert!(prefix.contains("commits=0 segments=0"));
+    assert!(prefix.contains("too_short=1 "));
+    assert!(phase(&warm, "pack", "prefix").contains("too_short=0 "));
     for run in [&first, &warm] {
         let detail = run
             .lines()

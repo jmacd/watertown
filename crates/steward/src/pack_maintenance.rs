@@ -76,12 +76,13 @@
 //! already repacked to its achievable bounded floor is never re-flagged
 //! (see [`discover_candidates`]'s candidacy test).
 
+mod prefix;
 mod work;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-pub use work::{PackKindWork, PackWork};
+pub use work::{FilePrefixWork, PackKindWork, PackWork};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -259,6 +260,8 @@ struct DiscoveredSeries {
     /// [`PackCandidateOutcome::AlreadyBounded`] series that never gets a
     /// fresh repack this run (requirement 2).
     existing_pack_hash: Option<ObjectHash>,
+    /// Shadow prediction only. Compare against the fully rebuilt file before publication.
+    predicted_prefix: Vec<ObjectHash>,
 }
 
 /// Discovery's per-series verdict, before any mutation.
@@ -694,6 +697,7 @@ fn classify_discovery(survey: &[V2SeriesSurvey], threshold: usize) -> Vec<Discov
                     current_physical_objects: details.current_physical_objects,
                     proposed_physical_objects: details.proposed_physical_objects,
                     existing_pack_hash: details.existing_pack_hash,
+                    predicted_prefix: Vec::new(),
                 };
                 // The second clause is what makes discovery settle: a
                 // series already at its achievable bounded floor is never
@@ -1428,6 +1432,15 @@ async fn repack_series(
             )));
         }
     };
+    if !index
+        .physical_object_hashes()
+        .starts_with(&series.predicted_prefix)
+    {
+        return Err(StewardError::Content(format!(
+            "file series {}: previous pack prefix disagrees with full rebuild",
+            series.series_hash
+        )));
+    }
     let pack_hash = pack_store::publish_pack_index(pond_root, series.series_hash, &index).await?;
 
     if series.entry_type == EntryType::TablePhysicalSeries {
@@ -1518,7 +1531,7 @@ pub(crate) async fn run_pack_maintenance(
     let mut report = PackMaintenanceReport::default();
     let phase = PhaseTimer::start("pack", "discover");
     let survey = survey_all_v2_series(ship, Some(threshold), &mut report.work).await?;
-    let discovered = classify_discovery(&survey, threshold);
+    let mut discovered = classify_discovery(&survey, threshold);
     let pond_root = ship.pond_path().to_path_buf();
     let table = ship.data_persistence().table().clone();
     let pond_id = ship.data_persistence().pond_id().to_string();
@@ -1566,6 +1579,10 @@ pub(crate) async fn run_pack_maintenance(
         discovered.len(),
         requested_content.len(),
     );
+    let phase = PhaseTimer::start("pack", "prefix");
+    prefix::observe(ship, &mut discovered, &mut report.work.file_prefix).await?;
+    report.work.file_prefix.finish(phase);
+
     let phase = PhaseTimer::start("pack", "spool");
     let mut inline_content = content_tree::spool_series_inline_content(
         table,

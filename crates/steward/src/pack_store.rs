@@ -66,7 +66,7 @@ pub(crate) fn pack_series_dir(pond_root: &Path, series_hash: ObjectHash) -> Path
 
 /// One physical pack object's on-disk path: `data/_packs/objects/<hex>`.
 #[must_use]
-fn pack_object_path(pond_root: &Path, object_hash: ObjectHash) -> PathBuf {
+pub(crate) fn pack_object_path(pond_root: &Path, object_hash: ObjectHash) -> PathBuf {
     pack_objects_dir(pond_root).join(object_hash.to_hex())
 }
 

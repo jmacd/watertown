@@ -1080,6 +1080,25 @@ async fn collapse_versions_produces_a_pack_whose_leaf_spans_a_physical_object_bo
          LocalPondSource, must reconstruct the original series content byte-for-byte, proving \
          the middle leaf's split across two physical objects was reassembled correctly"
     );
+    drop(source);
+
+    let mut ship = Ship::open_pond(&pond_path).await.expect("reopen");
+    ship.write_transaction(&meta("extend-boundary"), async |fs| {
+        let root = fs.root().await?;
+        let mut writer = root
+            .async_writer_path_with_type("/data/boundary.series", EntryType::FilePhysicalSeries)
+            .await?;
+        writer.write_all(b"x").await.map_other()?;
+        writer.shutdown().await.map_other()?;
+        Ok(())
+    })
+    .await
+    .expect("append past boundary");
+    let work = ship.collapse_versions(1).await.expect("repack").pack_work;
+    assert_eq!(work.file_prefix.object_bytes, four_mib);
+    assert_eq!(work.file_prefix.whole_leaves, 1);
+    assert_eq!(work.file_prefix.whole_leaf_bytes, LEAF_BYTES as u64);
+    assert_eq!(work.files.leaf_input_bytes, total + 1);
 }
 
 /// If a repack fails after durably writing its physical objects but before
@@ -1680,6 +1699,13 @@ async fn pack_work_separates_mixed_file_and_table_inputs_across_reopen() {
             .expect("repack after two appends");
         let files = report.pack_work.files;
         let tables = report.pack_work.tables;
+        let prediction = report.pack_work.file_prefix;
+        assert_eq!(prediction.matched, 1, "only the file is eligible");
+        assert_eq!(prediction.segments, 2, "two distinct append commits");
+        assert_eq!(prediction.objects, prefix);
+        assert_eq!(prediction.whole_leaves, prefix);
+        assert_eq!(prediction.whole_leaf_bytes, (prefix * OBJECT) as u64);
+        assert_eq!(files.leaf_input_bytes - prediction.whole_leaf_bytes, 18);
         assert_eq!(report.content_delta_scans, 1);
         assert_eq!(files.requested_versions, prefix + 4);
         assert_eq!(tables.requested_versions, 4);
@@ -1792,6 +1818,21 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
         .expect("root after append")
         .root_tree_hash;
 
+    // A missing advertised object is damage, not a cold lookup. Fail before
+    // the full rebuild can replace it and mask the loss.
+    let object = steward::get_data_path(&pond_path)
+        .join(sync_store::pack_keys::PACKS_ROOT)
+        .join("objects")
+        .join(first_pack.physical_object_hashes()[0].to_hex());
+    let saved = temp_dir.path().join("saved-prefix");
+    std::fs::rename(&object, &saved).expect("hide prefix object");
+    let error = ship.collapse_versions(1).await.expect_err("missing prefix");
+    assert!(
+        error.to_string().contains("previous pack object"),
+        "{error}"
+    );
+    std::fs::rename(&saved, &object).expect("restore prefix object");
+
     let incremental_report = ship
         .collapse_versions(1)
         .await
@@ -1808,6 +1849,13 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
     );
     // Baseline for 0109: write deduplication still reads and hashes the old prefix.
     let files = incremental_report.pack_work.files;
+    let prediction = incremental_report.pack_work.file_prefix;
+    assert_eq!(prediction.matched, 1);
+    assert_eq!(prediction.segments, 1);
+    assert_eq!(prediction.index_bytes, first_pack.encode().len() as u64);
+    assert_eq!(prediction.whole_leaves, 2);
+    assert_eq!(prediction.whole_leaf_bytes, 2 * LEAF_BYTES as u64);
+    assert_eq!(prediction.object_bytes, files.bytes_reused);
     assert_eq!(files.requested_versions, 4);
     assert_eq!(files.delta_rows, 4);
     assert_eq!(files.delta_bytes, 0);
@@ -1889,6 +1937,8 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
     assert_eq!(settled.pack_work.files.requested_versions, 0);
     assert_eq!(settled.pack_work.files.external_bytes, 0);
     assert_eq!(settled.pack_work.files.leaf_input_bytes, 0);
+    assert_eq!(settled.pack_work.file_prefix.commits, 0);
+    assert_eq!(settled.pack_work.file_prefix.matched, 0);
 }
 
 #[tokio::test]
