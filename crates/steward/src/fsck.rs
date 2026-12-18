@@ -301,12 +301,12 @@ pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardE
                     });
                 }
             }
-            errors.sort_unstable_by(|a, b| {
-                (&a.pond_id, &a.part_id, &a.node_id, a.version)
-                    .cmp(&(&b.pond_id, &b.part_id, &b.node_id, b.version))
-            });
-            pack_objects_checked = verify_local_packs(ship.pond_path(), &mut pack_errors).await?;
         }
+        errors.sort_unstable_by(|a, b| {
+            (&a.pond_id, &a.part_id, &a.node_id, a.version)
+                .cmp(&(&b.pond_id, &b.part_id, &b.node_id, b.version))
+        });
+        pack_objects_checked = verify_local_packs(ship.pond_path(), &mut pack_errors).await?;
     }
 
     Ok(FsckReport {
