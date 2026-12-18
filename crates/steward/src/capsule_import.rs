@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Generic staged import: materialize a downloaded `pondcapsule.4` into a
-//! brand-new pond (`docs/recovery-capsule-design.md`, "Generic staged import").
+//! brand-new pond (`docs/planning/0098-recovery-capsules/recovery-capsule-design.md`, "Generic staged import").
 //!
 //! [`import_capsule`] implements the staged, resumable import:
 //!
@@ -244,7 +244,7 @@ pub struct CapsuleActivationReport {
 /// brand-new pond at `target`.
 ///
 /// `capsule_dir` is the directory containing the capsule's `recovery/` tree
-/// (as documented by `docs/recovery-capsule-design.md`, "Downloaded capsule
+/// (as documented by `docs/planning/0098-recovery-capsules/recovery-capsule-design.md`, "Downloaded capsule
 /// layout"); it is only ever opened for reading. `target` must not already
 /// exist; `birthplace` is the immutable label recorded for the freshly
 /// minted target pond identity (see [`Ship::create_pond`]).
@@ -2399,7 +2399,7 @@ fn leaf_meta(leaf: &CapsuleLeaf) -> VersionMeta {
 /// Recreate a physical node whose every source version was empty (zero bytes
 /// or zero rows) -- a state `pondcapsule.4` cannot represent as a logical
 /// leaf (`capsule_leaf_hash` rejects an empty leaf; see
-/// `docs/recovery-capsule-design.md`). Any schema-carrying Parquet objects
+/// `docs/planning/0098-recovery-capsules/recovery-capsule-design.md`). Any schema-carrying Parquet objects
 /// the source still declared are copied verbatim, one per version, so at
 /// least the physical schema survives; a node with no objects at all (a
 /// plain empty file) gets a single empty version so its path and entry type

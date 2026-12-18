@@ -1,4 +1,4 @@
-use super::{COLLAPSE_FANOUT, choose_collapse_window};
+use super::collapse::{COLLAPSE_FANOUT, choose_collapse_window};
 use crate::schema::OplogEntry;
 use provider::size_tier::size_class;
 

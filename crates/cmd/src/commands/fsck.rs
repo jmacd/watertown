@@ -20,6 +20,9 @@
 //!
 //! `--verbose` additionally prints a per-partition breakdown and content
 //! statistics.  The command exits non-zero if any content check fails.
+//! It also exits non-zero, listing each affected series and version, when a
+//! series version number is held by more than one live record: steward
+//! manifests cannot represent such a pond, so no root checksum exists for it.
 #![allow(clippy::print_stdout)]
 
 use crate::common::ShipContext;

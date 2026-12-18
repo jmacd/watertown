@@ -238,7 +238,7 @@ pub struct OplogEntry {
     pub collapsed_from: Option<i64>,
 
     /// The immutable logical-series identity of this append
-    /// (`docs/logical-series-identity-design.md`): `blake3` (hex) of the
+    /// (`docs/planning/0097-logical-series/logical-series-identity-design.md`): `blake3` (hex) of the
     /// `watertown.series-leaf.v1` preimage over this version's canonical logical
     /// bytes (`sync_store::content::file_leaf_hash` /
     /// `table_leaf_hash`), computed once at write time and never recomputed

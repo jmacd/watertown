@@ -27,8 +27,8 @@ rules below apply everywhere.
 ## 3. Change discipline
 
 These rules come from jmacd/watertown#232, whose review rounds kept fixing one
-copy of a rule while missing others (see
-`docs/watertown-otlp-retrospective.md`).
+copy of a rule while missing others (see the
+[OTLP retrospective](docs/planning/0107-cleanup-dec-2026/watertown-otlp-retrospective.md)).
 
 - **One concern per commit.** A branch may carry several concerns. Each commit
   holds one, and a correctness fix is its own commit, ahead of any
@@ -47,8 +47,55 @@ copy of a rule while missing others (see
 - **Mechanical guards over prose.** Enforce rules with a type, a Clippy lint
   (for example `disallowed-methods` in `clippy.toml`), or a differential test
   rather than a comment or a doc instruction.
-- **Failures are loud.** Errors fail fast or are logged as errors; nothing
-  degrades quietly to a default. See `docs/fallback-antipattern-philosophy.md`.
+- **Failures are loud.** Return errors to the caller. When that is impossible,
+  log the failed operation, its target and the error.
+
+### Reviewing storage and catalog reads
+
+- Follow each `Result` to its caller. Only a documented absence (`Ok(None)`
+  or a specific not-found error) can mean "empty" or trigger initialization.
+  Never create a replacement, assume version zero or report success on an
+  arbitrary read failure. Preserve permission, corruption and I/O diagnostics.
+- Check what `.ok()`, `.unwrap_or(false)`, `Err(_)`, `let _ =` and `_ =`
+  discard. `_ = operation()?` propagates the error and discards only the
+  successful value. A missing optional setting can have a default; a failed
+  settings read is a different outcome.
+- Make required state explicit. Pass a transaction guard rather than adding
+  an alternate path for a missing transaction. Keep intentional no-change
+  writes distinct from failed writes. Gate incomplete APIs instead of making
+  callers guess which runtime errors mean "not implemented".
+- Give cleanup one owner. Use `provider::TemporaryTable` for temporary SQL
+  bindings. Finish before returning success; use `finish_with` to preserve
+  both query and cleanup errors. Log cleanup failures in `Drop`.
+- A fallback needs a named trigger and a correctness argument. For example,
+  rebuilding a missing derived cache from authoritative data is valid;
+  returning an empty answer when the source cannot be read is not. Make
+  degraded operation observable and cover both the allowed case and a real
+  failure at the layer that owns the decision.
+
+### Maintaining the planning history
+
+- **Find prior work first.** Before drafting, implementing or reviewing a
+  plan, search the [planning history](docs/planning/README.md). Point out
+  related efforts, what shipped and what remains open. Recommend whether
+  the work continues an effort or warrants a new one.
+- **Group by effort.** Follow [Adding to the history](docs/planning/README.md#adding-to-the-history).
+  Keep plans, designs, investigations and retrospectives together under
+  `docs/planning/NNNN-description/`. Reuse the folder for related notes.
+  Give a new decision or later redesign the next unused four-digit number
+  and link the efforts both ways. Never renumber existing folders.
+  Keep current procedures in the [manual](docs/README.md#where-to-make-a-change).
+- **Record the outcome.** In the effort's `README.md`, link the original
+  documents, give the first record date (UTC) and distinguish the proposal
+  from implementation, deferrals and deployment. Cite revisions and PRs
+  as evidence becomes available. A merged plan alone is still **Proposed**.
+  When work changes the outcome, update the introduction and chronological
+  index together. Preserve the original documents' dated claims.
+- **Enforce the layout.** Before committing, check the diff for misplaced
+  plans, including loose files at the repository root, in `docs/` or in a
+  revived `docs/archive/`. Verify the index entry, matching status, document
+  links, related efforts and previous/next navigation. Fix omissions in
+  your changes; flag them as blockers when reviewing others' changes.
 
 ## 4. Validation
 
@@ -67,5 +114,6 @@ cargo check --workspace --tests
 - [ ] Did I avoid amend and rebase?
 - [ ] Does each commit carry one concern, with its contract stated?
 - [ ] Did I list every copy of a rule I changed?
+- [ ] Do affected plans follow the [planning history rules](#maintaining-the-planning-history)?
 - [ ] Are all required checks green, with any failure diagnosed?
 - [ ] Am I leaving PR creation and merging to the human?

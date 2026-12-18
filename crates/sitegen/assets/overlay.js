@@ -19,7 +19,7 @@
 //   drawdown-by-month: month, elapsed_s, s_p10, s_p50, s_p90, n
 //   horner-by-month:   month, log_ratio, s_p10, s_p50, s_p90, n
 
-import { loadVega, sanitizeRows, buildBandSpec, monthShade } from "./vega-shared.js";
+import { loadVega, sanitizeRows, buildBandSpec, monthShade, VEGA_LITE_SCHEMA } from "./vega-shared.js";
 
 (async function () {
   "use strict";
@@ -272,7 +272,7 @@ import { loadVega, sanitizeRows, buildBandSpec, monthShade } from "./vega-shared
   // result as a view named `chart_data`, so this mirrors the parquet columns.
   function buildExploreSpec(xCol, xTitle, yTitle) {
     return {
-      $schema: "https://vega.github.io/schema/vega-lite/v5.json",
+      $schema: VEGA_LITE_SCHEMA,
       width: "container",
       height: 340,
       config: { scale: { zero: false } },

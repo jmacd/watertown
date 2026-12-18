@@ -1,10 +1,25 @@
-use super::*;
+use super::config::{parse_nesting_resolutions, partial_aggregate_cfg_canonical};
+use super::membership::{
+    bounded_source_set, builtin_source_provider, check_source_schema_types,
+    require_complete_coverage,
+};
+use super::rollup::{dirty_lo_us, floor_secs_to_bucket, unseal_from};
+use super::sql::{AggSqlPieces, Reconstruction, generate_temporal_sql};
+use super::{
+    AggregationConfig, AggregationType, TemporalReduceConfig, TemporalReduceDirectory,
+    TemporalReduceSqlFile,
+};
 use crate::FactoryRegistry;
 use arrow::array::{Float64Array, TimestampMillisecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use datafusion::logical_expr::col;
+use futures::StreamExt;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tinyfs::{EntryType, FileID, NodeType};
+use std::time::Duration;
+use tinyfs::{Directory, EntryType, FileID, NodeType};
 
 use crate::factory::test_support::{create_parquet_file, create_test_environment, test_context};
 
@@ -354,22 +369,61 @@ async fn captured_reductions_apply_the_same_parquet_cast_as_sql_patterns() {
     )
     .await
     .unwrap();
-    // Same captures and transaction; only the second URL requests a cast.
-    for (scheme, sum) in [("file", 13.0), ("series", 9.0)] {
+    // The scheme's cast decides which entry types a captured site reads, and
+    // a site fails on any match it cannot read instead of skipping it.
+    async fn site_error(directory: &TemporalReduceDirectory, site: &str) -> String {
+        directory
+            .get(site)
+            .await
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+    for scheme in ["file", "series"] {
         config.in_pattern = crate::Url::parse(&format!("{scheme}:///logs/*/*")).unwrap();
         let directory =
             TemporalReduceDirectory::new(config.clone(), test_context(&ctx, FileID::root()))
                 .unwrap();
-        assert_eq!(
-            directory.get("notes").await.unwrap().is_some(),
-            scheme == "series"
-        );
-        assert_eq!(
-            daily_max_col(&ctx, config.clone(), "flow.sum")
-                .await
-                .unwrap(),
-            [sum]
-        );
+        let (unreadable, notes_readable) = match scheme {
+            "file" => ("'/logs/weather/a.raw' is a FilePhysicalVersion", false),
+            _ => (
+                "'/logs/weather/snapshot.parquet' is a TablePhysicalVersion",
+                true,
+            ),
+        };
+        let weather = site_error(&directory, "weather").await;
+        assert!(weather.contains(unreadable), "{scheme}: {weather}");
+        let notes = site_error(&directory, "notes").await;
+        assert_eq!(notes.is_empty(), notes_readable, "{scheme}: {notes}");
+    }
+    for (pattern, sum) in [
+        ("series:///logs/*/*.raw", Some(7.0)),
+        ("file:///logs/*/*.raw", None),
+        ("series:///logs/*/*.series", Some(2.0)),
+        ("file:///logs/*/*.series", Some(2.0)),
+    ] {
+        config.in_pattern = crate::Url::parse(pattern).unwrap();
+        match sum {
+            Some(sum) => assert_eq!(
+                daily_max_col(&ctx, config.clone(), "flow.sum")
+                    .await
+                    .unwrap(),
+                [sum],
+                "{pattern}"
+            ),
+            None => {
+                let directory = TemporalReduceDirectory::new(
+                    config.clone(),
+                    test_context(&ctx, FileID::root()),
+                )
+                .unwrap();
+                let weather = site_error(&directory, "weather").await;
+                assert!(
+                    weather.contains("'/logs/weather/a.raw' is a FilePhysicalVersion"),
+                    "{pattern}: {weather}"
+                );
+            }
+        }
     }
     let cache = tempfile::tempdir().unwrap();
     for scheme in ["file", "table"] {
@@ -1213,12 +1267,11 @@ output_aliases:
     let wildcard = std::str::from_utf8(valid)
         .unwrap()
         .replace("series:///usage/rate", "series:///usage/*");
-    assert!(
-        FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
-            .unwrap_err()
-            .to_string()
-            .contains("one exact logical source URL")
-    );
+    let error = FactoryRegistry::validate_config("temporal-reduce-series", wildcard.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("one exact logical source URL"), "{error}");
+    assert!(error.contains("use temporal-reduce for glob"), "{error}");
 
     let duplicate = std::str::from_utf8(valid).unwrap().replace(
         "pump_minutes.sum: pump_minutes",
@@ -5027,4 +5080,238 @@ async fn test_sealed_read_uses_sort_preserving_merge() {
             rows
         );
     }
+}
+
+/// A SQL projection contributes its output columns and the physical records
+/// behind them. Render the schema record the rollup actually wrote.
+async fn derived_lineage_schema_golden(ctx: &crate::ProviderContext) -> String {
+    use crate::cache_identity::Recipe;
+    use crate::factory::sql_derived::{SqlDerivedConfig, SqlDerivedFile, SqlDerivedMode};
+    use arrow::array::{ArrayRef, TimestampMicrosecondArray};
+    use tinyfs::QueryableFile;
+    use tinyfs::arrow::ParquetExt;
+
+    let root = ctx.filesystem().root().await.unwrap();
+    let samples = RecordBatch::try_from_iter([
+        (
+            "timestamp",
+            Arc::new(TimestampMicrosecondArray::from(vec![10, 20])) as ArrayRef,
+        ),
+        (
+            "reading",
+            Arc::new(Float64Array::from(vec![2.0, 3.0])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    _ = root
+        .create_series_from_batch("/readings.series", &samples, Some("timestamp"))
+        .await
+        .unwrap();
+    let source = root.get_node_path("/readings.series").await.unwrap().id();
+    let versions = root.list_file_versions("/readings.series").await.unwrap();
+    let [version] = versions.as_slice() else {
+        panic!("expected one physical source record")
+    };
+    let physical_leaf = crate::provider_api::source_version_key(&source.node_id(), version);
+
+    let sql = SqlDerivedConfig::new(
+        HashMap::from([(
+            "samples".into(),
+            crate::Url::parse("series:///readings.series").unwrap(),
+        )]),
+        Some("SELECT timestamp, reading * 2 AS adjusted, reading AS original FROM samples".into()),
+    )
+    .with_timestamp_local("timestamp");
+    let id = FileID::new_in_partition(source.part_id(), EntryType::TableDynamic, source.pond_id());
+    let projection =
+        SqlDerivedFile::new(sql, test_context(ctx, id), SqlDerivedMode::Series).unwrap();
+    let lineage = projection.query_lineage(id, ctx).await.unwrap().unwrap();
+    assert!(
+        lineage.timestamp_local,
+        "the SQL projection must preserve event time"
+    );
+    let sql_leaf = format!("recipe:{}", lineage.recipe_identity);
+    _ = root
+        .insert_node(
+            "derived.series",
+            tinyfs::Node::new(id, NodeType::File(projection.create_handle())),
+        )
+        .await
+        .unwrap();
+    let config = TemporalReduceConfig {
+        in_pattern: crate::Url::parse("series:///derived.series").unwrap(),
+        out_pattern: "weather".into(),
+        ..cfg_with_aggs(vec![agg(AggregationType::Sum, &["adjusted"])])
+    };
+    assert_eq!(
+        daily_max_col(ctx, config, "adjusted.sum").await.unwrap(),
+        [10.0]
+    );
+
+    let dir = ctx
+        .cache_dir()
+        .unwrap()
+        .join("temporal-reduce-lineage-schema");
+    let paths = walk_find(&dir, &|name| name.ends_with(".json"));
+    let [path] = paths.as_slice() else {
+        panic!("expected one lineage-schema cache record in {dir:?}, found {paths:?}")
+    };
+    let mut record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+
+    // The marker contains this golden's own hash. Label it and the two
+    // fixture-specific identities only after matching their actual values.
+    assert_eq!(record["format"], Recipe::TemporalReduce.identity());
+    record["format"] = "<reduce-recipe>".into();
+    for leaf in record["leaves"]
+        .as_array_mut()
+        .expect("cached lineage leaves")
+    {
+        if leaf["identity"] == physical_leaf {
+            leaf["identity"] = "<readings-record>".into();
+        } else if leaf["identity"] == sql_leaf {
+            leaf["identity"] = "recipe:<sql-recipe>".into();
+        }
+    }
+    record.sort_all_objects();
+    record.to_string()
+}
+
+/// Pin captured rows at two resolutions, Parquet layouts, and the schema
+/// and source records written for both physical and derived inputs.
+#[tokio::test]
+async fn reduction_matches_the_declared_recipe() {
+    use crate::cache_identity::{Recipe, assert_golden, render_batches};
+    use std::collections::BTreeSet;
+
+    let persistence = tinyfs::MemoryPersistence::default();
+    let fs = tinyfs::FS::new(persistence.clone()).await.unwrap();
+    _ = fs
+        .root()
+        .await
+        .unwrap()
+        .create_dir_path("/ingest")
+        .await
+        .unwrap();
+    for day in 1..=4 {
+        append_day_series(&fs, "/ingest/north.csv", day).await;
+    }
+    for day in 2..=3 {
+        append_day_series(&fs, "/ingest/south.csv", day).await;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_context = reduce_ctx(&persistence, tmp.path());
+    let config = TemporalReduceConfig {
+        in_pattern: crate::Url::parse("csv:///ingest/*.csv").unwrap(),
+        out_pattern: "$0".to_string(),
+        time_column: "timestamp".to_string(),
+        group_by: Vec::new(),
+        resolutions: vec!["1d".to_string(), "2d".to_string()],
+        aggregations: vec![
+            agg(AggregationType::Avg, &["temperature"]),
+            agg(AggregationType::Min, &["temperature"]),
+            agg(AggregationType::Max, &["temperature"]),
+            agg(AggregationType::Count, &["temperature"]),
+        ],
+        output_aliases: None,
+        transforms: None,
+        allowed_lateness: Some("1d".to_string()),
+        seal_target_bytes: Some(0),
+        max_live_segments: None,
+    };
+    let handle =
+        TemporalReduceDirectory::new(config, test_context(&provider_context, FileID::root()))
+            .unwrap()
+            .create_handle();
+
+    let mut sites = Vec::new();
+    let mut entries = handle.entries().await.unwrap();
+    while let Some(entry) = entries.next().await {
+        sites.push(entry.unwrap().name);
+    }
+    sites.sort();
+    let mut rendered = String::new();
+    for site in sites {
+        let site_node = handle.get(&site).await.unwrap().unwrap();
+        let NodeType::Directory(site_dir) = &site_node.node_type else {
+            panic!("expected a directory for {site}");
+        };
+        for resolution in ["1d", "2d"] {
+            let node = site_dir
+                .get(&format!("res={resolution}.series"))
+                .await
+                .unwrap()
+                .unwrap();
+            let NodeType::File(file) = &node.node_type else {
+                panic!("expected a file for {site} res={resolution}");
+            };
+            let file = file.get_file().await;
+            let guard = file.lock().await;
+            let table = guard
+                .as_queryable()
+                .expect("temporal-reduce output is queryable")
+                .as_table_provider(node.id, &provider_context)
+                .await
+                .unwrap();
+            drop(guard);
+            let batches = provider_context
+                .datafusion_session
+                .read_table(table)
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            rendered.push_str(&format!(
+                "== {site} res={resolution}\n{}",
+                render_batches(&batches)
+            ));
+        }
+    }
+
+    let mut layouts = BTreeSet::new();
+    for path in walk_find(tmp.path(), &|name| name.ends_with(".parquet")) {
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            std::fs::File::open(&path).unwrap(),
+        )
+        .unwrap();
+        _ = layouts.insert(
+            reader
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| format!("{}: {}", field.name(), field.data_type()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    rendered.push_str("== parquet layouts\n");
+    for layout in layouts {
+        rendered.push_str(&format!("{layout}\n"));
+    }
+
+    let mut records = BTreeSet::new();
+    for dir in ["temporal-reduce-source-schema", "temporal-reduce-sources"] {
+        for path in walk_find(&tmp.path().join(dir), &|name| name.ends_with(".json")) {
+            let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let ranges = record
+                .get("sources")
+                .and_then(Value::as_object)
+                .map(|sources| {
+                    let mut ranges = sources.values().map(Value::to_string).collect::<Vec<_>>();
+                    ranges.sort();
+                    ranges
+                });
+            _ = records.insert(format!(
+                "{dir}: columns={:?} ranges={ranges:?}",
+                record.get("columns").map(Value::to_string)
+            ));
+        }
+    }
+    rendered.push_str("== cache records\n");
+    for record in records {
+        rendered.push_str(&format!("{record}\n"));
+    }
+    rendered.push_str("== derived lineage schema\n");
+    rendered.push_str(&derived_lineage_schema_golden(&provider_context).await);
+    rendered.push('\n');
+    assert_golden(Recipe::TemporalReduce, &rendered);
 }

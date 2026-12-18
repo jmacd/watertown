@@ -1865,7 +1865,7 @@ async fn test_file_physical_series_version_concatenation() {
 /// Row-rewriting collapse of a multi-version `FilePhysicalSeries` must be
 /// rejected outright: a merged row cannot carry the single persisted logical
 /// leaf hash the persisted-leaf invariant requires (see
-/// `docs/logical-series-identity-design.md` and
+/// `docs/planning/0097-logical-series/logical-series-identity-design.md` and
 /// `TLogFSError::CollapseUnsupported`). This replaces the previous coverage
 /// of a successful collapse-then-append, which committed an unstamped merged
 /// row and is no longer a legal production outcome.  The rejection must not
@@ -2528,7 +2528,7 @@ async fn bounded_and_unbounded_providers_do_not_share_a_cache_entry() {
 /// valid collapse *candidates* for reporting/discovery purposes), but actually
 /// invoking it must be rejected: a re-encoded merged row cannot carry the
 /// single persisted logical leaf hash the persisted-leaf invariant requires
-/// (see `docs/logical-series-identity-design.md` and
+/// (see `docs/planning/0097-logical-series/logical-series-identity-design.md` and
 /// `TLogFSError::CollapseUnsupported`). Every row and its row count must
 /// survive the rejected attempt untouched.
 #[tokio::test]
@@ -3264,6 +3264,21 @@ async fn peek_pond_id_returns_none_for_missing_path() {
 }
 
 #[tokio::test]
+async fn invalid_delta_path_is_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("not-a-directory");
+    std::fs::write(&parent, b"").unwrap();
+    let path = parent.join("data");
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn peek_pond_id_returns_none_for_empty_table() {
     // create_empty() builds the Delta schema + _delta_log but writes no
     // Add actions (used by restoration scaffolds awaiting bundles).
@@ -3309,6 +3324,24 @@ async fn peek_pond_id_returns_local_id_for_fresh_pond() {
         got.as_deref(),
         Some(pond_id.as_str()),
         "peek_pond_id should return the bootstrap row's pond_id"
+    );
+}
+
+/// A table whose log cannot be read is not an absent table: identity and
+/// history readers report it instead of answering "no pond" or "no history".
+#[tokio::test]
+async fn unreadable_delta_log_is_an_error_not_an_absent_table() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("data");
+    let log = path.join("_delta_log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(log.join(format!("{:020}.json", 0)), b"not a delta commit\n").unwrap();
+
+    assert!(OpLogPersistence::peek_pond_id(&path).await.is_err());
+    assert!(
+        OpLogPersistence::reconstruct_txn_history(&path)
+            .await
+            .is_err()
     );
 }
 
@@ -3399,7 +3432,7 @@ async fn commit_no_op_returns_none() {
     );
 }
 
-/// Phase-4 memory-plateau guard (see docs/journal-status-bounded-memory-design.md
+/// Phase-4 memory-plateau guard (see docs/planning/0090-journal-status/journal-status-bounded-memory-design.md
 /// §6 "Memory regression guard"). An append-only `FilePhysicalSeries` grows one
 /// version per tick forever. A full read materializes O(total history); an
 /// event-time-bounded read (the fix) must materialize only the versions inside

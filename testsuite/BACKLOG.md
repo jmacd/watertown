@@ -461,7 +461,7 @@
   flat-vs-`/data/**` `source_path` filter — that surface no longer
   exists in D5.7b (cross-pond mounts the whole foreign pond root).
   Rewrote as a 3-deep A→B→C chain instead, per
-  `docs/archive/d5.8-resume.md` step 7 / § 291.
+  `docs/planning/0077-remote-redesign/d5.8-resume.md` step 7 / § 291.
 - **Test shape (shell, 14 checks)**: Three ponds against two MinIO
   buckets.  A writes `/data/a.txt`, pushes to bucket-A.  B mounts A
   at `/imports/A`, pulls, writes own `/data/b.txt`, pushes to
@@ -608,7 +608,7 @@
 - **Type**: REVIVAL (both scripts)
 - **Description**: Replaced the `DISABLED-D4` stubs (which mknod'd the
   long-removed `remote` factory with `import:` YAML blocks) with shell
-  CLI versions of the two cross-pond invariants from `docs/archive/d5.8-resume.md`
+  CLI versions of the two cross-pond invariants from `docs/planning/0077-remote-redesign/d5.8-resume.md`
   § 3 that already had Rust integration coverage in
   `crates/cmd/tests/test_remote_cli.rs`.
 - **532 (invariant 1: foreign mount is strictly read-only)**: 15 checks.
@@ -622,13 +622,12 @@
   coexist with distinct content.
 - **533 (invariant 2: foreign factories are NOT auto-run on consumer)**:
   12 checks.  Producer installs both kinds of factory entries
-  (`/system/run/scratch` via `pond mknod sql-derived-table` and
+  (`/system/run/scratch` via `pond mknod test-executor` and
   `/sys/remotes/origin` via `pond backup add`) and pushes.  Consumer
   cross-pond-imports, then performs a local write — bucket-A object
-  count stays unchanged (both `discover_post_commit_factories` pond_id
-  filter at `crates/steward/src/guard.rs:699` and the root-anchored
-  `/sys/remotes/*` path pattern at `discover_sys_remotes` correctly
-  skip the foreign entries).  Consumer then installs its own
+  count stays unchanged. The companion Rust fixture also puts the foreign
+  hook on the consumer's `/system/run/*` discovery path and checks that
+  only the producer queues it. Consumer then installs its own
   `/sys/remotes/origin-b` → bucket-B; next local write grows bucket-B,
   confirming local factories DO still auto-run.  Foreign entries
   remain visible by explicit traversal under the mount, decorated

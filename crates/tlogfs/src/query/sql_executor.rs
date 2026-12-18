@@ -82,34 +82,26 @@ pub async fn execute_sql_on_file(
                     let file_arc = file_handle.handle.get_file().await;
                     let file_guard = file_arc.lock().await;
 
-                    if let Some(queryable_file) = file_guard.as_queryable() {
+                    let registration = if let Some(queryable_file) = file_guard.as_queryable() {
                         let table_provider = queryable_file
                             .as_table_provider(node_path.id(), provider_context)
                             .await
                             .map_err(|e| TLogFSError::ArrowMessage(e.to_string()))?;
                         drop(file_guard);
 
-                        // Deregister any stale "source" table from a previous call
-                        // in the same session before registering the new one
-                        let _ = ctx
-                            .deregister_table(datafusion::common::TableReference::bare("source"));
-
-                        _ = ctx
-                            .register_table(
-                                datafusion::common::TableReference::bare("source"),
-                                table_provider,
-                            )
-                            .map_err(|e| {
+                        provider::TemporaryTable::register(ctx, "source", table_provider).map_err(
+                            |e| {
                                 TLogFSError::ArrowMessage(format!(
                                     "Failed to register table 'source': {}",
                                     e
                                 ))
-                            })?;
+                            },
+                        )?
                     } else {
                         return Err(TLogFSError::ArrowMessage(
                             "File does not implement QueryableFile trait".to_string(),
                         ));
-                    }
+                    };
 
                     // Execute SQL and create the stream
                     let df = ctx.sql(sql_query).await.map_err(|e| {
@@ -126,8 +118,7 @@ pub async fn execute_sql_on_file(
                     // Deregister "source" now that the execution plan holds its
                     // own Arc to the table provider -- prevents stale bindings
                     // from leaking into later queries within the same session
-                    let _ =
-                        ctx.deregister_table(datafusion::common::TableReference::bare("source"));
+                    registration.finish()?;
 
                     Ok(stream)
                 }

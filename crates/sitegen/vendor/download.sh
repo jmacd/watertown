@@ -8,7 +8,7 @@
 # If brotli and gzip are available, pre-compressed (.br, .gz) variants
 # are created alongside the originals for production serving.
 #
-# Prerequisites: Node.js >= 18, npm
+# Prerequisites: Node.js >= 22.12, npm
 # Optional: brotli (for .br pre-compression), gzip (for .gz)
 #
 # Usage:
@@ -25,18 +25,10 @@ echo "=== Downloading vendor dependencies ==="
 rm -rf "${WORK_DIR}"
 mkdir -p "${WORK_DIR}" "${DIST_DIR}"
 
+cp "${SCRIPT_DIR}/package.json" "${SCRIPT_DIR}/package-lock.json" "${WORK_DIR}/"
 cd "${WORK_DIR}"
-npm init -y --silent > /dev/null 2>&1 || true
-
-# Pin exact versions to match what chart.js/overlay.js expect
 echo "Installing packages..."
-npm install --save \
-    @duckdb/duckdb-wasm@1.29.0 \
-    vega@5 \
-    vega-lite@5 \
-    vega-embed@6 \
-    esbuild \
-    > /dev/null 2>&1
+npm ci --ignore-scripts --include=optional --no-audit --no-fund
 
 # -- DuckDB-WASM: copy dist files directly --
 echo "Copying DuckDB-WASM files..."
@@ -47,7 +39,7 @@ cp node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-eh.worker.js "${DIST_DIR
 cat > _duckdb.mjs << 'EOF'
 export * from "@duckdb/duckdb-wasm";
 EOF
-npx esbuild _duckdb.mjs --bundle --format=esm --outfile="${DIST_DIR}/duckdb-browser.mjs" --minify 2>&1
+node_modules/.bin/esbuild _duckdb.mjs --bundle --format=esm --outfile="${DIST_DIR}/duckdb-browser.mjs" --minify 2>&1
 
 # -- Vega / Vega-Lite / Vega-Embed: the single charting bundle --
 # vega-embed pulls in vega + vega-lite. Every chart asset (explorer, chart
@@ -58,7 +50,7 @@ echo "Bundling Vega-Lite (vega-embed)..."
 cat > _vega.mjs << 'EOF'
 export { default as vegaEmbed } from "vega-embed";
 EOF
-npx esbuild _vega.mjs --bundle --format=esm --outfile="${DIST_DIR}/vega-bundle.mjs" --minify 2>&1
+node_modules/.bin/esbuild _vega.mjs --bundle --format=esm --outfile="${DIST_DIR}/vega-bundle.mjs" --minify 2>&1
 
 # -- Cleanup work directory --
 cd "${SCRIPT_DIR}"

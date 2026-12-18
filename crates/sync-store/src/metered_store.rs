@@ -82,6 +82,9 @@
 //! the accuracy this layer claims, against the ~600x understatement it
 //! replaced.
 
+use crate::content_remote::{
+    V2_OBJECT_PREFIX, V2_PACK_PREFIX, V2_PUBLICATION_PREFIX, V2_RECEIPT_PREFIX,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -591,16 +594,16 @@ fn classify_path(location: &ObjectPath, prefix: Option<&ObjectPath>) -> AccessCl
     if path_is_or_under(path, "_delta_log") {
         return AccessClass::DeltaLog;
     }
-    if path_is_or_under(path, "_content/v2/objects") {
+    if path_is_or_under(path, V2_OBJECT_PREFIX) {
         return AccessClass::ContentObjects;
     }
-    if path_is_or_under(path, "_content/v2/receipts") {
+    if path_is_or_under(path, V2_RECEIPT_PREFIX) {
         return AccessClass::ContentReceipts;
     }
-    if path_is_or_under(path, "_content/v2/publications") {
+    if path_is_or_under(path, V2_PUBLICATION_PREFIX) {
         return AccessClass::PublicationRecords;
     }
-    if path_is_or_under(path, "_content/v2/packs") {
+    if path_is_or_under(path, V2_PACK_PREFIX) {
         return AccessClass::ContentPacks;
     }
     if path_is_or_under(path, "_packs/v4") {
@@ -1408,26 +1411,28 @@ mod tests {
             AccessClass::Recovery
         );
         assert_eq!(
-            classify_path(&ObjectPath::from("_content/v2/objects/blake3=secret"), None),
-            AccessClass::ContentObjects
+            classify_path(&ObjectPath::from("_content/v2/objects/blake3=secret"), None).name(),
+            "content_v2_objects"
         );
         assert_eq!(
             classify_path(
                 &ObjectPath::from("_content/v2/receipts/blake3=secret"),
                 None
-            ),
-            AccessClass::ContentReceipts
+            )
+            .name(),
+            "content_v2_receipts"
         );
         assert_eq!(
             classify_path(
                 &ObjectPath::from("_content/v2/publications/blake3=secret"),
                 None
-            ),
-            AccessClass::PublicationRecords
+            )
+            .name(),
+            "content_v2_publications"
         );
         assert_eq!(
-            classify_path(&ObjectPath::from("_content/v2/packs/blake3=secret"), None),
-            AccessClass::ContentPacks
+            classify_path(&ObjectPath::from("_content/v2/packs/blake3=secret"), None).name(),
+            "content_v2_packs"
         );
         assert_eq!(
             classify_path(&ObjectPath::from("unrecognized/secret"), None),

@@ -1,5 +1,6 @@
 allow-unwrap-in-tests = true
 disallowed-methods = [
+    { path = "datafusion::execution::context::SessionContext::deregister_table", reason = "use provider::TemporaryTable to release temporary names on every exit and surface catalog errors" },
     { path = "datafusion::execution::context::SessionContext::new", reason = "use the transaction session or utilities::query_session" },
     { path = "datafusion::execution::context::SessionContext::new_with_config", reason = "inherit the transaction runtime and configuration" },
     { path = "datafusion::execution::context::SessionContext::new_with_config_rt", reason = "construct root and isolated sessions in utilities::query_session" },

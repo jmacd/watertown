@@ -3,7 +3,7 @@
 //! Ordered RFC-6962-shaped BLAKE3 Merkle tree over logical-series leaf
 //! hashes, and contiguous range membership proofs over it.
 //!
-//! `docs/logical-series-identity-design.md` delivery gate 2. This module
+//! `docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 2. This module
 //! knows nothing about `watertown.series.v3` root objects, `watertown.series-pack.v4` pack
 //! indexes, Parquet, or Bao; it is pure, order-sensitive Merkle math over an
 //! already-computed ordered list of leaf hashes (each produced by

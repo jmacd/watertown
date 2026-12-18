@@ -14,11 +14,13 @@ All builds are performed via GitHub Actions (see `.github/workflows/rust-ci.yml`
 2. **On Main Branch**: Run tests + build and publish the multi-arch container
    image (`build-container`) + build and publish the `.deb` as an OCI artifact
    (`build-deb`)
-3. **On `workflow_dispatch`**: Same as main.
+3. **On `workflow_dispatch`**: Same as main when run on `main`. A manual run
+   on any other branch only checks and tests, so a branch can be tested
+   without a PR and without publishing `latest`.
 
 ### Artifacts Produced
 
-For each successful build on `main` or `workflow_dispatch`:
+For each successful build on `main`:
 
 - **Version**: `0.<commit-count>.<PR-number>`. The commit count is first so the
   Debian version is monotonic even when PRs merge out of numeric order. CI

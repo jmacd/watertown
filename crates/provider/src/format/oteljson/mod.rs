@@ -33,10 +33,6 @@ use std::sync::Arc;
 use tinyfs::version_metadata::Contribution;
 use tokio::io::AsyncRead;
 
-/// Distinguish derived results by pivot semantics and the proofs used for pruning.
-/// The immutable per-version sidecars themselves have not changed format.
-const ROW_RECIPE: &str = "oteljson:per-file-pivot:v4";
-
 /// Prove a timestamp-free line is an empty metrics request. Protobuf ignores
 /// unknown fields, so check the envelope shape before accepting its defaults.
 pub(crate) fn is_empty_metrics_request(record: &Value) -> bool {
@@ -456,7 +452,7 @@ impl FormatProvider for OtelJsonProvider {
     }
 
     fn row_recipe(&self) -> Option<&'static str> {
-        Some(ROW_RECIPE)
+        Some(crate::cache_identity::Recipe::OtelJsonRows.identity())
     }
 
     async fn read_bounded_series(
@@ -636,6 +632,76 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2); // Two unique timestamps
         assert_eq!(batch.num_columns(), 3);
+    }
+
+    #[tokio::test]
+    async fn rows_and_contributions_match_the_declared_recipe() {
+        use crate::cache_identity::{Recipe, assert_golden, render_batches};
+        use futures::StreamExt;
+
+        // Two resources, an integer gauge, a valueless point, a sum, a corrupt
+        // line, a repeated (time, metric) pair, and an empty request.
+        let data = [
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"temp","gauge":{"dataPoints":[{"timeUnixNano":"1000000000","asDouble":20.5}]}},{"name":"humidity","gauge":{"dataPoints":[{"timeUnixNano":"1000000000","asInt":"65"}]}}]}]},{"scopeMetrics":[{"metrics":[{"name":"depth","gauge":{"dataPoints":[{"timeUnixNano":"1500000000","asDouble":44.5}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"temp","gauge":{"dataPoints":[{"timeUnixNano":"2000000000","asDouble":21.0}]}},{"name":"pressure","gauge":{"dataPoints":[{"timeUnixNano":"2000000000"}]}},{"name":"runs","sum":{"dataPoints":[{"timeUnixNano":"2000000000","asDouble":3.0}],"aggregationTemporality":2,"isMonotonic":true}}]}]}]}"#,
+            "not json",
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"temp","gauge":{"dataPoints":[{"timeUnixNano":"2000000000","asDouble":22.0}]}}]}]}]}"#,
+            r#"{"resourceMetrics":[]}"#,
+        ]
+        .join("\n");
+        let reader: Pin<Box<dyn AsyncRead + Send>> = Box::pin(Cursor::new(data));
+        let url = Url::parse("oteljson:///golden.json").unwrap();
+        let (_, stream) = OtelJsonProvider::new()
+            .open_stream(reader, &url)
+            .await
+            .unwrap();
+        let batches = stream
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let mut rendered = render_batches(&batches);
+
+        let version = |fields: &[(&str, &str)]| tinyfs::FileVersionInfo {
+            entry_type: tinyfs::EntryType::FilePhysicalSeries,
+            version: 1,
+            timestamp: 0,
+            size: 23,
+            blake3: None,
+            extended_metadata: (!fields.is_empty()).then(|| {
+                tinyfs::VersionMetadata::from_fields(
+                    "sensor",
+                    1,
+                    fields
+                        .iter()
+                        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                        .collect(),
+                )
+                .unwrap()
+            }),
+            occurrence: 0,
+        };
+        let empty_proof =
+            r#"{"watertown.oteljson.metric_points":"0","watertown.oteljson.point_time":"v2"}"#;
+        let point_time = r#"{"watertown.oteljson.point_time":"v2","watertown.timestamp_column":"timeUnixNano","watertown.timestamp_unit":"nanoseconds"}"#;
+        let attributes = tinyfs::version_metadata::ATTRIBUTES_KEY;
+        for fields in [
+            &[][..],
+            &[(attributes, empty_proof)][..],
+            &[
+                (attributes, point_time),
+                ("min_event_time", "1000000"),
+                ("max_event_time", "2000000"),
+            ][..],
+            &[("min_event_time", "1000000"), ("max_event_time", "2000000")][..],
+        ] {
+            rendered.push_str(&format!(
+                "{fields:?} -> {:?}\n",
+                OtelJsonProvider.contribution(&version(fields))
+            ));
+        }
+        assert_golden(Recipe::OtelJsonRows, &rendered);
     }
 }
 

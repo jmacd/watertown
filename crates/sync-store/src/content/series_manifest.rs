@@ -2,7 +2,7 @@
 
 //! Native series-manifest root objects: the fetchable identity of one logical series.
 //!
-//! `docs/logical-series-identity-design.md` delivery gate 2. A
+//! `docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 2. A
 //! [`SeriesManifest`] aggregates everything a native series object commits to
 //! over the whole ordered run of logical leaves (see
 //! [`super::series_leaf`]): the payload kind, aggregate logical row/byte

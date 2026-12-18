@@ -1,23 +1,66 @@
-# Manual authoring
+# Watertown documentation
 
-`docs/manual/` owns guides, concepts, CLI documentation, and category indexes.
-Factory and format documentation lives beside the corresponding implementation
-in `crates/`. The build assembles both into an isolated input tree selected by
-`docs/site.yaml`; component pages are not checked-in copies under `docs/manual/`.
-Design notes, this workflow, `docs/archive/`, and Rust source are not pages.
-`_generated` directories never become standalone pages. The manual is current
-development documentation, not a multi-version stable-release site.
+Start with the [project overview](watertown-overview.md) for the path from
+source files to a published site. The [development manual](https://jmacd.github.io/watertown/)
+describes the current interfaces on `main`. For a different revision, use the
+[manual sources](manual/index.md) and `pond --help` from that checkout.
+
+| I want to... | Start here |
+|---|---|
+| Try a query without a service | [Create and inspect timeseries](manual/guides/timeseries.md) |
+| Build a site or investigate a missing chart | [Timeseries site](manual/guides/timeseries-site.md) |
+| Choose a backup, replica or import | [Operations](manual/guides/operations.md) |
+| Recover under a new pond identity | [Capsule recovery](manual/guides/capsule-recovery.md) |
+| Tune retention or query memory | [Instance settings](manual/reference/settings.md) |
+| Check flags, paths or formats | [Commands](manual/reference/cli/commands.md), [global options](manual/reference/cli/global-options.md), [shared concepts](manual/reference/concepts.md) |
+| Extend Watertown | [Architecture](manual/guides/architecture.md) and [working rules](../AGENTS.md) |
+| Trace a design to its implementation or replacement | [Planning history](planning/README.md) or [find a document by its old path](planning/inventory.md) |
+
+## Where to make a change
+
+The build assembles the manual from two kinds of source. Edit guides,
+concepts, CLI prose and category indexes under `manual/`. Edit a factory's
+or format's `documentation.md` beside its implementation in `crates/`.
+The [catalog](documentation-inventory.json) maps each component to its source
+and published path. Component pages exist at those paths only in the assembled
+manual, so some source links work only in a preview or on the published site.
+
+Use [site.yaml](site.yaml) for navigation and [the shared fixtures](../testsuite/examples/README.md)
+for executable examples. Edit generated fields at their Rust definitions.
+Historical plans and investigations belong in [numbered effort folders](planning/README.md#adding-to-the-history).
+The overview and planning history are outside the published manual.
 
 ## Obtaining a compatible binary
 
-Use a native `pond` with **documentation renderer contract 1** (D04 or later).
-Build once with the repository's Rust toolchain using `make build`, or select
-an explicit compatible prebuilt/cached executable. Production images and
-Debian packages include matching sitegen vendor assets; source-built chart
-examples additionally need `make vendor` once. The content-only manual does
-not need vendor downloads.
+Run the commands below from the Watertown root. `make build` builds
+`target/debug/pond`. Alternatively, pass `POND_BIN=/absolute/path/to/pond`
+to the preview targets with a native binary supporting **documentation
+renderer contract 1** and `build --strict`.
+
+Production images and Debian packages include the chart assets. For chart
+examples with a source build, run `make vendor` with Node.js 22.12 or later
+and npm. Building the manual alone needs no vendor downloads.
 
 ## Fast prose workflow
+
+```bash
+make docs-build
+make docs-serve
+```
+
+`docs-build` uses the cached binary and metadata, with Bash, Make, tar and
+Python 3.9+ (standard library only). It stages the selected inputs, fills
+reference markers, bundles the examples and renders the site. It runs no
+Cargo commands, examples, services or downloads. The default output is
+`.docs-preview/watertown/`. For `DOCS_OUT`, use an absent directory or a
+previously marked preview outside the input trees. A failed render leaves
+the last good preview in place.
+
+`docs-serve` rebuilds and starts a local HTTP server without opening a
+browser. Visit `http://127.0.0.1:8000/watertown/` or set `DOCS_PORT`.
+Stop with Ctrl-C. Rebuild after edits; there is no file watcher.
+
+## Factory and format pages
 
 Each component owns an editable `documentation.md` beside its implementation:
 
@@ -56,30 +99,8 @@ the staging tree only. It never writes into component source files.
 Runnable fixtures remain separately included from `testsuite/examples/`;
 an illustrative configuration is not a claim of live-service execution.
 
-```bash
-make docs-build
-make docs-serve POND_BIN=/absolute/path/to/pond
-```
-
-`docs-build` invokes no Cargo, examples, services, or network downloads. Bash,
-Make, tar, and Python 3.9+ (stdlib only) are required. It assembles component
-pages and YAML from the checkout with cached metadata, packages the exact
-shared fixtures, and replaces only marked documentation output after
-success. Failure preserves the previous preview. Default output is
-`.docs-preview/watertown/`; `DOCS_OUT` can select an absent directory or
-existing marked output, never selected source directories.
-
-`docs-serve` additionally uses Python 3's existing HTTP server, binds to
-localhost, and **never opens a browser**. Visit
-`http://127.0.0.1:8000/watertown/`; change `DOCS_PORT` if needed. Stop with
-Ctrl-C. No watcher/live reload is installed.
-
-The wrapper runs the renderer against the assembled input tree, not directly
-against the checkout. Stable component URLs remain
+Stable component URLs remain
 `reference/factories/NAME.html` and `reference/formats/NAME.html`.
-
-An incompatible binary fails explicitly; no fallback renderer is selected.
-Local footer provenance says `working-tree`; CI supplies the exact source SHA.
 
 ## Compiled reference and drift checks
 
@@ -176,8 +197,10 @@ headless suite.
 
 ## Authoring and navigation
 
-Frontmatter `doc_id` is a plain scalar matching the page key in
-`documentation-inventory.json`. For components, `path` names the authoritative
+For a new guide or reference, add its page to `documentation-inventory.json`,
+use that key as the plain `doc_id` in frontmatter, and link the page from
+the sidebar in `site.yaml` and a related guide or the manual home. For
+components, `path` names the authoritative
 colocated Markdown and `output` names its generated location in the assembled
 manual. Non-component pages use `path` only. The catalog also records examples,
 evidence levels, exclusions, and known correctness gaps.
@@ -215,5 +238,5 @@ No generated HTML is committed.
 
 Local image-backed validation can use an immutable registry digest or local
 `sha256:` image content ID with `DOCS_CONTAINER_IMAGE`, an absent `DOCS_OUT`,
-`DOCS_EXPECTED_VERSION`, and `WATERTOWN_DOCS_REVISION`. Local compatible-image
-checks do not substitute for the first same-revision production CI/deployment.
+`DOCS_EXPECTED_VERSION`, and `WATERTOWN_DOCS_REVISION`. Local previews show
+`working-tree` in the footer; CI records the exact source revision.

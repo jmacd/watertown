@@ -11,12 +11,12 @@
 
 # Vendor stage — download JS/WASM dependencies for sitegen.
 # Same mechanism as the production Dockerfile.
-FROM node:22-slim AS vendor
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS vendor
 WORKDIR /vendor
-COPY vendor-download.sh download.sh
+COPY --from=sitegen-vendor /download.sh /package.json /package-lock.json ./
 RUN bash download.sh
 
-FROM golang:1.24.8-bookworm AS minio-builder
+FROM golang:1.24.8-bookworm@sha256:4ed690d6649d63c312b99a6120025ec79ce3b542968a37da53d6236c7c61a848 AS minio-builder
 ARG MINIO_COMMIT=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 ARG MINIO_SOURCE_SHA256=45521908307306e925c98d629e1c17d78c8b72b6ee242b1bfb1409f7d8ee5841
 ARG MINIO_RELEASE=RELEASE.2025-10-15T17-29-55Z
@@ -36,7 +36,7 @@ RUN CGO_ENABLED=0 go build -tags kqueue -trimpath \
         -X github.com/minio/minio/cmd.ShortCommitID=9e49d5e7a648" \
     -o /usr/local/bin/minio .
 
-FROM debian:bookworm-slim AS minio-server
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS minio-server
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
@@ -45,7 +45,7 @@ VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/minio"]
 CMD ["server", "/data"]
 
-FROM debian:bookworm-slim AS watertown-test
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS watertown-test
 
 # Install runtime dependencies and useful debugging tools
 RUN apt-get update && \
@@ -58,6 +58,7 @@ RUN apt-get update && \
         jq \
         file \
         xxd \
+        b3sum \
         # Text processing
         grep \
         sed \
@@ -88,7 +89,7 @@ RUN apt-get update && \
         bubblewrap \
         # Plaintext-accounting tool exercised by the exec factory's
         # series_outputs (append-only Ledger-format journal), see
-        # docs/exec-factory-design.md
+        # docs/planning/0104-exec-factory/exec-factory-design.md
         hledger \
         hledger-ui \
     && rm -rf /var/lib/apt/lists/*
@@ -122,22 +123,6 @@ RUN ARCH=$(dpkg --print-architecture) && \
     chmod +x /usr/local/bin/duckdb && \
     rm /tmp/duckdb.zip
 
-# Install b3sum (BLAKE3) for checksum verification
-# Note: Pre-built binaries only available for x64, ARM64 needs cargo build
-RUN ARCH=$(dpkg --print-architecture) && \
-    if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends build-essential && \
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && \
-        . /root/.cargo/env && \
-        cargo install b3sum && \
-        cp /root/.cargo/bin/b3sum /usr/local/bin/b3sum && \
-        rm -rf /root/.cargo /root/.rustup && \
-        apt-get remove -y build-essential && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*; \
-    else \
-        curl -fsSL https://github.com/BLAKE3-team/BLAKE3/releases/download/1.5.0/b3sum_linux_x64_bin -o /usr/local/bin/b3sum && \
-        chmod +x /usr/local/bin/b3sum; \
-    fi
-
 # Set up multi-pond environment
 # POND is the default, POND1/POND2 for multi-pond experiments
 ENV POND=/pond
@@ -154,7 +139,7 @@ RUN mkdir -p /var/log/watertown /var/log/experiment
 COPY pond /usr/local/bin/pond
 RUN chmod +x /usr/local/bin/pond
 
-# Copy vendor assets (DuckDB-WASM, Observable Plot, D3) for sitegen
+# Copy vendor assets (DuckDB-WASM and Vega-Lite) for sitegen
 COPY --from=vendor /vendor/dist/ /usr/local/share/watertown/vendor/
 
 # Create experiment workspace

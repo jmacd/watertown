@@ -1,0 +1,11 @@
+{
+  "name": "watertown-sitegen-vendor",
+  "private": true,
+  "dependencies": {
+    "@duckdb/duckdb-wasm": "1.29.0",
+    "esbuild": "0.28.2",
+    "vega": "6.4.2",
+    "vega-embed": "7.5.0",
+    "vega-lite": "6.5.0"
+  }
+}

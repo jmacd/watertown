@@ -12,7 +12,7 @@ use steward::maintenance::PhaseTimer;
 /// Performs checkpoint creation, log cleanup, and vacuum.
 /// When `compact` is true, also merges small parquet files.
 /// When `collapse_versions` is non-zero, also runs production, pack-only
-/// physical maintenance (`docs/logical-series-identity-design.md`) on
+/// physical maintenance (`docs/planning/0097-logical-series/logical-series-identity-design.md`) on
 /// `data:series` files whose current physical representation (live
 /// version/physical-object count) exceeds that threshold:
 /// `Ship::collapse_versions` repacks each over-threshold native

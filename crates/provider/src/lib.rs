@@ -10,6 +10,7 @@ pub mod registry;
 pub mod testing;
 pub mod transform;
 
+mod cache_identity;
 mod contribution;
 mod datafusion_functions;
 mod error;
@@ -23,9 +24,11 @@ pub mod query_foundation_adapter;
 mod recording_io;
 pub mod series_append;
 pub mod size_tier;
+pub mod sources;
 mod sql_transform;
 mod table_creation;
 mod table_provider_options;
+mod temporary_table;
 mod tinyfs_object_store;
 mod tinyfs_path;
 mod url_pattern_matcher;
@@ -49,6 +52,7 @@ pub use table_creation::{
     pruned_version_urls,
 };
 pub use table_provider_options::{TableProviderKey, TableProviderOptions};
+pub use temporary_table::TemporaryTable;
 pub use tinyfs::{FactoryContext, PondMetadata, ProviderContext};
 pub use tinyfs_object_store::{TinyFsObjectStore, register_tinyfs_object_store};
 pub use tinyfs_path::TinyFsPathBuilder;
@@ -451,7 +455,17 @@ impl Url {
         &self.path
     }
 
-    pub(crate) fn with_path(&self, path: &str) -> Self {
+    /// A native pond path, without interpreting filename characters as URL options.
+    #[must_use]
+    pub fn from_pond_path(path: &str) -> Self {
+        Self::parse("file:///")
+            .expect("valid file URL")
+            .with_path(path)
+    }
+
+    /// Select a file from this pattern, keeping the scheme, compression and options.
+    #[must_use]
+    pub fn with_path(&self, path: &str) -> Self {
         let mut url = self.clone();
         url.inner.set_path(path);
         url.path = path.to_string();

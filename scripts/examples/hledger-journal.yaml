@@ -7,7 +7,7 @@
 # its next version -- the prior history is never rewritten. The stable
 # Debian hledger 1.x package does not provide the newer `hledger repl`
 # command; hledger-ui is its supported interactive terminal interface.
-# See docs/exec-factory-design.md §6b.
+# See docs/planning/0104-exec-factory/exec-factory-design.md §6b.
 program: /usr/bin/hledger-ui
 args: ["-f", "accounting/journal.ledger"]
 inputs: []

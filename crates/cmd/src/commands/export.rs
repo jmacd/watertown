@@ -754,7 +754,7 @@ async fn execute_direct_copy_query(
                     // Register table with our unique name
                     let queryable_file = file_guard.as_queryable();
 
-                    if let Some(queryable_file) = queryable_file {
+                    let registration = if let Some(queryable_file) = queryable_file {
                         let table_provider = queryable_file
                             .as_table_provider(node_id, provider_context)
                             .await
@@ -823,23 +823,19 @@ async fn execute_direct_copy_query(
 
                         drop(file_guard);
 
-                        _ = ctx
-                            .register_table(
-                                datafusion::common::TableReference::bare(unique_table_name),
-                                table_provider,
-                            )
+                        provider::TemporaryTable::register(ctx, unique_table_name, table_provider)
                             .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "Failed to register table '{}': {}",
-                                    unique_table_name,
-                                    e
-                                )
-                            })?;
+                            anyhow::anyhow!(
+                                "Failed to register table '{}': {}",
+                                unique_table_name,
+                                e
+                            )
+                        })?
                     } else {
                         return Err(anyhow::anyhow!(
                             "File does not implement QueryableFile trait"
                         ));
-                    }
+                    };
 
                     // Build COPY command with subquery - no MemTable needed!
                     let mut translated_query = user_sql_query.replace("source", unique_table_name);
@@ -910,9 +906,7 @@ async fn execute_direct_copy_query(
                     );
 
                     // Deregister the table to prevent stale bindings
-                    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(
-                        unique_table_name,
-                    ));
+                    registration.finish()?;
 
                     Ok(total_rows)
                 }

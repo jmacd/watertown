@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end test for the gate-5 pack builder/repacker
-//! (`docs/logical-series-identity-design.md` delivery gate 5):
+//! (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 5):
 //! `sync_store::content::{build_file_pack, build_table_pack}` produce
 //! packs that publish through [`ContentRemote::publish_pack`] to clean
 //! remotes and fetch through the existing gate-4 dual reader

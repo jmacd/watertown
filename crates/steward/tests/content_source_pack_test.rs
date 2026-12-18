@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Contract tests for [`ContentSource`]'s pack-discovery methods
-//! (`docs/logical-series-identity-design.md` delivery gate 3), exercised
+//! (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 3), exercised
 //! against both implementations: [`ContentRemote`] (a `file://` object
 //! store) and [`LocalPondSource`] (a `pond://` producer clone on disk).
 //!

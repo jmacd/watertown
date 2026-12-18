@@ -10,10 +10,16 @@ use uuid::Uuid;
 use crate::{ControlTable, StewardError};
 use tlogfs::{PondTxnMetadata, PondUserMetadata};
 
-const PUSH_ACK_PREFIX: &str = "publication_ack:v2:";
-const PULL_ACK_PREFIX: &str = "consumer_ack:v2:";
-const PULL_IDENTITY_PREFIX: &str = "consumer_identity:v2:";
-const ACK_FORMAT: &str = "watertown.publication-ack.v2";
+// The control-table keys and the JSON marker change together in a migration.
+macro_rules! acknowledgement_format {
+    ($version:literal) => {
+        const PUSH_ACK_PREFIX: &str = concat!("publication_ack:", $version, ":");
+        const PULL_ACK_PREFIX: &str = concat!("consumer_ack:", $version, ":");
+        const PULL_IDENTITY_PREFIX: &str = concat!("consumer_identity:", $version, ":");
+        const ACK_FORMAT: &str = concat!("watertown.publication-ack.", $version);
+    };
+}
+acknowledgement_format!("v2");
 
 /// Whether two publication rows name the same durable publication identity.
 ///
@@ -367,6 +373,52 @@ fn pull_identity_key(remote_url: &str, ref_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn released_v2_acknowledgement_reads_and_writes_the_same_control_entries() {
+        const POND: &str = "00112233-4455-6677-8899-aabbccddeeff";
+        const REMOTE: &str = "gs://example/remote";
+        const PUSH_KEY: &str =
+            "publication_ack:v2:b005a64807fc5f26a1b429eaf97ba5b59e90a85b0a4db250c3236e208a6bdace";
+        const PULL_KEY: &str =
+            "consumer_ack:v2:b005a64807fc5f26a1b429eaf97ba5b59e90a85b0a4db250c3236e208a6bdace";
+        const IDENTITY_KEY: &str =
+            "consumer_identity:v2:d9321c75884f44bd1b714fc6f8cd29bfa1c149380bf49f160b0eb65fdebb115c";
+        const RECORD: &str = concat!(
+            r#"{"format":"watertown.publication-ack.v2","remote_url":"gs://example/remote","#,
+            r#""pond_id":"00112233-4455-6677-8899-aabbccddeeff","ref_name":"main","native_format":"watertown.native.v2","#,
+            r#""snapshot_tip":"1111111111111111111111111111111111111111111111111111111111111111","#,
+            r#""manifest_root":"2222222222222222222222222222222222222222222222222222222222222222","#,
+            r#""publication_record":"3333333333333333333333333333333333333333333333333333333333333333","generation":7}"#,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let mut control = ControlTable::create(directory.path(), &crate::PondMetadata::default())
+            .await
+            .unwrap();
+        let pond = Uuid::parse_str(POND).unwrap();
+        control.raw_config_set(PUSH_KEY, RECORD).await.unwrap();
+        let state = read_push_ack(&control, REMOTE, pond, "main")
+            .await
+            .unwrap()
+            .expect("released producer key")
+            .state(REMOTE, pond, "main")
+            .unwrap();
+
+        write_pull_ack(&mut control, REMOTE, &state).await.unwrap();
+        let control = ControlTable::open(directory.path()).await.unwrap();
+        assert_eq!(
+            control.raw_config_get(PULL_KEY).await.unwrap().as_deref(),
+            Some(RECORD)
+        );
+        assert_eq!(
+            control
+                .raw_config_get(IDENTITY_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(POND)
+        );
+    }
 
     #[test]
     fn acknowledgement_fails_closed_on_identity_mismatch() {

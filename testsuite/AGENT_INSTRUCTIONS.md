@@ -6,8 +6,8 @@ Test Watertown -> Classify results -> Fix the right layer -> Save passing tests
 
 **Living documentation**: `docs/manual/` is authoritative for current public
 interfaces. Follow `docs/README.md` and execute the exact fixtures in
-`testsuite/examples/`. `docs/cli-reference.md` retains compatibility links and
-historical context, not a second complete reference.
+`testsuite/examples/`. Edit CLI prose in `docs/manual/reference/cli/commands.md`
+outside the generated markers; edit option definitions in `crates/cmd/src/cli.rs`.
 
 ---
 
@@ -168,7 +168,7 @@ bare `=== PASSED ===` that tells you nothing about what was actually verified.
 
 - **CLI syntax**: `docs/manual/reference/cli/commands.md` (compiled reference)
 - **Architecture**: `docs/watertown-overview.md`
-- **Transactions**: `docs/watertown-system-patterns.md`
+- **Transactions**: `docs/manual/guides/architecture.md#transactions-and-execution-context`
 
 ---
 

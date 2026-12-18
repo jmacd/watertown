@@ -126,8 +126,8 @@ pub enum CapsuleNode {
     Physical {
         /// Logical payload interpretation.
         payload_kind: CapsulePayloadKind,
-        /// BLAKE3 of the canonical logical Arrow schema for table payloads.
-        /// File payloads must leave this absent.
+        /// Optional common Arrow schema fingerprint for a table. A leafless
+        /// table requires it; a file must leave it absent.
         #[serde(default, with = "optional_hash_serde")]
         schema_fingerprint: Option<ObjectHash>,
         /// Domain-separated root over the ordered logical leaf descriptors.
@@ -139,6 +139,29 @@ pub enum CapsuleNode {
         /// Ordered logical append leaves.
         leaves: Vec<CapsuleLeaf>,
     },
+}
+
+impl CapsuleNode {
+    /// Candidate object/leaf pairs for sparse reuse at this path, for the
+    /// requested payload kind. The table-wide schema summary can change on
+    /// append; each table leaf carries its own schema fingerprint.
+    pub fn inheritable_leaf_pairs(
+        &self,
+        kind: CapsulePayloadKind,
+    ) -> impl Iterator<Item = (&CapsuleObject, &CapsuleLeaf)> {
+        let (objects, leaves) = match self {
+            Self::Physical {
+                payload_kind,
+                objects,
+                leaves,
+                ..
+            } if *payload_kind == kind && objects.len() == leaves.len() => {
+                (objects.as_slice(), leaves.as_slice())
+            }
+            _ => (&[][..], &[][..]),
+        };
+        objects.iter().zip(leaves)
+    }
 }
 
 /// One canonical live path in the capsule inventory.
@@ -670,21 +693,6 @@ pub fn verify_incremental_capsule_payload_directory(
                     continue;
                 }
 
-                let prior_pairs = match prior_node {
-                    Some(CapsuleNode::Physical {
-                        payload_kind: prior_kind,
-                        schema_fingerprint: prior_schema,
-                        objects: prior_objects,
-                        leaves: prior_leaves,
-                        ..
-                    }) if prior_kind == payload_kind
-                        && prior_schema == schema_fingerprint
-                        && prior_objects.len() == prior_leaves.len() =>
-                    {
-                        prior_objects.iter().zip(prior_leaves).collect::<Vec<_>>()
-                    }
-                    _ => Vec::new(),
-                };
                 let mut staged_objects = Vec::new();
                 let mut staged_leaves = Vec::new();
                 for (object, leaf) in objects.iter().zip(leaves) {
@@ -692,8 +700,10 @@ pub fn verify_incremental_capsule_payload_directory(
                         verify_payload_file(objects_dir, object)?;
                         staged_objects.push(object.clone());
                         staged_leaves.push(leaf.clone());
-                    } else if !prior_pairs.iter().any(|(prior_object, prior_leaf)| {
-                        *prior_object == object && *prior_leaf == leaf
+                    } else if !prior_node.is_some_and(|prior| {
+                        prior
+                            .inheritable_leaf_pairs(*payload_kind)
+                            .any(|pair| pair == (object, leaf))
                     }) {
                         return Err(format!(
                             "unstaged capsule leaf changed at path {:?} for payload {}",

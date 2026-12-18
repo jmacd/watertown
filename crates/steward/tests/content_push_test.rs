@@ -138,7 +138,7 @@ async fn initial_publication_exposes_a_fetchable_bounded_state() {
         .expect("published row");
     assert_eq!(state, outcome.state);
     assert_eq!(state.generation, 1);
-    assert_eq!(remote.publication_version(), 1);
+    assert_eq!(remote.publication_version(), Some(1));
 
     let record = remote
         .get_publication_record(state.publication_record)

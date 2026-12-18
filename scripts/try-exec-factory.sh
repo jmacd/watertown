@@ -4,7 +4,7 @@
 #
 # Build and run the `exec` dynamic factory locally via `cargo run` -- no
 # pre-built binary, no Docker *image*, no remote/S3 pond. See
-# docs/exec-factory-design.md for the mechanism this exercises.
+# docs/planning/0104-exec-factory/exec-factory-design.md for the mechanism this exercises.
 #
 # The sandbox (`bwrap`) needs Linux user namespaces:
 #   - On Linux, this runs `cargo run` directly on the host.

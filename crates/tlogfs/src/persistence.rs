@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+mod collapse;
+mod commit;
+mod metadata;
+
+pub use collapse::{COLLAPSE_FANOUT, CollapseStats, CollapsibleSeries};
+pub use commit::ExternalAddAction;
+
+use self::metadata::{VersionMetadata, file_version_info_from_metadata};
 use super::directory::OpLogDirectory;
 use super::error::TLogFSError;
 use super::schema::{DirectoryEntry, ForArrow, OplogEntry};
@@ -20,7 +28,6 @@ use deltalake::kernel::CommitInfo;
 use deltalake::protocol::SaveMode;
 use futures::TryStreamExt;
 use log::{debug, info, warn};
-use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use provider::{FactoryContext, FactoryRegistry};
 use serde::{Deserialize, Serialize};
@@ -155,70 +162,6 @@ pub(crate) struct WriterHead {
     pub record_count: usize,
 }
 
-#[derive(Deserialize)]
-struct MetadataCandidate {
-    version: i64,
-    timestamp: i64,
-    blake3: Option<String>,
-    size: Option<i64>,
-    collapsed_from: Option<i64>,
-    collapsed_through: Option<i64>,
-    #[serde(skip)]
-    pending_index: Option<usize>,
-}
-
-impl MetadataCandidate {
-    fn live_content(rows: &[Self]) -> impl DoubleEndedIterator<Item = &Self> {
-        // Rows sharing a version number take their record-name rank order.
-        let mut rows: Vec<&Self> = rows.iter().collect();
-        tinyfs::persistence::rank_records(&mut rows, |row| (row.timestamp, row.blake3.as_deref()));
-        let ranges: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.version,
-                    crate::schema::CollapseRange::new(
-                        row.version,
-                        row.collapsed_from,
-                        row.collapsed_through,
-                    ),
-                )
-            })
-            .collect();
-        crate::schema::live_series_indices(&ranges)
-            .into_iter()
-            .map(move |index| rows[index])
-            .filter(|row| row.size.unwrap_or(0) > 0)
-    }
-
-    fn predicate(&self, id: FileID) -> String {
-        format!(
-            "pond_id = '{}' AND part_id = '{}' AND node_id = '{}' AND version = {} \
-                 AND timestamp = to_timestamp_micros({})",
-            id.pond_id(),
-            id.part_id(),
-            id.node_id(),
-            self.version,
-            self.timestamp
-        )
-    }
-}
-
-/// An external parquet file to register as a Delta Add action at commit time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExternalAddAction {
-    /// Relative path in the object store, e.g.
-    /// `"pond_id=<uuid>/part_id=<uuid>/file.parquet"` (D5+).
-    pub path: String,
-    /// File size in bytes
-    pub size: i64,
-    /// `pond_id` partition value (UUID of the owning pond; may differ
-    /// from the local pond for cross-pond import).
-    pub pond_id: String,
-    /// `part_id` partition value (UUID of the parent directory).
-    pub part_id: String,
-}
-
 #[derive(Clone)]
 pub struct State {
     inner: Arc<Mutex<InnerState>>,
@@ -248,63 +191,6 @@ pub struct State {
     pond_id: String,
 }
 
-/// Columns decoded into [`VersionMetadata`]; never the payload.
-const VERSION_METADATA_COLUMNS: &str = "file_type, timestamp, version, blake3, size, \
-     min_event_time, max_event_time, extended_attributes, collapsed_from, collapsed_through, \
-     logical_leaf_hash, logical_count, series_schema_fingerprint";
-
-/// Upper bound on node ids in one batched version-listing predicate.
-const LIST_VERSIONS_BATCH_NODES: usize = 512;
-
-fn assert_listable(id: FileID) {
-    assert!(
-        !id.entry_type().is_dynamic(),
-        "list_file_versions called with dynamic FileID {id} (entry_type={:?}). \
-         Dynamic files are ephemeral and have no oplog records. \
-         Callers must handle dynamic files without querying the persistence layer.",
-        id.entry_type()
-    );
-}
-
-#[derive(Clone, Deserialize)]
-struct VersionMetadata {
-    file_type: EntryType,
-    timestamp: i64,
-    version: i64,
-    blake3: Option<String>,
-    size: Option<i64>,
-    min_event_time: Option<i64>,
-    max_event_time: Option<i64>,
-    extended_attributes: Option<String>,
-    collapsed_from: Option<i64>,
-    collapsed_through: Option<i64>,
-    logical_leaf_hash: Option<String>,
-    logical_count: Option<i64>,
-    series_schema_fingerprint: Option<String>,
-}
-
-impl From<&OplogEntry> for VersionMetadata {
-    fn from(record: &OplogEntry) -> Self {
-        Self {
-            file_type: record.file_type,
-            timestamp: record.timestamp,
-            version: record.version,
-            blake3: record.blake3.clone(),
-            size: record
-                .size
-                .or_else(|| record.content.as_ref().map(|content| content.len() as i64)),
-            min_event_time: record.min_event_time,
-            max_event_time: record.max_event_time,
-            extended_attributes: record.extended_attributes.clone(),
-            collapsed_from: record.collapsed_from,
-            collapsed_through: record.collapsed_through,
-            logical_leaf_hash: record.logical_leaf_hash.clone(),
-            logical_count: record.logical_count,
-            series_schema_fingerprint: record.series_schema_fingerprint.clone(),
-        }
-    }
-}
-
 struct ResolvedVersion {
     state: State,
     record: OplogEntry,
@@ -332,153 +218,8 @@ impl tinyfs::ResolvedFileVersion for ResolvedVersion {
     }
 }
 
-fn file_version_info_from_metadata(
-    id: FileID,
-    record: VersionMetadata,
-) -> TinyFSResult<FileVersionInfo> {
-    let size = record
-        .size
-        .and_then(|size| u64::try_from(size).ok())
-        .ok_or_else(|| {
-            tinyfs::Error::Other(format!(
-                "Missing or invalid logical size {:?} for version {} of file {id}",
-                record.size, record.version
-            ))
-        })?;
-    let extended_metadata =
-        if record.file_type.is_series_file() || record.file_type == EntryType::FilePhysicalSeries {
-            let (min_event_time, max_event_time) =
-                record.min_event_time.zip(record.max_event_time).unzip();
-            Some(
-                tinyfs::VersionMetadata {
-                    min_event_time,
-                    max_event_time,
-                    collapsed_from: record
-                        .collapsed_through
-                        .map(|_| record.collapsed_from.unwrap_or(0)),
-                    collapsed_through: record.collapsed_through,
-                    attributes: record
-                        .extended_attributes
-                        .as_deref()
-                        .map(|s| tinyfs::version_metadata::decode_attributes(id, record.version, s))
-                        .transpose()?,
-                    logical_leaf_hash: record.logical_leaf_hash,
-                    logical_count: record
-                        .logical_count
-                        .map(u64::try_from)
-                        .transpose()
-                        .map_err(|e| {
-                            tinyfs::Error::Other(format!(
-                                "file {id} version {}: invalid logical_count: {e}",
-                                record.version
-                            ))
-                        })?,
-                    series_schema_fingerprint: record.series_schema_fingerprint,
-                    ..Default::default()
-                }
-                .checked(id, record.version)?,
-            )
-        } else {
-            record
-                .extended_attributes
-                .as_deref()
-                .map(|s| {
-                    tinyfs::version_metadata::decode_attributes(id, record.version, s).map(
-                        |attrs| tinyfs::VersionMetadata {
-                            attributes: Some(attrs),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .transpose()?
-        };
-    Ok(FileVersionInfo {
-        version: record.version as u64,
-        timestamp: record.timestamp,
-        size,
-        blake3: record.blake3,
-        entry_type: record.file_type,
-        extended_metadata,
-        occurrence: 0,
-    })
-}
-
 // Re-export TableProviderKey from provider for backward compatibility
 pub use provider::TableProviderKey;
-
-/// Outcome of [`State::collapse_file_series`].
-#[derive(Debug, Clone)]
-pub struct CollapseStats {
-    /// True if a merged version was written; false for a no-op (fewer than
-    /// two live versions to merge).
-    pub collapsed: bool,
-    /// Number of live (non-superseded, non-empty) versions before the collapse.
-    pub versions_before: usize,
-    /// Version number of the merged row written, when `collapsed` is true.
-    pub merged_version: i64,
-    /// Total bytes of merged content.
-    pub bytes: u64,
-}
-
-/// Identity columns returned by the [`State::list_collapsible_series`]
-/// discovery query, deserialized straight from the projected record batch.
-#[derive(serde::Deserialize)]
-struct CollapseCandidate {
-    pond_id: String,
-    part_id: String,
-    node_id: String,
-    live_versions: i64,
-    total_bytes: i64,
-}
-
-/// A series that collapse would merge, with the cost of merging it.
-///
-/// Collapse rewrites every live version into one merged run, so `total_bytes`
-/// is both the payload a push must then carry and the storage the remote gains
-/// permanently -- the superseded blobs are never deleted remotely.  Reporting
-/// it is what lets an operator see the bill before it arrives rather than
-/// after (see `docs/rate-limiter-design.md`, Decision L15).
-#[derive(Debug, Clone)]
-pub struct CollapsibleSeries {
-    /// Identity of the series node.
-    pub file_id: FileID,
-    /// Live versions that would be merged into one.
-    pub live_versions: usize,
-    /// Total live bytes across those versions: the merged run's size.
-    pub total_bytes: u64,
-}
-
-/// How many adjacent same-class versions collapse into one run.
-///
-/// Re-exported from the shared size-tiered policy so that series collapse and
-/// the partial-aggregate cache's segment compaction cannot drift apart.
-pub use provider::size_tier::MERGE_FANOUT as COLLAPSE_FANOUT;
-
-/// Choose the contiguous window of live rows to merge, or `None` for a no-op.
-///
-/// Thin adapter over [`provider::size_tier::choose_merge_window`]: the policy
-/// depends on nothing but segment sizes, so all this does is project the sizes
-/// out of the oplog rows. `size` is a nullable `i64` on disk; a missing or
-/// negative size is treated as zero, which puts the row in the smallest class
-/// and so makes it a merge candidate rather than an obstacle.
-///
-/// `live` must be ordered oldest content first; the returned range indexes it.
-///
-/// No longer called by `State::collapse_file_series`/`collapse_table_series`,
-/// which now unconditionally refuse to write a merged row for a
-/// logical-series-v2 pond (see those methods' docs and
-/// `TLogFSError::CollapseUnsupported`): a merged row cannot carry the single
-/// persisted logical leaf hash the persisted-leaf invariant requires. Retained
-/// -- and still covered by its own unit tests below -- as the pure
-/// window-selection policy a future pack-level streaming repacker would reuse.
-#[allow(dead_code)]
-fn choose_collapse_window(live: &[&OplogEntry], max_live: usize) -> Option<Range<usize>> {
-    let sizes: Vec<u64> = live
-        .iter()
-        .map(|r| r.size.unwrap_or(0).max(0) as u64)
-        .collect();
-    provider::size_tier::choose_merge_window(&sizes, max_live)
-}
 
 /// One reconstructed write transaction recovered from the data Delta
 /// table's commit history by [`OpLogPersistence::reconstruct_txn_history`].
@@ -506,6 +247,26 @@ fn series_version_retained(
     bounds: &tinyfs::SeriesReadBounds,
 ) -> bool {
     bounds.retains(max_event_time, version)
+}
+
+/// Open the Delta table at `url`, or `None` when no table exists there: the
+/// location is missing or holds no Delta log. Every other open failure is an
+/// error, so an unreadable table is never mistaken for an absent one.
+async fn open_existing_table(url: Url) -> Result<Option<DeltaTable>, TLogFSError> {
+    match deltalake::open_table(url.clone()).await {
+        Ok(table) => Ok(Some(table)),
+        Err(deltalake::DeltaTableError::NotATable(_)) => Ok(None),
+        Err(error @ deltalake::DeltaTableError::InvalidTableLocation(_)) => {
+            // Delta uses this error for every local canonicalization failure.
+            if let Ok(path) = url.to_file_path()
+                && matches!(tokio::fs::try_exists(path).await, Ok(false))
+            {
+                return Ok(None);
+            }
+            Err(error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl OpLogPersistence {
@@ -583,7 +344,8 @@ impl OpLogPersistence {
     /// when the table holds at least one Add action and we can
     /// identify the local pond's id.
     ///
-    /// Returns `Ok(None)` when no Delta table exists at `path`, when
+    /// A table that exists but cannot be opened or snapshotted is an
+    /// error. Returns `Ok(None)` when no Delta table exists at `path`, when
     /// the table exists but has no Add actions yet (a restoration
     /// scaffold awaiting its first bundle), or when the table is
     /// present but lacks a `partition.pond_id` column (a pre-D5
@@ -607,15 +369,10 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url).await {
-            Ok(t) => t,
-            Err(_) => return Ok(None),
+        let Some(table) = open_existing_table(url).await? else {
+            return Ok(None);
         };
-
-        let snapshot = match table.snapshot() {
-            Ok(s) => s,
-            Err(_) => return Ok(None),
-        };
+        let snapshot = table.snapshot()?;
 
         let batch = snapshot.add_actions_table(true)?;
         if batch.num_rows() == 0 {
@@ -690,13 +447,11 @@ impl OpLogPersistence {
     ///
     /// `delta_version` is the actual Delta Lake version at which the
     /// commit landed (derived from the table's latest version and the
-    /// newest-first ordering of history).  Note that `create_pond`
-    /// records the bootstrap txn's `data_delta_version` as `0` even
-    /// though its physical commit is version 1; callers that need to
-    /// reproduce that convention should special-case the bootstrap.
+    /// newest-first ordering of history), including the root initialization.
     ///
-    /// Returns an empty vec if the table is missing, unreadable, or
-    /// carries no `pond_txn` commits.
+    /// Returns an empty vec if no table exists at `path` or it carries
+    /// no `pond_txn` commits; a table that exists but cannot be read is
+    /// an error.
     pub async fn reconstruct_txn_history<P: AsRef<Path>>(
         path: P,
     ) -> Result<Vec<ReconstructedTxn>, TLogFSError> {
@@ -707,9 +462,8 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url).await {
-            Ok(t) => t,
-            Err(_) => return Ok(Vec::new()),
+        let Some(table) = open_existing_table(url).await? else {
+            return Ok(Vec::new());
         };
 
         let Some(latest) = table.version() else {
@@ -880,16 +634,16 @@ impl OpLogPersistence {
                 TLogFSError::Internal(format!("Failed to create URL from path: {}", path_str))
             })?;
 
-        let table = match deltalake::open_table(url.clone()).await {
-            Ok(existing_table) => {
+        let table = match open_existing_table(url.clone()).await? {
+            Some(existing_table) => {
                 debug!("Found existing table at {}", path_str);
                 // D5: refuse to open tables with the pre-D5 partition layout.
                 // Pre-D5: partition_columns = ["part_id"]; D5+: ["pond_id", "part_id"].
                 let part_cols: Vec<String> = existing_table
-                    .snapshot()
-                    .ok()
-                    .map(|s| s.metadata().partition_columns().to_vec())
-                    .unwrap_or_default();
+                    .snapshot()?
+                    .metadata()
+                    .partition_columns()
+                    .to_vec();
                 if part_cols.as_slice() != ["pond_id".to_string(), "part_id".to_string()] {
                     return Err(TLogFSError::LegacyPartitionLayout {
                         path: path.as_ref().to_path_buf(),
@@ -924,9 +678,8 @@ impl OpLogPersistence {
                         .await?
                 }
             }
-            Err(open_err) => {
-                debug!("no existing table at {}, will create: {open_err}", path_str);
-                // Table doesn't exist, create it
+            None => {
+                debug!("no existing table at {}, will create", path_str);
                 // Configure stats collection to skip the binary 'content' column to avoid warnings
                 let config: HashMap<String, Option<String>> = vec![(
                     "delta.dataSkippingStatsColumns".to_string(),
@@ -1200,50 +953,6 @@ impl OpLogPersistence {
         ))
     }
 
-    /// Commit a transaction with metadata and return the committed version
-    pub(crate) async fn commit(
-        &mut self,
-        mut metadata: PondTxnMetadata,
-    ) -> Result<Option<i64>, TLogFSError> {
-        // Stamp pond_id into commit metadata
-        let pond_id = self.pond_id.clone();
-        metadata.pond_id = pond_id.clone();
-
-        let new_seq = metadata.txn_seq;
-        self.fs = None;
-        let res = self
-            .state
-            .take()
-            .ok_or(TLogFSError::Missing)?
-            .commit_impl(metadata, self.table.clone(), pond_id)
-            .await?;
-
-        let version = match res {
-            Some(finalized) => {
-                // Install the post-commit snapshot directly into our table
-                // handle.  This avoids re-scanning the Delta log from disk
-                // and — combined with the steward write lock (D5.7a.1) —
-                // guarantees subsequent reads see exactly the state we
-                // just wrote, not some racing peer's view.
-                let version = finalized.version;
-                self.table.state = Some(finalized.snapshot);
-                debug!(
-                    "[SYNC] Installed post-commit snapshot, version: {}",
-                    version
-                );
-                Some(i64::try_from(version).map_err(|_| {
-                    TLogFSError::Internal(format!("Delta version {version} exceeds i64"))
-                })?)
-            }
-            None => None,
-        };
-        self.set_local_seq(new_seq);
-
-        // Note: txn_state clearing is handled by tinyfs::TransactionGuard drop
-
-        Ok(version)
-    }
-
     /// Get the store path for this persistence layer
     #[must_use]
     pub fn store_path(&self) -> &PathBuf {
@@ -1457,399 +1166,10 @@ impl State {
         self.mark_mutated()
     }
 
-    /// Register an external parquet file for inclusion as a Delta Add action
-    /// at commit time. This ensures imported parquet files are part of the
-    /// same Delta commit as the normal OpLog records, maintaining the
-    /// single-transaction invariant.
-    pub async fn add_external_parquet(&self, action: ExternalAddAction) -> Result<(), TLogFSError> {
-        let _mutation = self.begin_mutation()?;
-        self.inner.lock().await.external_add_actions.push(action);
-        self.mark_mutated()
-    }
-
     /// Get the large file storage options (compression settings, etc.)
     #[must_use]
     pub fn large_file_options(&self) -> &crate::large_files::LargeFileOptions {
         &self.large_file_options
-    }
-
-    /// Collapse one contiguous window of live versions of a
-    /// `FilePhysicalSeries` node into a single merged run, bounding the number
-    /// of segments a reader must open.
-    ///
-    /// Uses size-tiered (LSM-style) compaction: only [`COLLAPSE_FANOUT`]
-    /// adjacent runs of the same size class are merged, and the merged row
-    /// records the closed version range `[collapsed_from, collapsed_through]` it
-    /// supersedes. Merging a bounded window rather than the whole series is what
-    /// makes total write volume `O(N log N)` instead of `O(N^2)`: previously
-    /// every collapse rewrote the entire accumulated history to absorb one
-    /// window's worth of new bytes.
-    ///
-    /// The newest versions are deliberately left un-merged. That keeps
-    /// per-version `max_event_time` and version numbers intact at the tail,
-    /// where bounded readers ([`tinyfs::SeriesReadBounds`]) prune, and it means
-    /// the latest row's cumulative bao outboard -- which the append path resumes
-    /// from -- is never disturbed.
-    ///
-    /// Bytes read back from the file are identical before and after, which this
-    /// method verifies over the merged window, failing the transaction on any
-    /// mismatch.
-    ///
-    /// Must be called inside an open write transaction; the merged row is
-    /// committed with the surrounding transaction. Returns a no-op result when
-    /// no window qualifies.
-    ///
-    /// # Errors
-    /// Returns an error if `id` is not a `FilePhysicalSeries`, if reading or
-    /// writing the merged content fails, or if the post-collapse content does
-    /// not match the pre-collapse content.
-    pub async fn collapse_file_series(
-        &self,
-        id: FileID,
-        _max_live: usize,
-    ) -> Result<CollapseStats, TLogFSError> {
-        if id.entry_type() != EntryType::FilePhysicalSeries {
-            return Err(TLogFSError::Transaction {
-                message: format!(
-                    "collapse_file_series requires a FilePhysicalSeries node, got {:?} for {id}",
-                    id.entry_type()
-                ),
-            });
-        }
-
-        // Row-rewriting collapse cannot represent the persisted-leaf
-        // invariant (`docs/logical-series-identity-design.md`): every
-        // nonempty `FilePhysicalSeries` row is exactly one immutable
-        // logical leaf with its own persisted `logical_leaf_hash`/
-        // `logical_count`, and merging several rows into one physical row
-        // has no single leaf identity to stamp it with. Refuse before any
-        // read, decode, or write of a merged row -- never silently produce
-        // an unstamped row that would violate the invariant every other
-        // write path enforces (`crate::series_identity::stamp_logical_leaf`,
-        // centralized in `State::store_file_content_ref`/
-        // `store_file_series_from_parquet`/`store_file_from_hybrid_writer`).
-        Err(TLogFSError::CollapseUnsupported {
-            reason: format!(
-                "collapse_file_series is unsupported for {id}: a merged row cannot carry a \
-                 single persisted logical leaf hash for the versions it would absorb"
-            ),
-        })
-    }
-
-    /// Test-only fixture builder: synthesize a merged `FilePhysicalSeries` row
-    /// exactly as the retired row-rewriting `collapse_file_series` production
-    /// path used to (byte-concatenate a size-tiered window, write it through a
-    /// fresh `HybridWriter` baseline, stamp `collapsed_from`/`collapsed_through`).
-    ///
-    /// This does NOT reinstate collapse as a production capability: it exists
-    /// solely so the read path's `collapsed_from`/`collapsed_through`
-    /// range-ordering logic keeps synthetic coverage for the generic row
-    /// decoder. Native-v2 production user series cannot create this shape;
-    /// only the reserved manifest index uses the full-history sentinel. Never
-    /// call this outside a test.
-    #[cfg(test)]
-    pub(crate) async fn collapse_file_series_for_test(
-        &self,
-        id: FileID,
-        max_live: usize,
-    ) -> Result<CollapseStats, TLogFSError> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        if id.entry_type() != EntryType::FilePhysicalSeries {
-            return Err(TLogFSError::Transaction {
-                message: format!(
-                    "collapse_file_series_for_test requires a FilePhysicalSeries node, got \
-                     {:?} for {id}",
-                    id.entry_type()
-                ),
-            });
-        }
-
-        // Assess current versions and pick the window to merge.
-        let (versions_before, window, temporal, inherited_bao, newest_version, store_path, options) = {
-            let mut inner = self.inner.lock().await;
-            let records = inner.query_records(id).await?;
-            let live: Vec<&OplogEntry> = crate::schema::live_series_entries(&records)
-                .into_iter()
-                .filter(|r| r.size.unwrap_or(0) > 0)
-                .collect();
-
-            let Some(range) = choose_collapse_window(&live, max_live) else {
-                return Ok(CollapseStats {
-                    collapsed: false,
-                    versions_before: live.len(),
-                    merged_version: 0,
-                    bytes: 0,
-                });
-            };
-            let window: Vec<OplogEntry> = live[range].iter().map(|r| (*r).clone()).collect();
-
-            let newest = window.last().expect("window is non-empty");
-            let timestamp_column = newest
-                .get_extended_attributes()?
-                .and_then(|a| a.timestamp_column().map(str::to_owned))
-                .filter(|s| !s.is_empty());
-            let min_event = window.iter().filter_map(|r| r.min_event_time).min();
-            let max_event = window.iter().filter_map(|r| r.max_event_time).max();
-            let temporal = match (min_event, max_event, timestamp_column) {
-                (Some(min), Some(max), Some(col)) => Some((min, max, col)),
-                _ => None,
-            };
-
-            let inherited_bao = newest.bao_outboard.clone();
-            let newest_version = newest.version;
-
-            (
-                live.len(),
-                window,
-                temporal,
-                inherited_bao,
-                newest_version,
-                inner.path.clone(),
-                inner.large_file_options.clone(),
-            )
-        };
-
-        let lo = crate::schema::CollapseRange::of(&window[0]).lo;
-        let hi = crate::schema::CollapseRange::of(window.last().expect("non-empty")).hi;
-
-        let merged = {
-            let inner = self.inner.lock().await;
-            let mut buf = Vec::new();
-            for record in &window {
-                if record.is_large_file() {
-                    let mut reader = inner.open_large_file_reader(record).await?;
-                    let before = buf.len();
-                    _ = reader.read_to_end(&mut buf).await.map_err(|e| {
-                        TLogFSError::Internal(format!("collapse: read window content: {e}"))
-                    })?;
-                    debug_assert!(buf.len() >= before);
-                } else {
-                    buf.extend_from_slice(record.verified_content_required()?);
-                }
-            }
-            buf
-        };
-
-        let mut writer = crate::large_files::HybridWriter::with_options(&store_path, options);
-        writer
-            .write_all(&merged)
-            .await
-            .map_err(|e| TLogFSError::Internal(format!("collapse: write merged content: {e}")))?;
-        writer
-            .flush()
-            .await
-            .map_err(|e| TLogFSError::Internal(format!("collapse: flush merged content: {e}")))?;
-        let result = writer
-            .finalize()
-            .await
-            .map_err(|e| TLogFSError::Internal(format!("collapse: finalize merged: {e}")))?;
-
-        let content_len = result.size;
-
-        let bao_outboard = match inherited_bao.as_deref() {
-            Some(bytes) => {
-                let mut inherited = utilities::bao_outboard::SeriesOutboard::from_bytes(bytes)
-                    .map_err(|e| {
-                        TLogFSError::Internal(format!(
-                            "collapse: node {} version {} has an unreadable bao outboard \
-                             ({} bytes): {e}",
-                            id,
-                            newest_version,
-                            bytes.len(),
-                        ))
-                    })?;
-                inherited.version_size = content_len as u64;
-                inherited.to_bytes()
-            }
-            None => utilities::bao_outboard::SeriesOutboard::from_first_version_state(
-                &result.bao_state,
-                content_len as u64,
-            )
-            .to_bytes(),
-        };
-
-        let content_ref = if result.content.is_empty()
-            && content_len >= crate::large_files::LARGE_FILE_THRESHOLD
-        {
-            crate::file_writer::ContentRef::Large(result.blake3, content_len as u64)
-        } else {
-            crate::file_writer::ContentRef::Small(result.content)
-        };
-
-        let merged_version = {
-            let mut inner = self.inner.lock().await;
-            let version = inner.get_next_version_for_node(id).await?;
-            let now = Utc::now().timestamp_micros();
-            let txn_seq = inner.txn_seq;
-
-            let mut entry = match (content_ref, &temporal) {
-                (crate::file_writer::ContentRef::Small(content), Some((min, max, col))) => {
-                    let ea = crate::schema::ExtendedAttributes::for_timestamp(col, None);
-                    OplogEntry::new_file_series(id, now, version, content, *min, *max, ea, txn_seq)
-                }
-                (crate::file_writer::ContentRef::Small(content), None) => {
-                    OplogEntry::new_small_file(id, now, version, content, txn_seq)
-                }
-                (crate::file_writer::ContentRef::Large(b3, size), Some((min, max, col))) => {
-                    let ea = crate::schema::ExtendedAttributes::for_timestamp(col, None);
-                    OplogEntry::new_large_file_series(
-                        id,
-                        now,
-                        version,
-                        b3,
-                        size as i64,
-                        *min,
-                        *max,
-                        ea,
-                        txn_seq,
-                    )
-                }
-                (crate::file_writer::ContentRef::Large(b3, size), None) => {
-                    OplogEntry::new_large_file(id, now, version, b3, size as i64, txn_seq)
-                }
-            };
-            entry.set_bao_outboard(bao_outboard);
-            entry.collapsed_from = Some(lo);
-            entry.collapsed_through = Some(hi);
-            inner.records.push(entry);
-            version
-        };
-
-        let after = {
-            let inner = self.inner.lock().await;
-            let record = inner
-                .records
-                .iter()
-                .rev()
-                .find(|r| r.node_id == id.node_id() && r.version == merged_version)
-                .ok_or_else(|| {
-                    TLogFSError::Internal("collapse: merged row missing after enqueue".to_string())
-                })?;
-            if record.is_large_file() {
-                let mut reader = inner.open_large_file_reader(record).await?;
-                let mut buf = Vec::new();
-                _ = reader
-                    .read_to_end(&mut buf)
-                    .await
-                    .map_err(|e| TLogFSError::Internal(format!("collapse: verify read: {e}")))?;
-                buf
-            } else {
-                record.verified_content_required()?.to_vec()
-            }
-        };
-        if after != merged {
-            return Err(TLogFSError::Transaction {
-                message: format!(
-                    "collapse invariant violated for {id}: merged {} bytes but post-collapse \
-                     read {} bytes",
-                    merged.len(),
-                    after.len()
-                ),
-            });
-        }
-
-        Ok(CollapseStats {
-            collapsed: true,
-            versions_before,
-            merged_version,
-            bytes: content_len as u64,
-        })
-    }
-
-    /// Collapse all live versions of a `TablePhysicalSeries` node into a single
-    /// merged version so that subsequent reads are O(1) instead of O(versions).
-    ///
-    /// A table series is read as a DataFusion `ListingTable` with one parquet
-    /// file per live version, so every read pays per-version object listing and
-    /// footer schema inference. That cost is independent of row count: a 1.9 KB
-    /// series with 85 versions reads far slower than an 8.5 KB series with 20.
-    /// Collapsing re-encodes the whole series as one parquet file, which turns
-    /// that per-version cost into a constant.
-    ///
-    /// Unlike [`State::collapse_file_series`], which byte-concatenates chained
-    /// versions, parquet files cannot be concatenated: the merged version is
-    /// produced by reading every live version back through the table provider
-    /// (which unions them) and re-encoding the result through a single
-    /// `ArrowWriter`. The merged row records `collapsed_through = M - 1`, so the
-    /// read path hides every superseded version.
-    ///
-    /// Because re-encoding legitimately changes the bytes, the post-condition
-    /// verified here is logical rather than byte-identity: the merged version
-    /// must expose the same row count and the same event-time bounds as the
-    /// versions it replaces.
-    ///
-    /// Must be called inside an open write transaction; the merged row is
-    /// committed with the surrounding transaction. Returns a no-op result when
-    /// fewer than two live versions exist.
-    ///
-    /// # Errors
-    /// Returns an error if `id` is not a `TablePhysicalSeries`, if the series
-    /// carries no timestamp column, if reading or re-encoding fails, or if the
-    /// post-collapse row count or temporal bounds do not match the input.
-    pub async fn collapse_table_series(
-        &self,
-        id: FileID,
-        _max_live: usize,
-    ) -> Result<CollapseStats, TLogFSError> {
-        if id.entry_type() != EntryType::TablePhysicalSeries {
-            return Err(TLogFSError::Transaction {
-                message: format!(
-                    "collapse_table_series requires a TablePhysicalSeries node, got {:?} for {id}",
-                    id.entry_type()
-                ),
-            });
-        }
-
-        // Row-rewriting collapse cannot represent the persisted-leaf
-        // invariant (`docs/logical-series-identity-design.md`): every
-        // nonempty `TablePhysicalSeries` row is exactly one immutable
-        // logical leaf with its own persisted `logical_leaf_hash`/
-        // `logical_count`/schema fingerprint, and merging several rows into
-        // one re-encoded parquet body has no single leaf identity to stamp
-        // it with. Refuse before any read, decode, or write of a merged row
-        // -- never silently produce an unstamped row that would violate the
-        // invariant every other write path enforces
-        // (`crate::series_identity::stamp_logical_leaf`, centralized in
-        // `State::store_file_content_ref`/`store_file_series_from_parquet`/
-        // `store_file_from_hybrid_writer`).
-        Err(TLogFSError::CollapseUnsupported {
-            reason: format!(
-                "collapse_table_series is unsupported for {id}: a re-encoded merged row \
-                 cannot carry a single persisted logical leaf hash for the versions it \
-                 would absorb"
-            ),
-        })
-    }
-
-    /// Discover series nodes with more than `threshold` live versions, the
-    /// candidates worth passing to [`State::collapse_file_series`] (for
-    /// `FilePhysicalSeries`) or [`State::collapse_table_series`] (for
-    /// `TablePhysicalSeries`).
-    ///
-    /// Both physical series kinds are returned because both store append-only
-    /// deltas whose versions are disjoint, so both can be merged safely, and
-    /// both pay a per-version read cost that grows without bound.
-    ///
-    /// A live row has `size > 0` and is not covered by any *other* row's
-    /// collapse range `[collapsed_from, collapsed_through]`. Loose rows occupy
-    /// the degenerate range `[version, version]`, so one anti-join expresses
-    /// supersession for both loose rows and superseded merge runs. The query
-    /// spans all partitions in the pond.
-    ///
-    /// # Errors
-    /// Returns an error if the discovery query fails or a returned identifier
-    /// cannot be parsed back into a [`FileID`].
-    pub async fn list_collapsible_series(
-        &self,
-        threshold: usize,
-    ) -> Result<Vec<FileID>, TLogFSError> {
-        Ok(self
-            .survey_collapsible_series(threshold)
-            .await?
-            .into_iter()
-            .map(|c| c.file_id)
-            .collect())
     }
 
     /// Map every node in the pond to its path, reading directory rows only.
@@ -1903,102 +1223,6 @@ impl State {
         Ok(paths)
     }
 
-    /// Discover collapse candidates *and* what collapsing each would cost.
-    ///
-    /// This is the same discovery `list_collapsible_series` uses -- it is the
-    /// single implementation of both -- so a dry-run report cannot describe a
-    /// different set of candidates than the collapse that follows it.
-    ///
-    /// # Errors
-    /// Returns an error if the discovery query fails or a returned identifier
-    /// cannot be parsed back into a [`FileID`].
-    pub async fn survey_collapsible_series(
-        &self,
-        threshold: usize,
-    ) -> Result<Vec<CollapsibleSeries>, TLogFSError> {
-        let inner = self.inner.lock().await;
-        let file_series = EntryType::FilePhysicalSeries.as_str();
-        let table_series = EntryType::TablePhysicalSeries.as_str();
-        let series_types = format!("('{file_series}', '{table_series}')");
-        // The reserved commit-log node is a series whose every version is a
-        // permanent transparency-log leaf (Decision D9); it must never be
-        // collapsed, so it is excluded from candidacy here.
-        let log_node = tinyfs::LOG_NODE_UUID;
-        let sql = format!(
-            "SELECT pond_id, part_id, node_id, \
-                     COUNT(*) AS live_versions, \
-                     CAST(COALESCE(SUM(size), 0) AS BIGINT) AS total_bytes FROM ( \
-                 SELECT t.pond_id AS pond_id, t.part_id AS part_id, t.node_id AS node_id, \
-                        t.version AS version, t.size AS size, \
-                        CASE WHEN t.collapsed_through IS NULL THEN t.version \
-                             ELSE COALESCE(t.collapsed_from, 0) END AS lo, \
-                        CASE WHEN t.collapsed_through IS NULL THEN t.version \
-                             ELSE t.collapsed_through END AS hi \
-                 FROM delta_table t \
-                 WHERE t.file_type IN {series_types} AND t.size > 0 \
-                   AND t.node_id != '{log_node}' \
-             ) x \
-             LEFT JOIN ( \
-                 SELECT part_id AS rpart, node_id AS rnode, version AS rversion, \
-                        COALESCE(collapsed_from, 0) AS rlo, collapsed_through AS rhi \
-                 FROM delta_table \
-                 WHERE file_type IN {series_types} AND collapsed_through IS NOT NULL \
-                   AND node_id != '{log_node}' \
-             ) r \
-             ON x.part_id = r.rpart AND x.node_id = r.rnode AND r.rversion != x.version \
-                AND r.rlo <= x.lo AND x.hi <= r.rhi \
-             WHERE r.rversion IS NULL \
-             GROUP BY pond_id, part_id, node_id \
-             HAVING COUNT(*) > {threshold}"
-        );
-
-        let df = inner
-            .session_context
-            .sql(&sql)
-            .await
-            .map_err(|e| TLogFSError::Transaction {
-                message: format!("collapse discovery query failed: {e}"),
-            })?;
-        let batches = df.collect().await.map_err(|e| TLogFSError::Transaction {
-            message: format!("collapse discovery collect failed: {e}"),
-        })?;
-
-        let mut ids = Vec::new();
-        for batch in &batches {
-            let rows: Vec<CollapseCandidate> =
-                serde_arrow::from_record_batch(batch).map_err(|e| TLogFSError::Transaction {
-                    message: format!("collapse discovery deserialize failed: {e}"),
-                })?;
-            for row in rows {
-                let node_id = tinyfs::NodeID::from_string(&row.node_id).map_err(|e| {
-                    TLogFSError::Transaction {
-                        message: format!("collapse discovery bad node_id '{}': {e}", row.node_id),
-                    }
-                })?;
-                let part_id = tinyfs::PartID::from_hex_string(&row.part_id).map_err(|e| {
-                    TLogFSError::Transaction {
-                        message: format!("collapse discovery bad part_id '{}': {e}", row.part_id),
-                    }
-                })?;
-                let pond_id =
-                    row.pond_id
-                        .parse::<uuid7::Uuid>()
-                        .map_err(|e| TLogFSError::Transaction {
-                            message: format!(
-                                "collapse discovery bad pond_id '{}': {e}",
-                                row.pond_id
-                            ),
-                        })?;
-                ids.push(CollapsibleSeries {
-                    file_id: FileID::new_from_ids(part_id, node_id, pond_id),
-                    live_versions: usize::try_from(row.live_versions).unwrap_or(0),
-                    total_bytes: u64::try_from(row.total_bytes).unwrap_or(0),
-                });
-            }
-        }
-        Ok(ids)
-    }
-
     /// Initialize root directory - delegates to inner StateImpl
     ///
     /// Should only be called during pond bootstrap from steward or tests
@@ -2015,22 +1239,6 @@ impl State {
 
     async fn begin_impl(&self) -> Result<(), TLogFSError> {
         self.inner.lock().await.begin_impl().await
-    }
-
-    async fn commit_impl(
-        &mut self,
-        metadata: PondTxnMetadata,
-        table: DeltaTable,
-        pond_id: String,
-    ) -> Result<Option<deltalake::kernel::transaction::FinalizedCommit>, TLogFSError> {
-        // begin_commit has closed reads. Do this before awaiting storage I/O
-        // so cancellation also releases transaction-owned handles.
-        self.release_transaction_memo();
-        self.inner
-            .lock()
-            .await
-            .commit_impl(metadata, table, pond_id)
-            .await
     }
 
     /// Create an async reader for a file without loading entire content into memory
@@ -2066,7 +1274,7 @@ impl State {
     /// through the same stamp/validate choke point every internal write path
     /// uses, or a caller could silently commit a `FilePhysicalSeries`/
     /// `TablePhysicalSeries` row with no logical leaf identity (item 5,
-    /// `docs/logical-series-identity-design.md`).
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`).
     pub async fn add_oplog_entry(&self, mut entry: OplogEntry) -> Result<(), TLogFSError> {
         let _mutation = self.begin_mutation()?;
         // Commit assigns unstamped rows to the local pond. Make that identity
@@ -2110,7 +1318,7 @@ impl State {
     /// directory modified this transaction.  Combined with the committed Delta
     /// rows, this is exactly the post-commit live state, so the steward content
     /// fold can run before the transaction is finalized (design
-    /// `docs/incremental-content-tree-design.md` Section 4, Approach A).
+    /// `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 4, Approach A).
     ///
     /// Read-only: it neither flushes, allocates versions, nor mutates any
     /// transaction state.  Synthesized directory rows carry `version = i64::MAX`
@@ -3444,249 +2652,6 @@ impl InnerState {
         Ok(Box::pin(ChainedReader::new(readers, sizes)))
     }
 
-    /// Commit pending records to Delta Lake
-    async fn commit_impl(
-        &mut self,
-        metadata: PondTxnMetadata,
-        table: DeltaTable,
-        pond_id: String,
-    ) -> Result<Option<deltalake::kernel::transaction::FinalizedCommit>, TLogFSError> {
-        // Check if transaction is poisoned (failed write)
-        if let Some(reason) = &self.poisoned {
-            return Err(TLogFSError::Transaction {
-                message: format!(
-                    "Cannot commit poisoned transaction - a write operation failed: {reason}"
-                ),
-            });
-        }
-
-        self.flush_directory_operations().await?;
-
-        let mut records = self.take_records();
-
-        if records.is_empty() && self.external_add_actions.is_empty() {
-            debug!("Committing read-only transaction");
-            return Ok(None);
-        }
-
-        // Collect external add actions before any writing
-        let external_actions = std::mem::take(&mut self.external_add_actions);
-        let _has_external = !external_actions.is_empty();
-        let has_records = !records.is_empty();
-
-        if has_records {
-            for record in &mut records {
-                if record.pond_id.is_empty() {
-                    record.pond_id = pond_id.clone();
-                }
-            }
-        }
-
-        let record_count = records.len();
-        let external_count = external_actions.len();
-        info!(
-            "Committing {} record(s) + {} external file(s) in {:?}",
-            record_count, external_count, self.path
-        );
-
-        // Build all Add actions for a single Delta commit
-        use deltalake::kernel::Action;
-        use deltalake::kernel::models::Add;
-        use deltalake::kernel::transaction::CommitBuilder;
-        use deltalake::protocol::SaveMode;
-
-        let mut all_actions: Vec<Action> = Vec::new();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-
-        // Phase 1: Write OpLog records as parquet to the object store
-        if has_records {
-            let batch = serde_arrow::to_record_batch(&OplogEntry::for_arrow(), &records)?;
-            drop(records);
-
-            let store = table.object_store();
-
-            // Write one physical object per node within each Delta partition.
-            // The table remains partitioned by (pond_id, part_id), while
-            // single-node file statistics let exact-node queries prune every
-            // unrelated commit in the same directory.
-            let part_id_col = batch.column_by_name("part_id").expect("part_id column");
-            let part_id_arr = part_id_col
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("part_id is StringArray");
-            let pond_id_col = batch.column_by_name("pond_id").expect("pond_id column");
-            let pond_id_arr = pond_id_col
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("pond_id is StringArray");
-            let node_id_col = batch.column_by_name("node_id").expect("node_id column");
-            let node_id_arr = node_id_col
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("node_id is StringArray");
-
-            let mut groups = std::collections::BTreeSet::new();
-            for i in 0..batch.num_rows() {
-                let pond = pond_id_arr.value(i).to_string();
-                let part = part_id_arr.value(i).to_string();
-                let node = node_id_arr.value(i).to_string();
-                _ = groups.insert((pond, part, node));
-            }
-
-            for (pond, part, node) in &groups {
-                let mask: arrow::array::BooleanArray = (0..batch.num_rows())
-                    .map(|i| {
-                        Some(
-                            pond_id_arr.value(i) == pond.as_str()
-                                && part_id_arr.value(i) == part.as_str()
-                                && node_id_arr.value(i) == node.as_str(),
-                        )
-                    })
-                    .collect();
-                let filtered = arrow::compute::filter_record_batch(&batch, &mask)?;
-
-                // Remove pond_id and part_id columns (partition columns, stored in path).
-                let indices: Vec<usize> = filtered
-                    .schema()
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| f.name() != "part_id" && f.name() != "pond_id")
-                    .map(|(i, _)| i)
-                    .collect();
-                let filtered = filtered.project(&indices)?;
-                let versions = filtered
-                    .column_by_name("version")
-                    .expect("version column")
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("version is Int64Array");
-                let minimum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .min()
-                    .expect("node group is non-empty");
-                let maximum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .max()
-                    .expect("node group is non-empty");
-
-                let mut parquet_buf = Vec::new();
-                let mut writer = parquet::arrow::ArrowWriter::try_new(
-                    &mut parquet_buf,
-                    filtered.schema(),
-                    None,
-                )?;
-                writer.write(&filtered)?;
-                let _file_metadata = writer.close()?;
-
-                let file_name = format!(
-                    "pond_id={}/part_id={}/node-{}-{}-c000.snappy.parquet",
-                    pond,
-                    part,
-                    node,
-                    uuid7::uuid7()
-                );
-                let file_size = parquet_buf.len() as i64;
-                let stats = serde_json::json!({
-                    "numRecords": filtered.num_rows(),
-                    "minValues": {
-                        "node_id": node,
-                        "version": minimum_version
-                    },
-                    "maxValues": {
-                        "node_id": node,
-                        "version": maximum_version
-                    },
-                    "nullCount": {
-                        "node_id": 0,
-                        "version": 0
-                    }
-                })
-                .to_string();
-
-                let obj_path = object_store::path::Path::from(file_name.as_str());
-                _ = store
-                    .put(&obj_path, parquet_buf.into())
-                    .await
-                    .map_err(|e| {
-                        TLogFSError::Internal(format!("Failed to write parquet: {}", e))
-                    })?;
-
-                all_actions.push(Action::Add(Add {
-                    path: file_name,
-                    partition_values: HashMap::from([
-                        ("pond_id".to_string(), Some(pond.clone())),
-                        ("part_id".to_string(), Some(part.clone())),
-                    ]),
-                    size: file_size,
-                    modification_time: now_ms,
-                    data_change: true,
-                    stats: Some(stats),
-                    tags: None,
-                    deletion_vector: None,
-                    base_row_id: None,
-                    default_row_commit_version: None,
-                    clustering_provider: None,
-                }));
-            }
-        } else {
-            drop(records);
-        }
-
-        // Phase 2: Add external parquet files (already in object store)
-        for ea in &external_actions {
-            all_actions.push(Action::Add(Add {
-                path: ea.path.clone(),
-                partition_values: HashMap::from([
-                    ("pond_id".to_string(), Some(ea.pond_id.clone())),
-                    ("part_id".to_string(), Some(ea.part_id.clone())),
-                ]),
-                size: ea.size,
-                modification_time: now_ms,
-                data_change: true,
-                stats: None,
-                tags: None,
-                deletion_vector: None,
-                base_row_id: None,
-                default_row_commit_version: None,
-                clustering_provider: None,
-            }));
-        }
-
-        // Phase 3: Single Delta commit with all actions
-        let operation = deltalake::protocol::DeltaOperation::Write {
-            mode: SaveMode::Append,
-            partition_by: Some(vec!["pond_id".to_string(), "part_id".to_string()]),
-            predicate: None,
-        };
-
-        let snapshot_ref: Option<&dyn deltalake::kernel::transaction::TableReference> = table
-            .snapshot()
-            .ok()
-            .map(|s| s as &dyn deltalake::kernel::transaction::TableReference);
-
-        // Build commit metadata (pond_txn)
-        let commit_metadata = metadata.to_delta_metadata();
-
-        let finalized = CommitBuilder::default()
-            .with_actions(all_actions)
-            .with_app_metadata(commit_metadata)
-            .build(snapshot_ref, table.log_store().clone(), operation)
-            .await?;
-
-        debug!(
-            "[OK] Single Delta commit at version {}: {} record(s) + {} external file(s)",
-            finalized.version, record_count, external_count,
-        );
-
-        self.directories.clear();
-
-        Ok(Some(finalized))
-    }
-
     /// Serialize DirectoryEntry records as Arrow IPC bytes
     fn serialize_directory_entries(
         &self,
@@ -3725,7 +2690,7 @@ impl InnerState {
     /// Stamp the v2 logical-series identity onto a freshly-constructed
     /// `OplogEntry` and enforce the persisted-leaf invariant before it is
     /// queued for commit (BLOCKER 3,
-    /// `docs/logical-series-identity-design.md`). This is the single choke
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`). This is the single choke
     /// point every write path that can construct a `FilePhysicalSeries` /
     /// `TablePhysicalSeries` row must go through -- `self.records.push`
     /// must never be called directly with such an entry, or a future write
@@ -3754,7 +2719,7 @@ impl InnerState {
     /// (`version > 1`) of an already-existing series -- unlike the
     /// first-version case, that state cannot be reproduced by the v2
     /// replication fold (release blocker item 2,
-    /// `docs/logical-series-identity-design.md`). Returns
+    /// `docs/planning/0097-logical-series/logical-series-identity-design.md`). Returns
     /// [`TLogFSError::SeriesTableRequiresSchemaBearingFirstVersion`] if a
     /// `TablePhysicalSeries` append is genuinely empty at ANY version
     /// (including the first): unlike a file series, a table series can
@@ -4077,7 +3042,7 @@ impl InnerState {
             entry.collapsed_through = Some(sentinel);
         }
 
-        // Release blocker item 2 (`docs/logical-series-identity-design.md`):
+        // Release blocker item 2 (`docs/planning/0097-logical-series/logical-series-identity-design.md`):
         // adopt exact canonical logical-attributes bytes, when the caller
         // supplied them, in place of whatever `metadata`'s
         // `timestamp_column`-only reconstruction above produced -- done
@@ -4085,7 +3050,7 @@ impl InnerState {
         // the hash from the exact bytes the caller committed to.
         apply_exact_logical_attributes(&mut entry, exact_logical_attributes)?;
 
-        // v2 logical-series identity (`docs/logical-series-identity-design.md`,
+        // v2 logical-series identity (`docs/planning/0097-logical-series/logical-series-identity-design.md`,
         // BLOCKER 3): every write path that can construct a
         // FilePhysicalSeries/TablePhysicalSeries row must go through the
         // shared stamp-then-validate choke point rather than pushing
@@ -4161,97 +3126,6 @@ impl InnerState {
         }
     }
 
-    /// Flush all pending directory operations to the oplog
-    ///
-    /// New architecture: In-memory directory state with commit-time flush.
-    /// Only writes directories that have been modified during this transaction.
-    async fn flush_directory_operations(&mut self) -> Result<(), TLogFSError> {
-        let modified_count = self.directories.values().filter(|ds| ds.modified).count();
-        debug!(
-            "flush_directory_operations: starting, txn_seq={}, directories.len()={}, modified={}",
-            self.txn_seq,
-            self.directories.len(),
-            modified_count
-        );
-
-        let pending_dirs = std::mem::take(&mut self.directories);
-
-        // Iterate all directories and write only those marked as modified
-        for (dir_id, dir_state) in pending_dirs {
-            if !dir_state.modified {
-                continue; // Skip unmodified directories
-            }
-
-            debug!(
-                "flush_directory_operations: writing modified directory {} with {} entries",
-                dir_id,
-                dir_state.mapping.len()
-            );
-
-            // Get next version for this directory
-            let next_version = self.get_next_version_for_node(dir_id).await?;
-
-            // Convert HashMap to Vec for serialization, updating version_last_modified
-            let all_entries: Vec<DirectoryEntry> = dir_state
-                .mapping
-                .values()
-                .map(|entry| {
-                    // Update version_last_modified to current version,
-                    // preserving pond_id for cross-pond import entries.
-                    let mut new_entry = DirectoryEntry::new(
-                        entry.name.clone(),
-                        entry.child_node_id,
-                        entry.entry_type,
-                        next_version,
-                    );
-                    new_entry.pond_id = entry.pond_id.clone();
-                    new_entry
-                })
-                .collect();
-
-            debug!(
-                "Serializing {} entries for directory {} at version {}",
-                all_entries.len(),
-                dir_id,
-                next_version
-            );
-
-            // Serialize full snapshot
-            let content_bytes = self.serialize_directory_entries(&all_entries)?;
-
-            // Create full snapshot OplogEntry
-            let now = Utc::now().timestamp_micros();
-            let mut record = OplogEntry::new_directory_full_snapshot(
-                dir_id,
-                now,
-                next_version,
-                content_bytes,
-                self.txn_seq,
-            );
-            // Stamp the row's pond_id from the directory's own FileID so a
-            // cross-pond import's foreign-rooted rows persist under the foreign
-            // pond_id partition rather than the local committing pond.
-            record.pond_id = dir_id.pond_id().to_string();
-            debug!(
-                "[NOTE] FLUSH CREATING RECORD: part_id={}, node_id={}, file_type={:?}, version={}, content_len={}, format={:?}",
-                record.part_id,
-                record.node_id,
-                record.file_type,
-                record.version,
-                record.content.as_ref().map(|c| c.len()).unwrap_or(0),
-                record.format
-            );
-
-            self.records.push(record);
-        }
-
-        debug!(
-            "flush_directory_operations: complete, wrote {} modified directories",
-            modified_count
-        );
-
-        Ok(())
-    }
     /// Create a dynamic directory node with factory configuration
     /// Create a dynamic node with factory configuration (used by `mknod` command)
     ///
@@ -4837,367 +3711,6 @@ impl InnerState {
         node_factory::create_symlink_node(id, target, state)
     }
 
-    async fn metadata_candidates(&self, id: FileID) -> TinyFSResult<Vec<MetadataCandidate>> {
-        let pond_id = id.pond_id().to_string();
-        let predicate = format!(
-            "pond_id = '{pond_id}' AND part_id = '{}' AND node_id = '{}'",
-            id.part_id(),
-            id.node_id()
-        );
-        let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
-        let limit = if byte_series { "" } else { " LIMIT 1" };
-        let mut candidates: Vec<MetadataCandidate> = self
-            .query_oplog_rows(&format!(
-                "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
-                 FROM delta_table WHERE {predicate} ORDER BY version DESC, timestamp DESC{limit}"
-            ))
-            .await
-            .map_err(error_utils::to_tinyfs_error)?;
-        candidates.extend(
-            self.records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    record.part_id == id.part_id()
-                        && record.node_id == id.node_id()
-                        && record.pond_id == pond_id
-                })
-                .map(|(index, record)| MetadataCandidate {
-                    version: record.version,
-                    timestamp: record.timestamp,
-                    blake3: record.blake3.clone(),
-                    size: record.size,
-                    collapsed_from: record.collapsed_from,
-                    collapsed_through: record.collapsed_through,
-                    pending_index: Some(index),
-                }),
-        );
-        candidates.sort_by_key(|row| std::cmp::Reverse((row.version, row.timestamp)));
-        Ok(candidates)
-    }
-
-    /// Reconstruct only the missing partial block on a cold append. Merged
-    /// historical rows occupy their range position, not their version order.
-    async fn read_series_tail(
-        &self,
-        id: FileID,
-        before_version: i64,
-        size: usize,
-        rows: &[MetadataCandidate],
-    ) -> TinyFSResult<Vec<u8>> {
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut tail = vec![0; size];
-        let mut remaining = size;
-        for row in MetadataCandidate::live_content(rows).rev() {
-            if remaining == 0 {
-                break;
-            }
-            if row.version >= before_version {
-                continue;
-            }
-            let record = if let Some(index) = row.pending_index {
-                self.records[index].clone()
-            } else {
-                let records: Vec<OplogEntry> = self
-                    .query_oplog_rows(&format!(
-                        "SELECT * FROM delta_table WHERE {} LIMIT 1",
-                        row.predicate(id)
-                    ))
-                    .await
-                    .map_err(error_utils::to_tinyfs_error)?;
-                records.into_iter().next().ok_or_else(|| {
-                    tinyfs::Error::not_found(format!("Node {id} version {}", row.version))
-                })?
-            };
-            let end = record.content.as_ref().map_or_else(
-                || row.size.expect("nonempty live row") as u64,
-                |content| content.len() as u64,
-            );
-            let start = end.saturating_sub(remaining as u64);
-            let bytes = self.read_file_record_range(record, start..end).await?;
-            tail[remaining - bytes.len()..remaining].copy_from_slice(&bytes);
-            remaining -= bytes.len();
-        }
-        if remaining != 0 {
-            return Err(tinyfs::Error::Other(format!(
-                "Could not read {size} pending bytes from file {id}: {remaining} bytes missing"
-            )));
-        }
-        Ok(tail)
-    }
-
-    async fn metadata(&self, id: FileID) -> TinyFSResult<NodeMetadata> {
-        self.metadata_and_candidates(id).await.map(|(meta, _)| meta)
-    }
-
-    async fn metadata_and_candidates(
-        &self,
-        id: FileID,
-    ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
-        if let Some(&entry_type) = self.pending_files.get(&id) {
-            return Ok((
-                NodeMetadata {
-                    entry_type,
-                    size: Some(0),
-                    blake3: None,
-                    bao_outboard: None,
-                    version: 0,
-                    timestamp: Utc::now().timestamp_micros(),
-                },
-                Vec::new(),
-            ));
-        }
-
-        let candidates = self.metadata_candidates(id).await?;
-        // A merged historical run can have the highest version without
-        // covering the end of the stream. Resume from the last live bytes.
-        let selected = if id.entry_type() == EntryType::FilePhysicalSeries {
-            MetadataCandidate::live_content(&candidates)
-                .next_back()
-                .or(candidates.first())
-        } else {
-            candidates.first()
-        };
-        let Some(selected) = selected else {
-            return Err(tinyfs::Error::not_found(format!("Node {id}")));
-        };
-        if let Some(index) = selected.pending_index {
-            return Ok((self.records[index].metadata(), candidates));
-        }
-
-        // Fetch the selected outboard, never the history's contents/outboards.
-        let records: Vec<crate::schema::NodeMetadataRecord> = self
-            .query_oplog_rows(&format!(
-                "SELECT file_type, timestamp, version, blake3, size, bao_outboard \
-                 FROM delta_table WHERE {} LIMIT 1",
-                selected.predicate(id)
-            ))
-            .await
-            .map_err(error_utils::to_tinyfs_error)?;
-        let metadata = records
-            .into_iter()
-            .next()
-            .map(crate::schema::NodeMetadataRecord::into_metadata)
-            .ok_or_else(|| {
-                tinyfs::Error::Other(format!(
-                    "Selected metadata revision ({}, {}) for node {id} disappeared from the snapshot",
-                    selected.version, selected.timestamp
-                ))
-            })?;
-        Ok((metadata, candidates))
-    }
-
-    // Versioning operations implementation
-
-    async fn list_file_versions(&mut self, id: FileID) -> TinyFSResult<Vec<FileVersionInfo>> {
-        debug!("list_file_versions called for id={id}");
-        assert_listable(id);
-        let records = self.query_committed_version_metadata(id, None).await?;
-        self.finish_version_listing(id, records).await
-    }
-
-    /// List several files' versions with one committed-metadata query per
-    /// partition instead of one per file.
-    async fn list_files_versions(
-        &mut self,
-        ids: &[FileID],
-    ) -> TinyFSResult<Vec<Vec<FileVersionInfo>>> {
-        #[derive(Deserialize)]
-        struct Owner {
-            node_id: String,
-        }
-
-        let mut committed: Vec<Vec<VersionMetadata>> = ids.iter().map(|_| Vec::new()).collect();
-        let mut partitions: std::collections::BTreeMap<
-            (String, String),
-            HashMap<String, Vec<usize>>,
-        > = std::collections::BTreeMap::new();
-        for (index, id) in ids.iter().enumerate() {
-            assert_listable(*id);
-            partitions
-                .entry((id.pond_id().to_string(), id.part_id().to_string()))
-                .or_default()
-                .entry(id.node_id().to_string())
-                .or_default()
-                .push(index);
-        }
-
-        for ((pond_id, part_id), nodes) in &partitions {
-            let node_ids: Vec<&String> = nodes.keys().collect();
-            for chunk in node_ids.chunks(LIST_VERSIONS_BATCH_NODES) {
-                let in_list = chunk
-                    .iter()
-                    .map(|node_id| format!("'{node_id}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let batches = self
-                    .session_context
-                    .sql(&format!(
-                        "SELECT node_id, {VERSION_METADATA_COLUMNS} FROM delta_table \
-                         WHERE pond_id = '{pond_id}' AND part_id = '{part_id}' \
-                         AND node_id IN ({in_list})"
-                    ))
-                    .await
-                    .map_err(|e| error_utils::to_tinyfs_error(TLogFSError::DataFusion(e)))?
-                    .collect()
-                    .await
-                    .map_err(|e| error_utils::to_tinyfs_error(TLogFSError::DataFusion(e)))?;
-                for batch in batches {
-                    let owners: Vec<Owner> = serde_arrow::from_record_batch(&batch)
-                        .map_other_context("decode version owners")?;
-                    let rows: Vec<VersionMetadata> = serde_arrow::from_record_batch(&batch)
-                        .map_other_context("decode version metadata")?;
-                    for (owner, row) in owners.into_iter().zip(rows) {
-                        let indices = nodes.get(&owner.node_id).ok_or_else(|| {
-                            tinyfs::Error::Other(format!(
-                                "version listing returned unrequested node {}",
-                                owner.node_id
-                            ))
-                        })?;
-                        for index in indices {
-                            committed[*index].push(row.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut listed = Vec::with_capacity(ids.len());
-        for (id, records) in ids.iter().zip(committed) {
-            listed.push(self.finish_version_listing(*id, records).await?);
-        }
-        Ok(listed)
-    }
-
-    /// Merge pending rows into a node's committed version metadata and
-    /// select its live versions in version order.
-    async fn finish_version_listing(
-        &self,
-        id: FileID,
-        mut records: Vec<VersionMetadata>,
-    ) -> TinyFSResult<Vec<FileVersionInfo>> {
-        let pond_id = id.pond_id().to_string();
-        records.extend(
-            self.records
-                .iter()
-                .filter(|record| {
-                    record.part_id == id.part_id()
-                        && record.node_id == id.node_id()
-                        && record.pond_id == pond_id
-                })
-                .map(VersionMetadata::from),
-        );
-
-        let record_count = records.len();
-        debug!("list_file_versions found {record_count} records for node {id}");
-
-        records.sort_by_key(|record| (record.version, std::cmp::Reverse(record.timestamp)));
-
-        // Hide versions superseded by a collapse merge row: a merged
-        // FilePhysicalSeries row covers the closed version range
-        // [collapsed_from, collapsed_through], so rows inside that range are no
-        // longer independently readable. Rows of other entry types carry no
-        // range and are left unchanged.
-        let ranges: Vec<_> = records
-            .iter()
-            .map(|record| {
-                (
-                    record.version,
-                    crate::schema::CollapseRange::new(
-                        record.version,
-                        record.collapsed_from,
-                        record.collapsed_through,
-                    ),
-                )
-            })
-            .collect();
-        let live: HashSet<i64> = crate::schema::live_series_versions(&ranges)
-            .into_iter()
-            .collect();
-
-        let mut version_infos = Vec::new();
-        for record in records
-            .into_iter()
-            .filter(|record| live.contains(&record.version))
-        {
-            version_infos.push(self.resolve_version_info(id, record).await?);
-        }
-        tinyfs::persistence::number_occurrences(&mut version_infos);
-        Ok(version_infos)
-    }
-
-    async fn file_version_info(
-        &self,
-        id: FileID,
-        name: RecordName,
-    ) -> TinyFSResult<Option<FileVersionInfo>> {
-        // As in `records_with_number`, a pending number has no committed rows.
-        let mut candidates: Vec<VersionMetadata> = self
-            .pending_records_with_number(id, name.version)
-            .map(VersionMetadata::from)
-            .collect();
-        if candidates.is_empty() {
-            candidates = self
-                .query_committed_version_metadata(id, Some(name.version))
-                .await?;
-        }
-        let Some(record) = tinyfs::persistence::select_record(name, candidates, |record| {
-            (record.timestamp, record.blake3.as_deref())
-        }) else {
-            return Ok(None);
-        };
-        Ok(Some(FileVersionInfo {
-            occurrence: name.occurrence,
-            ..self.resolve_version_info(id, record).await?
-        }))
-    }
-
-    async fn query_committed_version_metadata(
-        &self,
-        id: FileID,
-        version: Option<u64>,
-    ) -> TinyFSResult<Vec<VersionMetadata>> {
-        let selection =
-            version.map_or_else(String::new, |version| format!(" AND version = {version}"));
-        self.query_oplog_rows(&format!(
-            "SELECT {VERSION_METADATA_COLUMNS} \
-             FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}'{selection}",
-            id.pond_id(), id.part_id(), id.node_id()
-        ))
-        .await
-        .map_err(error_utils::to_tinyfs_error)
-    }
-
-    async fn resolve_version_info(
-        &self,
-        id: FileID,
-        mut record: VersionMetadata,
-    ) -> TinyFSResult<FileVersionInfo> {
-        if record.size.is_none() {
-            if record.file_type.is_file() {
-                warn!(
-                    "Version {} of file {id} has no stored size; reading its record to recover inline size",
-                    record.version
-                );
-            }
-            let full = self
-                .records_with_number(id, record.version as u64)
-                .await?
-                .into_iter()
-                .find(|full| full.timestamp == record.timestamp && full.blake3 == record.blake3)
-                .ok_or_else(|| {
-                    tinyfs::Error::NotFound(PathBuf::from(format!(
-                        "Version {} of file {id} at {} not found",
-                        record.version, record.timestamp
-                    )))
-                })?;
-            record.size = full.content.as_ref().map(|content| content.len() as i64);
-        }
-        file_version_info_from_metadata(id, record)
-    }
-
     fn pending_records_with_number(
         &self,
         id: FileID,
@@ -5761,7 +4274,7 @@ mod series_bounds_tests;
 #[cfg(test)]
 mod collapse_window_tests;
 
-/// BLOCKER 3 (`docs/logical-series-identity-design.md`): every write path
+/// BLOCKER 3 (`docs/planning/0097-logical-series/logical-series-identity-design.md`): every write path
 /// that can construct a `FilePhysicalSeries`/`TablePhysicalSeries` row must
 /// go through [`InnerState::push_stamped_entry`], not `self.records.push`
 /// directly, so a corrupt (nonempty-but-leafless) row can never reach

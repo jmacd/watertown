@@ -1,13 +1,12 @@
-# Vendor stage — download JS/WASM dependencies for sitegen (DuckDB-WASM,
-# Observable Plot, D3).  Runs in parallel with the Rust build.
-FROM node:22-bookworm-slim AS vendor
+# Vendor stage — bundle DuckDB-WASM and Vega-Lite in parallel with the Rust build.
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS vendor
 WORKDIR /vendor
-COPY crates/sitegen/vendor/download.sh .
+COPY crates/sitegen/vendor/download.sh crates/sitegen/vendor/package*.json ./
 RUN bash download.sh
 
 # Build against the same glibc ABI as the runtime. An unqualified rust tag can
 # move to a newer Debian release and produce a binary that Bookworm cannot load.
-FROM rust:1.99-bookworm AS builder
+FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 WORKDIR /app
 
 # Copy source
@@ -23,7 +22,7 @@ ENV WATERTOWN_VERSION=${WATERTOWN_VERSION}
 RUN cargo build --locked --release --bin pond
 
 # Runtime stage
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 ARG WATERTOWN_VERSION=""
 ARG WATERTOWN_SOURCE_REVISION=""

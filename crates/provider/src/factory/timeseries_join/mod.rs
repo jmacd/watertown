@@ -353,8 +353,7 @@ impl tinyfs::QueryableFile for TimeseriesJoinFile {
     ) -> TinyFSResult<Option<tinyfs::QueryLineage>> {
         let recipe = serde_json::to_vec(&self.config)
             .map_err(|error| tinyfs::Error::Other(format!("join lineage recipe: {error}")))?;
-        let mut recipe_hasher = blake3::Hasher::new();
-        _ = recipe_hasher.update(b"watertown:timeseries-join-lineage:v1");
+        let mut recipe_hasher = crate::cache_identity::Recipe::TimeseriesJoin.hasher();
         update_lineage_hash(&mut recipe_hasher, &recipe);
 
         let root = self.context.root().await?;
@@ -720,6 +719,10 @@ mod tests {
             "typed timeseries join materialized its inputs:\n{plan}"
         );
         let batches = df.collect().await.unwrap();
+        crate::cache_identity::assert_golden(
+            crate::cache_identity::Recipe::TimeseriesJoin,
+            &crate::cache_identity::render_batches(&batches),
+        );
 
         assert!(!batches.is_empty());
         let batch = &batches[0];

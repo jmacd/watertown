@@ -2,19 +2,18 @@
 
 //! Build a format-independent recovery capsule from the current live pond.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+mod payloads;
+mod physical;
 
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use sync_store::content::SeriesManifest;
+pub use payloads::CapsulePayloads;
+use physical::build_physical_node;
+use std::collections::{HashMap, HashSet};
+
 use sync_store::{
-    CapsuleDynamicMetadata, CapsuleEntry, CapsuleLeaf, CapsuleManifest, CapsuleNode, CapsuleObject,
-    CapsulePayloadKind, CapsuleSource, IncrementalFileLeafHasher, IncrementalTableLeafHasher,
-    ManifestEntry, ObjectHash, capsule_series_root, decode_recipe, encode_canonical_attributes,
-    encode_canonical_batch_rows, schema_fingerprint,
+    CapsuleDynamicMetadata, CapsuleEntry, CapsuleManifest, CapsuleNode, CapsuleSource,
+    ManifestEntry, ObjectHash, decode_recipe,
 };
 use tinyfs::EntryType;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{LimiterSet, Ship, StewardError};
 
@@ -36,60 +35,10 @@ impl CapsuleBuild {
     }
 }
 
-/// Disk-backed capsule payload closure.
-#[derive(Debug)]
-pub struct CapsulePayloads {
-    directory: tempfile::TempDir,
-    objects: BTreeMap<ObjectHash, CapsuleObject>,
-}
-
-impl CapsulePayloads {
-    fn new() -> Result<Self, StewardError> {
-        Ok(Self {
-            directory: tempfile::tempdir().map_err(|error| {
-                StewardError::Content(format!("create capsule staging directory: {error}"))
-            })?,
-            objects: BTreeMap::new(),
-        })
-    }
-
-    /// Directory containing payload files named `blake3=<hash>`.
-    #[must_use]
-    pub fn objects_dir(&self) -> &Path {
-        self.directory.path()
-    }
-
-    /// Number of distinct staged payload objects.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.objects.len()
-    }
-
-    /// Whether no payload objects are staged.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
-
-    /// Path of a staged payload.
-    #[must_use]
-    pub fn path(&self, hash: ObjectHash) -> PathBuf {
-        self.directory
-            .path()
-            .join(format!("blake3={}", hash.to_hex()))
-    }
-
-    /// Staged payload descriptors in hash order.
-    pub fn objects(&self) -> impl Iterator<Item = &CapsuleObject> {
-        self.objects.values()
-    }
-}
-
 /// Build a recovery capsule from the pond's current immutable content tip.
 ///
-/// Payloads are staged on disk and released from memory one source object at a
-/// time. A single native table leaf is still decoded as one unit while its
-/// logical hash is computed.
+/// Payloads are staged on disk. File leaves are hashed in chunks; table leaves
+/// are read in batches, first to measure canonical rows and then to hash them.
 ///
 /// # Errors
 ///
@@ -176,7 +125,9 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
                         target.clone()
                     }
                     _ => {
-                        stage_payload(ship, materialized, native.child_hash, &mut payloads).await?
+                        payloads
+                            .stage(ship, materialized, native.child_hash)
+                            .await?
                     }
                 };
                 CapsuleNode::Symlink { target }
@@ -192,9 +143,9 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
                         recipe.clone()
                     }
                     _ => {
-                        let recipe =
-                            stage_payload(ship, materialized, native.child_hash, &mut payloads)
-                                .await?;
+                        let recipe = payloads
+                            .stage(ship, materialized, native.child_hash)
+                            .await?;
                         let bytes = std::fs::read(payloads.path(recipe.hash)).map_err(|error| {
                             StewardError::Content(format!("read staged recipe for {path}: {error}"))
                         })?;
@@ -248,9 +199,8 @@ pub(crate) async fn build_recovery_capsule_from_materialized(
         .map(|object| object.hash)
         .collect();
     let actual: HashSet<ObjectHash> = payloads
-        .objects
-        .keys()
-        .copied()
+        .objects()
+        .map(|object| object.hash)
         .chain(reused_payloads.iter().copied())
         .collect();
     if declared != actual {
@@ -340,438 +290,6 @@ pub async fn open_and_inspect_recovery_recipe_limited(
         }),
     )
     .await
-}
-
-async fn build_physical_node(
-    ship: &Ship,
-    materialized: &crate::content_tree::MaterializedObjects,
-    native: &ManifestEntry,
-    path: &str,
-    prior_node: Option<&CapsuleNode>,
-    payloads: &mut CapsulePayloads,
-    reused_payloads: &mut HashSet<ObjectHash>,
-) -> Result<CapsuleNode, StewardError> {
-    let payload_kind = match native.entry_type {
-        EntryType::FilePhysicalVersion | EntryType::FilePhysicalSeries => CapsulePayloadKind::File,
-        EntryType::TablePhysicalVersion | EntryType::TablePhysicalSeries => {
-            CapsulePayloadKind::Table
-        }
-        _ => {
-            return Err(StewardError::Content(format!(
-                "non-physical node passed to physical capsule builder: {path}"
-            )));
-        }
-    };
-    let is_series = matches!(
-        native.entry_type,
-        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries
-    );
-    let (payload_versions, manifest_table_schema) = match native.entry_type {
-        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries => {
-            let bytes = materialized.inline.get(&native.child_hash).ok_or_else(|| {
-                StewardError::Content(format!("series object {} is missing", native.child_hash))
-            })?;
-            let manifest = SeriesManifest::decode(bytes).map_err(|error| {
-                StewardError::Content(format!("decode series object for {path}: {error}"))
-            })?;
-            let series = materialized
-                .series_material
-                .iter()
-                .find(|series| series.series_hash == native.child_hash)
-                .ok_or_else(|| {
-                    StewardError::Content(format!("physical material for series {path} is missing"))
-                })?;
-            if series.entry_type != native.entry_type {
-                return Err(StewardError::Content(format!(
-                    "series {path} material has type {:?}, expected {:?}",
-                    series.entry_type, native.entry_type
-                )));
-            }
-            if series.manifest != manifest {
-                return Err(StewardError::Content(format!(
-                    "series {path} material does not match its manifest"
-                )));
-            }
-            let versions: Vec<_> = series
-                .versions
-                .iter()
-                .filter(|version| version.logical_leaf_hash.is_some())
-                .map(|version| (version.blob_hash, version.meta.clone()))
-                .collect();
-            if versions.len() as u64 != manifest.leaf_count() {
-                return Err(StewardError::Content(format!(
-                    "series {path} has {} physical leaf versions but its manifest declares {}",
-                    versions.len(),
-                    manifest.leaf_count()
-                )));
-            }
-            (versions, None)
-        }
-        EntryType::FilePhysicalVersion | EntryType::TablePhysicalVersion => {
-            if native.versions.len() != 1 {
-                return Err(StewardError::Content(format!(
-                    "{path} has one payload version but {} metadata versions",
-                    native.versions.len()
-                )));
-            }
-            (vec![(native.child_hash, native.versions[0].clone())], None)
-        }
-        _ => unreachable!("entry type checked above"),
-    };
-
-    let mut objects = Vec::new();
-    let mut leaves = Vec::new();
-    let mut table_schema = manifest_table_schema;
-    let mut schema_evolved = false;
-    for (hash, metadata) in payload_versions {
-        let attributes = metadata
-            .extended_attributes
-            .as_deref()
-            .map(encode_canonical_attributes)
-            .transpose()
-            .map_err(|error| {
-                StewardError::Content(format!("logical attributes for {path}: {error}"))
-            })?
-            .map(|bytes| {
-                String::from_utf8(bytes)
-                    .expect("canonical logical attributes are always valid UTF-8")
-            });
-        if let Some((object, leaf, schema)) = reusable_prior_leaf(
-            prior_node,
-            payload_kind,
-            hash,
-            metadata.timestamp.unwrap_or_default(),
-            metadata.min_event_time,
-            metadata.max_event_time,
-            attributes.as_deref(),
-        ) {
-            if let Some(schema) = schema
-                && !schema_evolved
-            {
-                if let Some(expected) = table_schema
-                    && expected != schema
-                {
-                    table_schema = None;
-                    schema_evolved = true;
-                } else {
-                    table_schema = Some(schema);
-                }
-            }
-            let _ = reused_payloads.insert(object.hash);
-            objects.push(object);
-            leaves.push(leaf);
-            continue;
-        }
-
-        let object = stage_payload(ship, materialized, hash, payloads).await?;
-        let staged_path = payloads.path(hash);
-
-        let (logical_hash, logical_count, schema) = match payload_kind {
-            CapsulePayloadKind::File => {
-                if object.size == 0 {
-                    if is_series {
-                        return Err(StewardError::Content(format!(
-                            "series {path} contains an empty file version that pondcapsule.4 \
-                             cannot represent"
-                        )));
-                    }
-                    if !metadata.is_empty() {
-                        return Err(StewardError::Content(format!(
-                            "empty file version {path} carries metadata that pondcapsule.4 \
-                              cannot represent"
-                        )));
-                    }
-                    let _ = payloads.objects.remove(&hash);
-                    continue;
-                }
-                let mut leaf_hasher = IncrementalFileLeafHasher::new(
-                    object.size,
-                    metadata.min_event_time,
-                    metadata.max_event_time,
-                    attributes.as_deref().map(str::as_bytes),
-                )
-                .map_err(|error| {
-                    StewardError::Content(format!("hash file leaf for {path}: {error}"))
-                })?;
-                let mut file = std::fs::File::open(&staged_path).map_err(|error| {
-                    StewardError::Content(format!("open staged file leaf for {path}: {error}"))
-                })?;
-                let mut buffer = vec![0u8; 1024 * 1024];
-                loop {
-                    let count = std::io::Read::read(&mut file, &mut buffer).map_err(|error| {
-                        StewardError::Content(format!("read staged file leaf for {path}: {error}"))
-                    })?;
-                    if count == 0 {
-                        break;
-                    }
-                    leaf_hasher.write(&buffer[..count]).map_err(|error| {
-                        StewardError::Content(format!("hash file leaf for {path}: {error}"))
-                    })?;
-                }
-                let logical_hash = leaf_hasher.finish().map_err(|error| {
-                    StewardError::Content(format!("finish file leaf for {path}: {error}"))
-                })?;
-                (logical_hash, object.size, None)
-            }
-            CapsulePayloadKind::Table => {
-                let file = std::fs::File::open(&staged_path).map_err(|error| {
-                    StewardError::Content(format!("open staged table leaf for {path}: {error}"))
-                })?;
-                let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|error| {
-                    StewardError::Content(format!("open Parquet leaf for {path}: {error}"))
-                })?;
-                let schema = builder.schema().as_ref().clone();
-                let fingerprint = schema_fingerprint(&schema).map_err(|error| {
-                    StewardError::Content(format!("fingerprint table schema for {path}: {error}"))
-                })?;
-                if !schema_evolved {
-                    if let Some(expected) = table_schema
-                        && expected != fingerprint
-                    {
-                        table_schema = None;
-                        schema_evolved = true;
-                    } else {
-                        table_schema = Some(fingerprint);
-                    }
-                }
-                let mut logical_count = 0u64;
-                let mut canonical_rows_len = 0u64;
-                for batch in builder.build().map_err(|error| {
-                    StewardError::Content(format!("build Parquet reader for {path}: {error}"))
-                })? {
-                    let batch = batch.map_err(|error| {
-                        StewardError::Content(format!("read Parquet rows for {path}: {error}"))
-                    })?;
-                    logical_count = logical_count
-                        .checked_add(batch.num_rows() as u64)
-                        .ok_or_else(|| {
-                            StewardError::Content(format!(
-                                "table leaf row count for {path} exceeds u64::MAX"
-                            ))
-                        })?;
-                    let row_bytes =
-                        encode_canonical_batch_rows(&schema, &batch).map_err(|error| {
-                            StewardError::Content(format!("encode table rows for {path}: {error}"))
-                        })?;
-                    canonical_rows_len = canonical_rows_len
-                        .checked_add(u64::try_from(row_bytes.len()).map_err(|_| {
-                            StewardError::Content(format!(
-                                "canonical table rows for {path} exceed u64::MAX"
-                            ))
-                        })?)
-                        .ok_or_else(|| {
-                            StewardError::Content(format!(
-                                "canonical table rows for {path} exceed u64::MAX"
-                            ))
-                        })?;
-                }
-                if logical_count == 0 {
-                    if is_series {
-                        return Err(StewardError::Content(format!(
-                            "series {path} contains an empty table version that pondcapsule.4 \
-                             cannot represent"
-                        )));
-                    }
-                    if !metadata.is_empty() {
-                        return Err(StewardError::Content(format!(
-                            "empty table version {path} carries metadata that pondcapsule.4 \
-                              cannot represent"
-                        )));
-                    }
-                    objects.push(object);
-                    continue;
-                }
-                let mut leaf_hasher = IncrementalTableLeafHasher::new(
-                    &schema,
-                    logical_count,
-                    canonical_rows_len,
-                    metadata.min_event_time,
-                    metadata.max_event_time,
-                    attributes.as_deref().map(str::as_bytes),
-                )
-                .map_err(|error| {
-                    StewardError::Content(format!("prepare table leaf for {path}: {error}"))
-                })?;
-                let file = std::fs::File::open(&staged_path).map_err(|error| {
-                    StewardError::Content(format!("reopen staged table leaf for {path}: {error}"))
-                })?;
-                let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-                    .map_err(|error| {
-                        StewardError::Content(format!("reopen Parquet leaf for {path}: {error}"))
-                    })?
-                    .build()
-                    .map_err(|error| {
-                        StewardError::Content(format!("rebuild Parquet reader for {path}: {error}"))
-                    })?;
-                for batch in reader {
-                    let batch = batch.map_err(|error| {
-                        StewardError::Content(format!("reread Parquet rows for {path}: {error}"))
-                    })?;
-                    leaf_hasher.write_batch(&batch).map_err(|error| {
-                        StewardError::Content(format!("hash table rows for {path}: {error}"))
-                    })?;
-                }
-                let logical_hash = leaf_hasher.finish().map_err(|error| {
-                    StewardError::Content(format!("finish table leaf for {path}: {error}"))
-                })?;
-                (logical_hash, logical_count, Some(fingerprint))
-            }
-        };
-        objects.push(object);
-        leaves.push(CapsuleLeaf {
-            logical_hash,
-            logical_count,
-            source_timestamp: metadata.timestamp.unwrap_or_default(),
-            min_event_time: metadata.min_event_time,
-            max_event_time: metadata.max_event_time,
-            logical_attributes: attributes,
-            schema_fingerprint: schema,
-        });
-    }
-    if payload_kind == CapsulePayloadKind::Table && table_schema.is_none() && !schema_evolved {
-        return Err(StewardError::Content(format!(
-            "table node {path} has no readable schema"
-        )));
-    }
-    let logical_root = capsule_series_root(payload_kind, table_schema, &leaves);
-    Ok(CapsuleNode::Physical {
-        payload_kind,
-        schema_fingerprint: table_schema,
-        logical_root,
-        objects,
-        leaves,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reusable_prior_leaf(
-    prior_node: Option<&CapsuleNode>,
-    payload_kind: CapsulePayloadKind,
-    source_hash: ObjectHash,
-    source_timestamp: i64,
-    min_event_time: Option<i64>,
-    max_event_time: Option<i64>,
-    logical_attributes: Option<&str>,
-) -> Option<(CapsuleObject, CapsuleLeaf, Option<ObjectHash>)> {
-    let CapsuleNode::Physical {
-        payload_kind: prior_kind,
-        schema_fingerprint: _,
-        objects,
-        leaves,
-        ..
-    } = prior_node?
-    else {
-        return None;
-    };
-    if *prior_kind != payload_kind || objects.len() != leaves.len() {
-        return None;
-    }
-    objects
-        .iter()
-        .zip(leaves)
-        .find(|(object, leaf)| {
-            object.hash == source_hash
-                && leaf.source_timestamp == source_timestamp
-                && leaf.min_event_time == min_event_time
-                && leaf.max_event_time == max_event_time
-                && leaf.logical_attributes.as_deref() == logical_attributes
-        })
-        .and_then(|(object, leaf)| match payload_kind {
-            CapsulePayloadKind::File => Some((object.clone(), leaf.clone(), None)),
-            CapsulePayloadKind::Table => leaf
-                .schema_fingerprint
-                .map(|schema| (object.clone(), leaf.clone(), Some(schema))),
-        })
-}
-
-async fn stage_payload(
-    ship: &Ship,
-    materialized: &crate::content_tree::MaterializedObjects,
-    hash: ObjectHash,
-    payloads: &mut CapsulePayloads,
-) -> Result<CapsuleObject, StewardError> {
-    if let Some(existing) = payloads.objects.get(&hash) {
-        return Ok(existing.clone());
-    }
-    if let Some(object) = materialized.inline.get(&hash) {
-        return insert_payload(payloads, object.bytes.clone());
-    }
-    if !materialized.external_blobs.contains(&hash) {
-        return Err(StewardError::Content(format!(
-            "content object {hash} is missing"
-        )));
-    }
-    let mut reader = ship
-        .data_persistence()
-        .open_large_file_reader_by_hash(&hash.to_hex())
-        .await
-        .map_err(|error| StewardError::Content(format!("open large file {hash}: {error}")))?;
-    let partial = payloads
-        .objects_dir()
-        .join(format!(".partial-{}", hash.to_hex()));
-    let mut file = tokio::fs::File::create(&partial).await.map_err(|error| {
-        StewardError::Content(format!("create staged capsule payload {hash}: {error}"))
-    })?;
-    let mut hasher = blake3::Hasher::new();
-    let mut size = 0u64;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| StewardError::Content(format!("read large file {hash}: {error}")))?;
-        if count == 0 {
-            break;
-        }
-        size = size.checked_add(count as u64).ok_or_else(|| {
-            StewardError::Content(format!("capsule payload {hash} exceeds u64::MAX"))
-        })?;
-        let _ = hasher.update(&buffer[..count]);
-        file.write_all(&buffer[..count])
-            .await
-            .map_err(|error| StewardError::Content(format!("stage large file {hash}: {error}")))?;
-    }
-    file.flush().await.map_err(|error| {
-        StewardError::Content(format!("flush staged capsule payload {hash}: {error}"))
-    })?;
-    drop(file);
-    let computed = ObjectHash::from_bytes(*hasher.finalize().as_bytes());
-    if computed != hash {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(StewardError::Content(format!(
-            "payload bytes hash to {computed}, expected {hash}"
-        )));
-    }
-    tokio::fs::rename(&partial, payloads.path(hash))
-        .await
-        .map_err(|error| {
-            StewardError::Content(format!("finish staged capsule payload {hash}: {error}"))
-        })?;
-    let object = CapsuleObject { hash, size };
-    let _ = payloads.objects.insert(hash, object.clone());
-    Ok(object)
-}
-
-fn insert_payload(
-    payloads: &mut CapsulePayloads,
-    bytes: Vec<u8>,
-) -> Result<CapsuleObject, StewardError> {
-    let hash = ObjectHash::of_bytes(&bytes);
-    let size = u64::try_from(bytes.len())
-        .map_err(|_| StewardError::Content("capsule payload exceeds u64::MAX".to_string()))?;
-    let object = CapsuleObject { hash, size };
-    if let Some(existing) = payloads.objects.get(&hash) {
-        if existing.size != size {
-            return Err(StewardError::Content(format!(
-                "capsule payload hash collision at {hash}"
-            )));
-        }
-        return Ok(existing.clone());
-    }
-    std::fs::write(payloads.path(hash), &bytes)
-        .map_err(|error| StewardError::Content(format!("stage capsule payload {hash}: {error}")))?;
-    let _ = payloads.objects.insert(hash, object.clone());
-    Ok(object)
 }
 
 fn resolve_paths(entries: &[ManifestEntry]) -> Result<HashMap<String, String>, StewardError> {

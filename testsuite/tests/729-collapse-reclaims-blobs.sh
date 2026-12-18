@@ -10,7 +10,7 @@
 #   merged row's immutable per-append logical leaf hash. Instead,
 #   `Ship::collapse_versions` -- and therefore `pond maintain
 #   --collapse-versions` -- now performs production, pack-only physical
-#   maintenance (`docs/logical-series-identity-design.md`,
+#   maintenance (`docs/planning/0097-logical-series/logical-series-identity-design.md`,
 #   `steward::pack_maintenance`): it repacks an over-threshold native v2
 #   series into a smaller, bounded set of content-addressed physical pack
 #   objects published under this pond's own local `data/_packs` namespace,
@@ -46,7 +46,7 @@
 #   Added on jmacd/analysis8 with reclamation, the second half of collapse.
 #   Updated on jmacd/incremental1 when logical-series-v2 (delivery gate 7)
 #   made collapse's row-rewriting merge unavailable in production; see
-#   docs/logical-series-identity-design.md.
+#   docs/planning/0097-logical-series/logical-series-identity-design.md.
 #   Updated again on jmacd/incremental1 when pack-only local maintenance
 #   (`steward::pack_maintenance`) replaced the gated no-op with a real,
 #   safe repack of over-threshold native v2 series.

@@ -14,9 +14,8 @@
 #         pattern, so they're never enumerated.
 #
 #     (b) `discover_post_commit_factories` scans `/system/run/*` and
-#         then applies an explicit `pond_id` filter on each match
-#         (foreign-owned entries reach the iteration but are skipped
-#         with a debug log line; see crates/steward/src/guard.rs:699).
+#         skips matches owned by another pond. The companion Rust test
+#         links the imported run directory onto this scan path.
 #
 #   Surface invariant: even when foreign `/imports/<NAME>/sys/remotes/...`
 #   or `/imports/<NAME>/system/run/...` entries are visible after a
@@ -26,8 +25,8 @@
 #
 # TEST SHAPE:
 #   * Pond A:  init, populate /data/sensors.csv, install a
-#              `/system/run/scratch` factory via mknod (sql-derived-table;
-#              exercises mechanism (b)), attach `pond backup add origin`
+#              `/system/run/scratch` hook that reads the producer's CSV,
+#              attach `pond backup add origin`
 #              (writes `/sys/remotes/origin`; exercises mechanism (a)),
 #              push.  After this bucket-A holds A's Delta log + parquet
 #              shards including the two factory entries.
@@ -52,14 +51,13 @@
 #     count is unchanged (foreign factory skipped).
 #   - Phase 6: B's second local write triggers post-commit; bucket-B
 #     count grows (local factory ran); bucket-A still unchanged.
-#   - Phase 7: `pond list /imports/A/system/run/` shows the foreign
-#     `origin` entry — proves it was visible to the scan but rejected
-#     by the pond_id filter.
+#   - Phase 7: explicitly listing the imported paths shows both `scratch`
+#     and `origin` with A's pond ID.
 #
 # History:
 #   Revived D5.8.6 from a DISABLED-D4 stub that exercised a much-older
 #   set of dynamic-dir / timeseries-join scenarios.  Reset to focus on
-#   D5.7b invariant 2 as documented in docs/d5.8-resume.md § 3.
+#   D5.7b invariant 2 as documented in docs/planning/0077-remote-redesign/d5.8-resume.md § 3.
 #   Modeled on the Rust integration test
 #   `foreign_post_commit_factories_skipped_in_auto_exec` in
 #   crates/cmd/tests/test_remote_cli.rs.
@@ -146,21 +144,13 @@ ts,sensor,value
 EOF
 pond copy host:///tmp/sensors.csv /data/sensors.csv >/dev/null
 
-# Install an explicit `/system/run/scratch` factory via mknod.  This
-# exercises the OTHER half of invariant 2: the /system/run/* scan in
-# `discover_post_commit_factories` uses a pond_id filter (it cannot
-# rely on the root-anchored path pattern, because foreign /system/run
-# entries DO match `/system/run/*` when glob expansion crosses mount
-# boundaries).  sql-derived-table is a dynamic factory; it is not
-# itself post-commit-executable, but its mere presence under
-# /system/run forces the scan to enumerate it.
-cat > /tmp/sql-derived.yaml << 'YAML'
-patterns:
-  source: "table:///data/*.table"
-query: "SELECT 1"
+# The hook can run on A. B has the CSV only under /imports/A, not at this path.
+cat > /tmp/533-producer-hook.yaml << 'YAML'
+message: producer hook
+file_to_read: /data/sensors.csv
 YAML
 pond mkdir -p /system/run >/dev/null
-pond mknod sql-derived-table /system/run/scratch --config-path /tmp/sql-derived.yaml >/dev/null
+pond mknod test-executor /system/run/scratch --config-path /tmp/533-producer-hook.yaml >/dev/null
 
 POND_ID_A=$(pond config 2>/dev/null | awk '/^Pond ID:/ {print $NF; exit}')
 echo "Pond A pond_id: ${POND_ID_A}"
@@ -251,11 +241,11 @@ pond copy host:///tmp/b1.txt /local-only/b1.txt >/dev/null
 
 A_BUCKET_COUNT_AFTER1=$(bucket_object_count "${BUCKET_A}")
 echo "Bucket A object count after B's first local write: ${A_BUCKET_COUNT_AFTER1}"
-check_eq "bucket A unchanged by B's local write (both foreign-factory filters fired: /system/run/scratch by pond_id, /sys/remotes/origin by path anchor)" \
+check_eq "bucket A unchanged by B's local write (foreign backup not dispatched)" \
     "${A_BUCKET_COUNT_AFTER1}" "${A_BUCKET_COUNT_BEFORE}"
 
 #############################
-# Now install B's OWN /system/run/origin-b → bucket-B
+# Now install B's OWN /sys/remotes/origin-b → bucket-B
 #############################
 
 echo ""
@@ -313,7 +303,7 @@ cat /tmp/b-foreign-runs.txt
 # visible (skipping at scan time, not deletion at sync time).
 check "/imports/A/sys/remotes/origin is visible to B (proves the /sys/remotes/* path filter is path-anchored, not entry-deletion)" \
     "grep -q '/imports/A/sys/remotes/origin' /tmp/b-foreign-remotes.txt"
-check "/imports/A/system/run/scratch is visible to B (proves the /system/run/* pond_id filter is per-entry, not entry-deletion)" \
+check "/imports/A/system/run/scratch remains visible to B after local writes" \
     "grep -q '/imports/A/system/run/scratch' /tmp/b-foreign-runs.txt"
 
 # Decoration shows A's pond_id, not B's — final cross-pond provenance evidence.

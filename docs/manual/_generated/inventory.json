@@ -5723,7 +5723,7 @@
         },
         "interactive": {
           "default": false,
-          "description": "Run the program without `bwrap`'s `--new-session` isolation, so a\nreal interactive program (a REPL, `hledger add`, etc.) keeps normal\nterminal job control (Ctrl-C, Ctrl-Z) instead of losing it to a\ndetached session. This trades away `--new-session`'s defense against\nthe sandboxed program injecting fake keystrokes back at the\ncontrolling terminal (`TIOCSTI`) -- acceptable only because running\na program interactively is already an explicit, attended choice by\nthe operator. See docs/exec-factory-design.md's interactive sessions\nsection.",
+          "description": "Run the program without `bwrap`'s `--new-session` isolation, so a\nreal interactive program (a REPL, `hledger add`, etc.) keeps normal\nterminal job control (Ctrl-C, Ctrl-Z) instead of losing it to a\ndetached session. This trades away `--new-session`'s defense against\nthe sandboxed program injecting fake keystrokes back at the\ncontrolling terminal (`TIOCSTI`) -- acceptable only because running\na program interactively is already an explicit, attended choice by\nthe operator. See docs/planning/0104-exec-factory/exec-factory-design.md's interactive sessions\nsection.",
           "type": "boolean"
         },
         "network": {

@@ -3,7 +3,7 @@
 # EXPERIMENT: deleting a pre-existing output (one not also declared as an
 #             input) inside the sandbox must fail the run, and the prior
 #             content must survive untouched -- deletions are never
-#             committed in v1 (see docs/exec-factory-design.md, "Deletions,
+#             committed in v1 (see docs/planning/0104-exec-factory/exec-factory-design.md, "Deletions,
 #             failure, and commit semantics").
 # EXPECTED:
 #   - A `/data/out.txt` file already exists in the pond before the run.

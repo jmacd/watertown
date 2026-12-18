@@ -6,7 +6,7 @@
 # DESCRIPTION:
 #   Regression guard for the May-10 2026 production outage (cross-pond
 #   import staleness).  Originally diagnosed in a root-level `may-10-bugs.md`
-#   (now removed); the resolution is recorded in docs/remote-redesign.md
+#   (now removed); the resolution is recorded in docs/planning/0077-remote-redesign/remote-redesign.md
 #   under "Resolved production bugs".  Bug 1 was: the OLD `crates/remote`
 #   import factory used a single GLOBAL max() watermark across all imported
 #   partitions, so once a FAST producer pushed the consumer's watermark up
@@ -39,7 +39,7 @@
 #   Added on jmacd/52 to close the point-3 coverage gap from the
 #   remote-redesign review: 710-714 covered single-producer import but not
 #   the multi-producer divergent-frontier failure mode that motivated the
-#   whole cross-pond redesign (docs/remote-redesign.md A1).
+#   whole cross-pond redesign (docs/planning/0077-remote-redesign/remote-redesign.md A1).
 set -e
 source check.sh
 

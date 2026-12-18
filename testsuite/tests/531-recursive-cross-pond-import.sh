@@ -38,7 +38,7 @@
 #   flat-vs-recursive `source_path` filter (/data vs /data/**); that
 #   surface no longer exists -- in D5.7b cross-pond mounts the whole
 #   foreign pond root.  Rewritten 2026-06 to cover the truly recursive
-#   case (3-deep transitive replication) per docs/d5.8-resume.md step 7.
+#   case (3-deep transitive replication) per docs/planning/0077-remote-redesign/d5.8-resume.md step 7.
 set -e
 
 echo "=== Experiment: 3-deep cross-pond non-transitivity ==="

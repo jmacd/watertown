@@ -6,7 +6,7 @@
 #   operation persist via `pond config set` and survive across opens
 #   (maintenance.data_log_retention_minutes / control_log_retention_minutes).
 #   The companion POND_MEMORY_LIMIT_MB pool knob is covered by unit-level smoke.
-#   Both are documented in docs/configurable-settings.md.
+#   Both are documented in docs/manual/reference/settings.md.
 #
 # EXPECTED:
 #   - Both retention settings round-trip through `pond config`.

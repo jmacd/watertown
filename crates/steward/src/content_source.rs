@@ -466,7 +466,7 @@ impl LocalPondSource {
 
     /// The `_packs/v4/series=<hex>` directory for one series, beside
     /// `_large_files/` in the pond's physical data directory
-    /// (`docs/logical-series-identity-design.md` delivery gate 3). Ordinary
+    /// (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 3). Ordinary
     /// commit-produced segments live in the pond-local immutable object
     /// cache; only explicit maintenance packs need this sidecar directory.
     fn pack_series_dir(&self, series_hash: ObjectHash) -> PathBuf {

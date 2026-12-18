@@ -11,7 +11,7 @@
 #   a real host directory, execs `program` inside `bwrap` (no network, no
 #   shared PID namespace, read-only system dirs), and on a clean (zero) exit
 #   copies any changed `outputs` back into the pond. See
-#   docs/exec-factory-design.md.
+#   docs/planning/0104-exec-factory/exec-factory-design.md.
 #
 # EXPECTED:
 #   - The config is rejected at `mknod` time if `program` is not absolute.

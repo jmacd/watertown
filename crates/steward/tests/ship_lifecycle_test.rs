@@ -7,6 +7,60 @@ use log::debug;
 use steward::{PondUserMetadata, Ship};
 use tempfile::tempdir;
 
+#[tokio::test]
+async fn failed_compaction_before_optimize_leaves_the_sequence_for_replay() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut ship =
+        Ship::create_pond_for_restoration(tmp.path().join("pond"), Default::default()).await?;
+    let error = ship
+        .compact()
+        .await
+        .expect_err("the empty scaffold has no content root");
+    assert!(
+        error.to_string().contains("no root directory row"),
+        "{error}"
+    );
+    ship.check_recovery_needed().await?;
+    assert_eq!(ship.last_write_seq(), 0);
+    let meta = steward::PondTxnMetadata::new(1, PondUserMetadata::new(vec!["first-bundle".into()]));
+    let tx = ship.begin_transaction_replay(&meta).await?;
+    let _ = tx.abort("end fixture").await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn initialized_layout_can_be_used_without_reopening() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("pond");
+    let meta = PondUserMetadata::new(vec!["init-layout".into()]);
+    let mut ship = Ship::initialize_pond(&path, &meta).await?;
+    let history =
+        tlogfs::OpLogPersistence::reconstruct_txn_history(steward::get_data_path(&path)).await?;
+    let [root, layout] = history.as_slice() else {
+        panic!("expected root and layout commits")
+    };
+    assert_eq!(root.meta.user, meta);
+    assert_ne!(root.meta.user.txn_id, layout.meta.user.txn_id);
+    assert_eq!(
+        ship.control_table()
+            .inner()
+            .data_delta_version_at(ship.control_table().pond_id_uuid(), root.meta.txn_seq)
+            .await?,
+        Some(root.delta_version)
+    );
+    assert_eq!(ship.last_write_seq(), layout.meta.txn_seq);
+    ship.write_transaction(&PondUserMetadata::new(vec!["write".into()]), async |fs| {
+        let _ = fs.root().await?.create_dir_path("/data/next").await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        Ship::open_pond(&path).await?.last_write_seq(),
+        layout.meta.txn_seq + 1
+    );
+    Ok(())
+}
+
 /// Test that a Ship can be properly dropped and a new Ship opened on the same pond
 #[tokio::test]
 async fn test_ship_drop_and_reopen() -> Result<()> {

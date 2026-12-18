@@ -426,7 +426,7 @@ async fn build_site_from_root(
     // Collect static assets via glob
     let mut static_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for asset in &config.static_assets {
-        let matches = root.collect_matches(&asset.pattern).await?;
+        let matches = provider::sources::named_files(root, &asset.pattern).await?;
         if matches.is_empty() {
             if config.strict {
                 return Err(tinyfs::Error::Other(format!(
@@ -436,8 +436,8 @@ async fn build_site_from_root(
             }
             warn!("No files matched static pattern '{}'", asset.pattern);
         }
-        for (node_path, _captures) in &matches {
-            let path_str = node_path.path.to_string_lossy().to_string();
+        for source in &matches {
+            let path_str = source.matched.to_string_lossy().to_string();
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 static_assets.entry(path_str.clone())
             {
@@ -701,13 +701,19 @@ async fn run_format_provider_export(
     let matcher = provider::UrlPatternMatcher::new(provider);
     let matched_files = match matcher.match_pattern(&stage.pattern, provider_ctx).await {
         Ok(files) => files,
-        Err(e) => {
+        Err(e @ provider::Error::NoFilesMatched(_)) => {
             // No matches is not fatal for log exports (logs may not exist yet)
             warn!(
                 "Export stage '{}': pattern '{}' matched no files: {}",
                 stage.name, stage.pattern, e
             );
             return Ok((BTreeMap::new(), vec![]));
+        }
+        Err(e) => {
+            return Err(tinyfs::Error::Other(format!(
+                "export '{}': {e}",
+                stage.name
+            )));
         }
     };
 
@@ -745,7 +751,7 @@ async fn run_format_provider_export(
         let export_dir = data_dir.join(&rel);
 
         // Create table provider via format provider
-        let file_url_str = format!("{}://{}", scheme, path_str);
+        let file_url_str = url.with_path(&path_str).to_string();
         let table_provider = matcher
             .provider()
             .create_table_provider(&file_url_str, ctx)
@@ -841,7 +847,8 @@ async fn run_format_provider_export(
 /// shortcode renders nothing in that case.  An empty `Vec` means the
 /// feature *is* configured but discovery turned up zero files
 /// (e.g. journal-ingest hasn't run yet); the shortcode renders an
-/// empty-state.
+/// empty-state.  A failed discovery or unit query fails the build, so
+/// the grid never omits a unit it could not read.
 async fn run_status_grid_queries(
     config: &SiteConfig,
     root: &tinyfs::WD,
@@ -851,17 +858,12 @@ async fn run_status_grid_queries(
         return Ok(None);
     };
 
-    // Parse the configured journal_pattern URL once to extract the
-    // scheme and the path glob.  We use TinyFS collect_matches() (not
-    // UrlPatternMatcher) for discovery so we can match unit_globs
-    // against basenames before paying for a TableProvider per file.
     let pattern_url = provider::Url::parse(&grid_cfg.journal_pattern).map_err(|e| {
         tinyfs::Error::Other(format!(
             "status_grid: invalid journal_pattern '{}': {}",
             grid_cfg.journal_pattern, e
         ))
     })?;
-    let scheme = pattern_url.scheme().to_string();
     let path_pattern = pattern_url.path().to_string();
 
     // Narrow the canonical journal wildcard with unit_globs before TinyFS
@@ -871,40 +873,17 @@ async fn run_status_grid_queries(
     let unit_globs: Vec<&str> = grid_cfg.unit_globs.iter().map(String::as_str).collect();
     let narrowed_patterns = status_grid_discovery_patterns(&path_pattern, &unit_globs);
     let discovery_started = Instant::now();
-    let matches_result: Result<Vec<_>, tinyfs::Error> = if let Some(patterns) = &narrowed_patterns {
+    let matches = if let Some(patterns) = &narrowed_patterns {
         let mut unique = BTreeMap::new();
-        let mut failure = None;
         for pattern in patterns {
-            match root.collect_matches(pattern).await {
-                Ok(matches) => {
-                    for (node, _) in matches {
-                        _ = unique.insert(node.path().to_path_buf(), node);
-                    }
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
+            for source in provider::sources::named_tables(root, &pattern_url, Some(pattern)).await?
+            {
+                _ = unique.insert(source.matched.clone(), source);
             }
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(unique.into_values().collect()),
-        }
+        unique.into_values().collect()
     } else {
-        root.collect_matches(&path_pattern)
-            .await
-            .map(|matches| matches.into_iter().map(|(node, _)| node).collect())
-    };
-    let matches = match matches_result {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(
-                "status_grid: collect_matches('{}') failed: {}",
-                path_pattern, e
-            );
-            return Ok(Some(Vec::new()));
-        }
+        provider::sources::named_tables(root, &pattern_url, None).await?
     };
     info!(
         "Sitegen status-grid discovery summary: pattern={:?} mode={} \
@@ -953,15 +932,24 @@ async fn run_status_grid_queries(
 
     let mut statuses: Vec<PondStatus> = Vec::new();
 
-    for np in &matches {
-        let basename = np.basename();
+    for source in &matches {
+        let basename = source
+            .matched
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                tinyfs::Error::Other(format!(
+                    "status_grid: invalid journal filename '{}'",
+                    source.matched.display()
+                ))
+            })?;
         let unit = basename.trim_end_matches(".jsonl").to_string();
         if !matches_unit(&unit) {
             continue;
         }
 
-        let path_str = np.path().to_string_lossy().to_string();
-        let file_url = format!("{}://{}", scheme, path_str);
+        let path_str = source.matched.to_string_lossy();
+        let file_url = pattern_url.with_path(&path_str).to_string();
         // Per-file unique table name so concurrent registrations don't collide
         // and stale registrations don't leak through.
         let table_name = status_table_name(&unit);
@@ -997,13 +985,8 @@ async fn run_status_grid_queries(
             )
             .await
         };
-        let mut status = match status_res {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("status_grid: unit '{}' failed: {}", unit, e);
-                continue;
-            }
-        };
+        let mut status = status_res
+            .map_err(|e| tinyfs::Error::Other(format!("status_grid: unit '{unit}' failed: {e}")))?;
 
         // Enrich with perf-series data when configured.  Failures are
         // logged at warn level and leave the perf fields as None,
@@ -1047,13 +1030,13 @@ fn status_table_name(unit: &str) -> String {
 
 /// Create a bounded journal `TableProvider` for `file_url` and register it under
 /// `table_name` in `ctx`.
-async fn register_bounded_journal(
+async fn register_bounded_journal<'a>(
     journal_matcher: &provider::UrlPatternMatcher,
-    ctx: &datafusion::prelude::SessionContext,
+    ctx: &'a datafusion::prelude::SessionContext,
     file_url: &str,
     table_name: &str,
     bounds: tinyfs::SeriesReadBounds,
-) -> Result<(), tinyfs::Error> {
+) -> Result<provider::TemporaryTable<'a>, tinyfs::Error> {
     let tp = journal_matcher
         .provider()
         .create_table_provider_bounded(file_url, ctx, bounds)
@@ -1061,9 +1044,8 @@ async fn register_bounded_journal(
         .map_err(|e| {
             tinyfs::Error::Other(format!("create_table_provider('{}'): {}", file_url, e))
         })?;
-    ctx.register_table(datafusion::common::TableReference::bare(table_name), tp)
-        .map_err(|e| tinyfs::Error::Other(format!("register_table('{}'): {}", table_name, e)))?;
-    Ok(())
+    provider::TemporaryTable::register(ctx, table_name, tp)
+        .map_other_context(format!("register_table('{table_name}')"))
 }
 
 /// Fallback render path (no filesystem cache): read the bounded hot window and
@@ -1078,10 +1060,10 @@ async fn render_unit_windowed(
     window_bounds: tinyfs::SeriesReadBounds,
     tail_lines: usize,
 ) -> Result<PondStatus, tinyfs::Error> {
-    register_bounded_journal(journal_matcher, ctx, file_url, table_name, window_bounds).await?;
+    let registration =
+        register_bounded_journal(journal_matcher, ctx, file_url, table_name, window_bounds).await?;
     let status = query_pond_status(ctx, table_name, unit, tail_lines).await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(table_name));
-    status
+    registration.finish_with(status, tinyfs::Error::Other)
 }
 
 /// Maintain the durable per-unit summary via a version watermark, then render
@@ -1136,10 +1118,10 @@ async fn maintain_unit_summary(
         tinyfs::SeriesReadBounds::from_version_gt(prior.processed_version as i64)
     };
 
-    register_bounded_journal(journal_matcher, ctx, file_url, table_name, bounds).await?;
+    let registration =
+        register_bounded_journal(journal_matcher, ctx, file_url, table_name, bounds).await?;
     let fold = fold_unit_versions(ctx, table_name, tail_lines).await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(table_name));
-    let fold = fold?;
+    let fold = registration.finish_with(fold, tinyfs::Error::Other)?;
 
     let merged = status_summary::merge(prior, fold, max_version, tail_lines);
     if let Err(e) = status_summary::save(cache_dir, unit, &merged) {
@@ -1253,16 +1235,13 @@ async fn populate_perf_fields_from_provider(
     } else {
         "CAST(NULL AS BIGINT)"
     };
-    ctx.register_table(
-        datafusion::common::TableReference::bare(perf_table),
-        table_provider,
-    )
-    .map_err(|e| {
-        tinyfs::Error::Other(format!(
-            "status_grid perf register_table('{}'): {}",
-            perf_table, e
-        ))
-    })?;
+    let registration = provider::TemporaryTable::register(ctx, perf_table, table_provider)
+        .map_err(|e| {
+            tinyfs::Error::Other(format!(
+                "status_grid perf register_table('{}'): {}",
+                perf_table, e
+            ))
+        })?;
 
     let sql = format!(
         "SELECT \"timer.active\" AS timer_active, \
@@ -1277,10 +1256,10 @@ async fn populate_perf_fields_from_provider(
         df.collect().await
     }
     .await;
-    let _ = ctx.deregister_table(datafusion::common::TableReference::bare(perf_table));
-
-    let batches = result
-        .map_err(|e| tinyfs::Error::Other(format!("status_grid perf latest-row query: {e}")))?;
+    let batches = registration.finish_with(
+        result.map_other_context("status_grid perf latest-row query"),
+        tinyfs::Error::Other,
+    )?;
     let scalar_i64 =
         |batches: &[datafusion::arrow::array::RecordBatch], col: usize| -> Option<i64> {
             batches.iter().find_map(|b| {
@@ -1660,7 +1639,8 @@ async fn run_queryable_file_export(
     provider_ctx: &tinyfs::ProviderContext,
     config: &SiteConfig,
 ) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), tinyfs::Error> {
-    let matches = root.collect_matches(&stage.pattern).await?;
+    let url = provider::Url::from_pond_path(&stage.pattern);
+    let matches = provider::sources::named_tables(root, &url, None).await?;
     info!(
         "Export stage '{}': {} matches for '{}'",
         stage.name,
@@ -1673,8 +1653,8 @@ async fn run_queryable_file_export(
 
     // Discover resolutions from matches
     let mut resolutions = Vec::new();
-    for (_node_path, captures) in &matches {
-        if let Some(res) = crate::partitions::extract_resolution_from_captures(captures)
+    for source in &matches {
+        if let Some(res) = crate::partitions::extract_resolution_from_captures(&source.captures)
             && !resolutions.contains(&res)
         {
             resolutions.push(res);
@@ -1726,8 +1706,9 @@ async fn run_queryable_file_export(
     let mut by_key: BTreeMap<String, Vec<shortcodes::ExportedFile>> = BTreeMap::new();
     let mut columns: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    for (node_path, captures) in &matches {
-        let path_str = node_path.path.to_string_lossy().to_string();
+    for source in &matches {
+        let captures = &source.captures;
+        let path_str = source.matched.to_string_lossy().to_string();
         let key = captures.first().cloned().unwrap_or_default();
         let started = Instant::now();
         let before = provider_ctx.plan_visibility_metrics();
@@ -1829,7 +1810,7 @@ async fn run_content_stages(
     let mut content = BTreeMap::new();
 
     for stage in &config.content {
-        let matches = root.collect_matches(&stage.pattern).await?;
+        let matches = provider::sources::named_files(root, &stage.pattern).await?;
         info!(
             "Content stage '{}': {} matches for '{}'",
             stage.name,
@@ -1838,8 +1819,8 @@ async fn run_content_stages(
         );
 
         let mut pages = Vec::new();
-        for (node_path, _captures) in &matches {
-            let path_str = node_path.path.to_string_lossy().to_string();
+        for source in &matches {
+            let path_str = source.matched.to_string_lossy().to_string();
             let default_slug = if let Some(documentation) = &config.documentation {
                 match documentation::content_slug(documentation, &path_str)
                     .map_err(tinyfs::Error::Other)?
@@ -4032,6 +4013,30 @@ routes:
         // Should error because site_url is missing
         let result = generate_feed(&config, &content, output_dir.path());
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn format_export_distinguishes_an_empty_glob_from_a_missing_exact_source() {
+        let persistence: Arc<dyn tinyfs::PersistenceLayer> =
+            Arc::new(tinyfs::MemoryPersistence::default());
+        let fs = tinyfs::FS::from_arc(persistence.clone());
+        let root = fs.root().await.unwrap();
+        let ctx = tinyfs::ProviderContext::new_for_testing(persistence);
+        let output = tempfile::tempdir().unwrap();
+        let mut config: SiteConfig = serde_yaml::from_str(
+            "site:\n  title: Readings\n  base_url: /\nexports:\n  - name: readings\n    pattern: 'csv:///*.csv'\n",
+        ).unwrap();
+        let (files, _) =
+            run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
+                .await
+                .unwrap();
+        assert!(files.is_empty());
+        config.exports[0].pattern = "csv:///required.csv".into();
+        let error =
+            run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("/required.csv"), "{error}");
     }
 
     #[tokio::test]

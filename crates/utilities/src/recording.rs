@@ -92,7 +92,7 @@ sprintr_prototype::entities! {
     pub file_metadata_cache = "datafusion.file_metadata_cache";
 }
 
-use datafusion::{catalog::TableProvider, prelude::SessionContext};
+use datafusion::catalog::TableProvider;
 use std::sync::Arc;
 
 pub fn resolved_provider(
@@ -114,23 +114,6 @@ pub fn resolved_provider(
     }
     let _ = (url, inputs, event_time_lo, version_gt);
     Ok(provider)
-}
-
-pub fn register_source(
-    session: &SessionContext,
-    provider: Arc<dyn TableProvider>,
-) -> datafusion::error::Result<()> {
-    #[cfg(feature = "sprintr")]
-    let role = crate::recording_provider::role(&provider);
-    let _ = session.register_table("source", provider)?;
-    #[cfg(feature = "sprintr")]
-    if sprintr_prototype::Context::current().span().is_some()
-        && let Some(role) = role
-    {
-        role.in_scope(|| sprintr_prototype::info!("registered table {}", table_alias = "source"));
-    }
-
-    Ok(())
 }
 
 #[cfg(feature = "sprintr")]

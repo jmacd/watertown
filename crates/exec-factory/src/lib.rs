@@ -6,7 +6,7 @@
 //! pond paths inside a sandbox, committing its declared outputs as one
 //! transaction.
 //!
-//! See `docs/exec-factory-design.md` for the full design.
+//! See `docs/planning/0104-exec-factory/exec-factory-design.md` for the full design.
 
 pub mod config;
 pub mod factory;

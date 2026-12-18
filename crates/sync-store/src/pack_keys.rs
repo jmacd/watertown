@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared key layout for the pack-advertisement namespace
-//! (`docs/logical-series-identity-design.md` delivery gate 3).
+//! (`docs/planning/0097-logical-series/logical-series-identity-design.md` delivery gate 3).
 //!
 //! A pack index is derived storage metadata excluded from the logical content
 //! tree. This module defines the local pond sidecar used by explicit pack
@@ -104,7 +104,7 @@ pub fn parse_layout_marker_file_name(name: &str) -> Result<Option<ObjectHash>, S
 /// Suffix marking a pack advertisement (or, under `_packs/`, a whole
 /// `series=<hex>` directory) as *superseded as of a previous maintenance
 /// run*: a small, non-content-addressed sentinel that implements a
-/// one-generation deletion grace period (`docs/logical-series-identity-design.md`'s
+/// one-generation deletion grace period (`docs/planning/0097-logical-series/logical-series-identity-design.md`'s
 /// concurrent-reader-availability requirement).
 ///
 /// A `pond://` reader ([`crate::content_source::LocalPondSource`] in
@@ -184,7 +184,7 @@ const IGNORABLE_METADATA_FILENAMES: &[&str] = &[".DS_Store", "Thumbs.db", "deskt
 /// Deliberately narrow: this must never be broadened to swallow a
 /// malformed or unexpected name, since a caller doing GC or discovery relies
 /// on every *other* name either parsing as a real advertisement/object or
-/// failing loudly (`docs/logical-series-identity-design.md`'s
+/// failing loudly (`docs/planning/0097-logical-series/logical-series-identity-design.md`'s
 /// fail-safe-on-malformed-state rule).
 #[must_use]
 pub fn is_ignorable_directory_entry(name: &str) -> bool {

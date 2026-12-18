@@ -62,26 +62,11 @@ use std::sync::Arc;
 /// Result type for partial-aggregate cache operations.
 type Result<T> = std::result::Result<T, crate::error::Error>;
 
-/// Compute a stable namespace hash over the parts of a temporal-reduce config
-/// that change the *meaning* of the cached aggregates: the aggregation set, the
-/// time column, and the resolution list.
-///
-/// A config change yields a fresh namespace rather than mixing incompatible
-/// aggregates into one directory.  Changing config invalidates semantics, not
-/// content, so a new namespace is the correct response; the old one is reaped
-/// by normal cache pruning.
-///
-/// The caller passes a canonical string built from those config fields.  The
-/// hash uses the same `DefaultHasher` convention as
-/// the former `format_cache::pattern_hash`; stability across binaries is not
-/// required because the cache is throwaway.
+/// The full BLAKE3 digest of the canonical configuration's UTF-8 bytes.
+/// The same configuration selects the same segment directory across Rust upgrades.
 #[must_use]
 pub fn cfg_hash(canonical: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    blake3::hash(canonical.as_bytes()).to_hex().to_string()
 }
 
 /// Drop every partial-aggregate-cache namespace under `cache_dir`, forcing every
@@ -240,18 +225,14 @@ pub struct Segment {
     pub bytes: u64,
 }
 
-/// On-disk format of the segment + hot files. Bumped when their column
-/// layout or the manifest's build semantics change so an older cache is
-/// discarded and rebuilt rather than misread. `segments-v3` stores the
-/// *mergeable partials* (sum/count/min/max) with output columns reconstructed at
-/// read time, keys the finest resolution on source CONTENT (`sources`) rather
-/// than on per-version partial filenames, and may derive a coarser resolution by
-/// folding the next-finer resolution's segments (`source_digest`). `segments-v4`
-/// records the typed reduction layout introduced with query-foundation; it must
-/// not share a directory with `segments-v3` SQL output whose timestamp unit can
-/// differ. Older caches carry a different (or empty) `format` and are wiped +
-/// rebuilt.
-pub const SEALED_FORMAT: &str = "segments-v4";
+/// On-disk format of the segment + hot files: the temporal-reduce identity,
+/// whose golden test renders the segment layout and the reduced output. A
+/// manifest written under any other identity is wiped and rebuilt rather
+/// than misread. Segments store the *mergeable partials* (sum/count/min/max)
+/// with output columns reconstructed at read time, key the finest resolution
+/// on source CONTENT (`sources`), and may derive a coarser resolution by
+/// folding the next-finer resolution's segments (`source_digest`).
+pub const SEALED_FORMAT: &str = crate::cache_identity::Recipe::TemporalReduce.identity();
 
 /// Manifest describing the segment cache for one output resolution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -621,7 +602,6 @@ mod tests {
         let c = cfg_hash("avg|timestamp|1h,2d");
         assert_eq!(a, b, "same config must hash identically");
         assert_ne!(a, c, "different resolution list must change the namespace");
-        assert_eq!(a.len(), 16);
     }
 
     #[test]
@@ -638,34 +618,17 @@ mod tests {
         assert!(!segment_manifest_is_compatible(&manifest, 0));
     }
 
-    /// The on-disk namespace is a compatibility contract with every deployed
-    /// pond: `merged_{cfg_hash}_{node_id}`. Renaming this module and its
-    /// functions to "partial-aggregate" must not move a single byte of it --
-    /// a perturbed `cfg_hash` orphans every existing cache directory, and the
-    /// symptom is not an error but a silent full recompute that then looks
-    /// like the cache simply never helped.
-    ///
-    /// `test_cfg_hash_stable_and_distinct` only checks self-consistency, so it
-    /// passes happily after such a change. This pins the actual bytes.
-    ///
-    /// It also pins something the rename did not introduce: `cfg_hash` uses
-    /// `DefaultHasher`, whose output std explicitly does NOT guarantee across
-    /// toolchains. If a Rust upgrade ever changes it, every deployed pond
-    /// silently re-derives its whole cache. This test is the tripwire.
+    /// Pin the actual directory name: two runs agreeing within one binary
+    /// would not catch a change that makes deployed ponds rebuild their history.
     #[test]
     fn merged_dir_naming_is_pinned() {
-        assert_eq!(
-            cfg_hash("avg|timestamp|1h,1d"),
-            "f25d1ac9a335b8ea",
-            "cfg_hash bytes are a deployed-pond compatibility contract"
-        );
+        let hash = cfg_hash("avg|timestamp|1h,1d");
         let node = tinyfs::NodeID::new("0192f00d-0000-7000-8000-00000000abcd".to_string());
         assert_eq!(
-            merged_dir(Path::new("/pond/cache"), "cafef00d12345678", &node)
-                .to_string_lossy()
-                .as_ref(),
-            format!("/pond/cache/merged_cafef00d12345678_{node}").as_str(),
-            "directory prefix must stay `merged_`"
+            merged_dir(Path::new("/pond/cache"), &hash, &node),
+            Path::new("/pond/cache").join(format!(
+                "merged_a22cb0d2f60e8c7f04b23a8269f12ad38c5c81560f8bf554c144be8e3a551633_{node}"
+            ))
         );
     }
 

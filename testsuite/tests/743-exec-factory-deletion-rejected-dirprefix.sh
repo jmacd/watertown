@@ -4,7 +4,7 @@
 #             (`outputs: ["/reports/"]`) with a pre-existing file nested a
 #             level deep, not also listed under `inputs`. Exercises the
 #             recursive pre-staging of existing directory-prefix outputs
-#             (see docs/exec-factory-design.md, "Deletions, failure, and
+#             (see docs/planning/0104-exec-factory/exec-factory-design.md, "Deletions, failure, and
 #             commit semantics").
 # EXPECTED:
 #   - A `/reports/2026/january.txt` file already exists in the pond before

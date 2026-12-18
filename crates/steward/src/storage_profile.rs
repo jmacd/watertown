@@ -5,7 +5,7 @@
 //! Reading a storage profile out of the pond and turning it into the options
 //! and handler registration a remote needs.
 //!
-//! See `docs/storage-profile-design.md`.  This is the consumer half of the
+//! See `docs/planning/0096-storage-profiles/storage-profile-design.md`.  This is the consumer half of the
 //! `storage-*` factories, exactly as [`crate::limiter`] is the consumer half
 //! of `rate-limit`.
 //!

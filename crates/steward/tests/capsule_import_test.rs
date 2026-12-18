@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Coverage for [`steward::import_capsule`], the generic staged importer
-//! (`docs/recovery-capsule-design.md`, "Generic staged import").
+//! (`docs/planning/0098-recovery-capsules/recovery-capsule-design.md`, "Generic staged import").
 
 use std::sync::Arc;
 

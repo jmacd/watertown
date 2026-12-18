@@ -24,7 +24,7 @@ pub fn root_uuid() -> Uuid {
 }
 
 /// Reserved node id for the pond's persisted node-manifest index
-/// (design `docs/incremental-content-tree-design.md` Section 3).
+/// (design `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 3).
 ///
 /// Like [`ROOT_UUID`] it is a fixed UUID7 whose entry-type nibble
 /// (byte 6 low nibble) is `7` = [`EntryType::FilePhysicalSeries`], so the
@@ -44,7 +44,7 @@ pub fn index_node_uuid() -> Uuid {
 }
 
 /// Reserved node id for the pond's authoritative commit log
-/// (design `docs/incremental-content-tree-design.md` Section 10, Decision D9).
+/// (design `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 10, Decision D9).
 ///
 /// Like [`INDEX_NODE_UUID`] it is a fixed UUID7 whose entry-type nibble
 /// (byte 6 low nibble) is `7` = [`EntryType::FilePhysicalSeries`], so the
@@ -120,7 +120,7 @@ impl NodeID {
     /// ([`INDEX_NODE_UUID`]).  The index node is internal, auto-managed
     /// infrastructure; it is filtered out of directory enumeration so it never
     /// appears in user-facing listings (design
-    /// `docs/incremental-content-tree-design.md` Section 3).
+    /// `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 3).
     #[must_use]
     pub fn is_index(&self) -> bool {
         self.0 == index_node_uuid()
@@ -129,7 +129,7 @@ impl NodeID {
     /// Whether this is the reserved commit-log node ([`LOG_NODE_UUID`]).  Like
     /// the index node it is internal, auto-managed infrastructure and is
     /// filtered out of directory enumeration so it never appears in user-facing
-    /// listings (design `docs/incremental-content-tree-design.md` Section 10).
+    /// listings (design `docs/planning/0084-incremental-content-tree/incremental-content-tree-design.md` Section 10).
     #[must_use]
     pub fn is_log(&self) -> bool {
         self.0 == log_node_uuid()

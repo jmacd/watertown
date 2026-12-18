@@ -4,7 +4,7 @@
 #             `FilePhysicalSeries`, and a real plaintext-accounting tool
 #             (`hledger`) can be run against it inside the sandbox -- the
 #             concrete use case this mechanism was built for. See
-#             docs/exec-factory-design.md §5b/§6b.
+#             docs/planning/0104-exec-factory/exec-factory-design.md §5b/§6b.
 #
 # DESCRIPTION:
 #   A non-interactive stand-in for the attended `hledger-ui` session in
