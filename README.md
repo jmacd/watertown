@@ -117,7 +117,9 @@ bash scripts/init-sprintr.sh
 cargo build --locked --bin pond --features sprintr
 PATH="$PWD/target/debug:$PATH" bash scripts/record-rollup.sh target/rollup-0001
 cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
-  --features browser --bin sprintr-serve -- target/rollup-0001/append --symbols target/debug/pond
+  --features browser --bin sprintr-serve -- \
+  --input cold=target/rollup-0001/cold --input append=target/rollup-0001/append \
+  --symbols target/debug/pond
 ```
 
 For caller names, keep the exact `pond` binary and its debug information with
@@ -130,8 +132,10 @@ line information while the matching build objects still exist; pass
 `--symbols pond.dwarf` instead of `--symbols target/debug/pond`. Frame zero comes from
 the statement itself. Older captures without a map still display raw PCs.
 
-Open the printed loopback address, select a log message in **Timeline**, and
-choose **Trace waterfall** in **Record details**. The SVG fills the window.
+Open the printed loopback address. In **Log**, click the record count beside
+**sprintr** and choose **Group by → Source**. Click the count again and choose
+**Lane-relative** to align the cold and append runs at their first records.
+Select a traced row and choose **Trace waterfall** in **Record details**.
 Time runs left to right; parents sit above their children in start order.
 The overview keeps the same span positions and ancestry colors as the close-up.
 The translucent color key shows which depths and example spans are in view.
@@ -144,7 +148,7 @@ Opening from an event centers it at detail scale. **Selection details** shows
 the message and its context; **Show stack** reveals every captured frame in
 one click. Scroll to zoom at the pointer or drag to pan. Use **Whole trace**
 for the overview and **Zoom to selection** to find that event again.
-Open `cold` the same way to compare. The query goes from two buckets/two samples
+The query goes from two buckets/two samples
 to four/four. The **roll up source** span records the decision and the file
 version selection; a retained version is a scan input, not a physical read counter.
 Select a DataFusion task spawned by a committed version lookup and follow
@@ -172,9 +176,9 @@ A `datafusion.file_metadata_cache` entity represents one shared runtime
 cache. **Related records** shows path lookups and insertions. **Present**
 means the cache returned an entry for DataFusion to validate. **Previous
 stale** means the entry returned by a put fails DataFusion's size and
-modification-time check against the incoming metadata. The store still
-reports the current time; the version entity preserves the original
-timestamp in microseconds.
+modification-time check against the incoming metadata. TinyFS uses the
+selected version's persisted timestamp for HEAD, GET and LIST, so repeated
+reads of an unchanged version can reuse its Parquet footer.
 
 In **Span lanes**, use **Label rows by** to switch between the recorded name,
 `watertown.operation` (for example **Find bucket bounds**, **Write sealed
