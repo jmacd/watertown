@@ -187,7 +187,7 @@ The next proposal is a **second monitoring effort**. [The first](0102-post-commi
 
 ## Revisiting Selfmon
 
-November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. New counters distinguish that work from the writes already avoided by deduplication.
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. The file prefix planner now compares potential read savings with a full rebuild while preserving verification.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

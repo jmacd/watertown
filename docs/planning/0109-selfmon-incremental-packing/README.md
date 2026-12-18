@@ -36,14 +36,36 @@ that Selfmon already collects. File and table work are reported separately.
   assembled but already present at write time. It measures avoided writes,
   not avoided reads.
 
-The [fixed-tail fixture](../../../crates/steward/tests/pack_maintenance_test.rs#L1635)
+The [fixed-tail fixture](../../../crates/steward/tests/pack_maintenance_test.rs#L1654)
 compares one and two complete 4 MiB file objects followed by the same
 seven-byte tail and eleven new bytes. Today's full path should read both
 prefixes in full even though each run writes only 18 new file-pack bytes.
 
-**Next:** Compare these counters on Watershop and measure predecessor lookup
-without changing which versions are read. Skipping prefix reads still needs
-an integrity decision. Deployment and live qualification are pending.
+**2026-12-18 — predecessor comparison on the development branch.**
+[`56b6b396`](https://github.com/jmacd/watertown/commit/56b6b3964dc9b99f2fc63ea2e3c1a56ba3ad75ed)
+added the [file prefix planner](../../../crates/steward/src/pack_maintenance/prefix.rs).
+One search of at most 64 recent commits supplies the append segment
+locations for the pass. Each selected file can follow up to 64 parent
+links. This avoids a full replay on cold ponds. Tables keep the full path.
+
+The `pack/prefix` phase reports elapsed time, metadata bytes, matches and
+misses. Compare `whole_leaf_bytes` with `file_hashed_bytes` to estimate
+how many source bytes might be skipped. `prefix_bytes` instead counts
+complete 4 MiB objects. For three 2.5 MiB leaves the first object covers
+one whole leaf and part of the next. Only 2.5 MiB counts toward potential
+read savings, even though the object covers 4 MiB.
+
+Every selected file still gets a full rebuild. Before publishing its index,
+maintenance checks the predicted prefix hashes against the rebuilt ones.
+A missing optional cover costs a full rebuild; a missing advertised object
+or contradictory proof fails the operation.
+
+**Next:** Measure the comparison on Watershop. The planner checks old
+objects' presence and lengths; it does not read their contents. A same-size
+corruption can pass that check. Skipping live leaf verification would also
+stop detecting damage to the original bytes during a repack. Keep the full
+path until both guarantees have been reviewed. Deployment and live
+qualification are pending.
 
 ## Original documents
 
