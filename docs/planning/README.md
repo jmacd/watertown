@@ -187,7 +187,7 @@ The next proposal is a **second monitoring effort**. [The first](0102-post-commi
 
 ## Revisiting Selfmon
 
-November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. An opt-in file packer now retains complete objects and leaves historical payload checks to a separate full audit. Watershop qualification is pending.
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. An opt-in file packer now retains complete objects and leaves historical payload checks to a separate full audit. Container tests cover fixed-tail cost, recovery and corruption detection. Watershop qualification is pending.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

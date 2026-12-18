@@ -82,7 +82,20 @@ may only surface on a later verified read or full audit.
   check holds Selfmon for operator review. Audit time and I/O stay outside
   tick measurements.
 
-**Next:** Publish the native package first. After an approved
+**2026-12-18 — container coverage.**
+[`1bbe2a72`](https://github.com/jmacd/watertown/commit/1bbe2a72a68793230696d0593b197c75f34a465f)
+added three CLI experiments. [734](../../../testsuite/tests/734-incremental-pack-cost.sh)
+requires the same 18 bytes of hashing behind 4 MiB and 8 MiB prefixes.
+[735](../../../testsuite/tests/735-incremental-pack-recovery.sh) simulates
+interrupted index publication, checks reclamation over three append cycles
+and compares a fresh restore with the host log. It withholds the consolidated
+prefix first to prove the reader needs it.
+[736](../../../testsuite/tests/736-incremental-pack-fsck.sh) independently
+damages a source leaf and a shared pack object. Full `fsck` must identify
+each fault while `--quick` reports the original root.
+
+**Next:** Confirm the container results in CI before merging. Publish the
+native package before enabling incremental packing. After an approved
 [Selfmon rollout](https://github.com/jmacd/caspar.water/blob/059739404741cc01b42a34991fdf7ecf4f1aa1b0/README.operations.md#selfmon-incremental-packs-and-the-daily-audit),
 compare warm ticks and matched 24-hour windows, including actual
 `file_hashed_bytes`, `file_external_bytes`, spooled bytes and total
