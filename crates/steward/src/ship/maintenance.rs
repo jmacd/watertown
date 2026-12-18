@@ -53,6 +53,8 @@ pub struct CollapseReport {
     /// repacks. This is zero when no series needs work and one otherwise,
     /// independent of the number of candidate series or leaves.
     pub content_delta_scans: usize,
+    /// Discovery and payload work, including reads that produced no new objects.
+    pub pack_work: crate::PackWork,
     /// Number of series already at their achievable bounded floor (or
     /// never exceeding the threshold once evaluated) -- an idempotent
     /// no-op, proof that repeated maintenance settles.
@@ -309,10 +311,11 @@ impl Ship {
             candidates: maintenance.candidates.len(),
             series_repacked: maintenance.series_repacked,
             content_delta_scans: maintenance.content_delta_scans,
+            pack_work: maintenance.work,
             already_bounded: maintenance.already_bounded,
             unsupported_legacy: maintenance.unsupported_legacy,
-            pack_objects_written: maintenance.pack_objects_written,
-            pack_bytes_written: maintenance.pack_bytes_written,
+            pack_objects_written: maintenance.work.objects_written(),
+            pack_bytes_written: maintenance.work.bytes_written(),
             pack_objects_removed: maintenance.pack_objects_removed,
             pack_bytes_freed: maintenance.pack_bytes_freed,
             reclaimed: crate::reclaim::ReclaimStats::default(),

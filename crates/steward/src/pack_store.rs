@@ -303,8 +303,8 @@ pub(crate) async fn publish_pack_index(
     Ok(hash)
 }
 
-/// Read and strictly validate one pack advertisement by its series and own
-/// content address: bytes must hash to `pack_hash`, decode as a
+/// Return the verified pack advertisement and its encoded length.
+/// Its bytes must hash to `pack_hash`, decode as a
 /// [`PackIndex`], and declare `series_hash` -- exactly the validation
 /// [`crate::content_source::LocalPondSource::get_pack_index`] already
 /// performs, factored out so maintenance's own discovery/GC can reuse it
@@ -319,7 +319,7 @@ pub(crate) async fn read_and_verify_pack_index(
     pond_root: &Path,
     series_hash: ObjectHash,
     pack_hash: ObjectHash,
-) -> Result<Option<PackIndex>, StewardError> {
+) -> Result<Option<(PackIndex, u64)>, StewardError> {
     let path = pack_index_path(pond_root, series_hash, pack_hash);
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
@@ -346,7 +346,7 @@ pub(crate) async fn read_and_verify_pack_index(
             series_hash.to_hex()
         )));
     }
-    Ok(Some(decoded))
+    Ok(Some((decoded, bytes.len() as u64)))
 }
 
 /// Every pack hash advertised under one series' directory, parsed from
@@ -523,7 +523,8 @@ pub(crate) async fn all_local_pack_indexes(
     let mut out = Vec::new();
     for series_hash in list_local_series_hashes(pond_root).await? {
         for pack_hash in list_local_pack_hashes(pond_root, series_hash).await? {
-            let Some(index) = read_and_verify_pack_index(pond_root, series_hash, pack_hash).await?
+            let Some((index, _)) =
+                read_and_verify_pack_index(pond_root, series_hash, pack_hash).await?
             else {
                 continue;
             };

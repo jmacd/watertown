@@ -390,6 +390,8 @@ async fn test_collapse_versions_multiple_files() {
         report.content_delta_scans, 1,
         "all candidate payloads must share one Delta execution"
     );
+    assert_eq!(report.pack_work.files.requested_versions, 6);
+    assert_eq!(report.pack_work.files.spooled_bytes, 24);
 
     // Both files' content is untouched: pack maintenance never rewrites
     // Oplog rows.
@@ -418,6 +420,34 @@ async fn test_collapse_versions_multiple_files() {
     );
     assert_eq!(again.already_bounded, 2);
     assert_eq!(again.content_delta_scans, 0);
+
+    // Disjoint suffix requests produce four SQL rows but only two spool entries.
+    let candidates = ship.survey_pack_maintenance(1).await.expect("survey");
+    let requests = candidates
+        .iter()
+        .zip([2, 3])
+        .map(|(series, version)| {
+            (
+                series.file_id.node_id().to_string(),
+                (sync_store::content::PayloadKind::File, [version].into()),
+            )
+        })
+        .collect();
+    let mut work = crate::PackWork::default();
+    let spool = crate::content_tree::spool_series_inline_content(
+        ship.data_persistence().table().clone(),
+        &pond_path,
+        &ship.data_persistence().pond_id().to_string(),
+        &requests,
+        &mut work,
+    )
+    .await
+    .expect("fetch disjoint requests");
+    assert_eq!(spool.delta_scans(), 1);
+    assert_eq!(work.files.requested_versions, 2);
+    assert_eq!(work.files.delta_rows, 4);
+    assert_eq!(work.files.delta_bytes, 16);
+    assert_eq!(work.files.spooled_bytes, 8);
 }
 
 fn count_log_files(log_dir: &Path, ext: &str) -> usize {
