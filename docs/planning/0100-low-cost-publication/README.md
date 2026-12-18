@@ -10,7 +10,7 @@ An extended [remote redesign](../0077-remote-redesign/README.md) follow-up. [`91
 |---|---|---|
 | [low-cost-correctness-review.md](low-cost-correctness-review.md) | [2026-09-10 · `7fd7c630`](https://github.com/jmacd/watertown/blob/7fd7c6300f30ae163832432b021973f28a947369/docs/low-cost-correctness-review.md) | [jmacd/watertown#161][pr161] on 2026-09-11 |
 
-Related: [0075 Redesigning the cost of sync](../0075-sync-cost/README.md) · [0095 Remote resource limits](../0095-rate-limits/README.md) · [0097 Logical series identity and packs](../0097-logical-series/README.md) · [0098 Portable recovery capsules](../0098-recovery-capsules/README.md)
+Related: [0075 Redesigning the cost of sync](../0075-sync-cost/README.md) · [0095 Remote resource limits](../0095-rate-limits/README.md) · [0097 Logical series identity and packs](../0097-logical-series/README.md) · [0098 Portable recovery capsules](../0098-recovery-capsules/README.md) · [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
 
 Previous: [0099 Reusable sessions for multiple operations](../0099-session-reuse/README.md) · [Planning history](../README.md#cost-recovery-and-operations) · Next: [0101 TinyFS conformance review](../0101-tinyfs-review/README.md)
 

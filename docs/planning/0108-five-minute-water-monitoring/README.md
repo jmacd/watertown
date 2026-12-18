@@ -16,7 +16,7 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 Related: [0085 Incremental log prefix verification](../0085-logfile-prefix/README.md)
 
-Previous: [0107 December 2026 cleanup](../0107-cleanup-dec-2026/README.md) · [Planning history](../README.md#december-cleanup-and-a-new-proposal)
+Previous: [0107 December 2026 cleanup](../0107-cleanup-dec-2026/README.md) · [Planning history](../README.md#december-cleanup-and-a-new-proposal) · Next: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
 
 [d00c1aff]: https://github.com/jmacd/watertown/commit/d00c1aff1a6b695f5ba6a6d4a4a6478ab4d5ec95 "2026-12-15"
 [ad2a76ae]: https://github.com/jmacd/watertown/commit/ad2a76ae3e032f8101d17d4219d797cfebba20d8 "2026-12-16"

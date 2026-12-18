@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. A separate proposal addressed alert evidence. |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate proposals addressed alert evidence and [Selfmon maintenance costs](#revisiting-selfmon). |
 
 ## Reading the dates and outcomes
 
@@ -178,12 +178,20 @@ Measuring requests, separating logical records from their physical packs, and tr
 
 The OTLP retrospective and debt ledger describe one investigation, its repairs and the work still outstanding at the time. The ledger is a December snapshot, not a running list of new work.
 
-The newest proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
+The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0107 | 2026-12-03 | [December 2026 cleanup](0107-cleanup-dec-2026/README.md) | Implemented with deferrals |
 | 0108 | 2026-12-15 | [Five-minute water monitoring](0108-five-minute-water-monitoring/README.md) | Proposed |
+
+## Revisiting Selfmon
+
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. The next proposal targets that repeated work while keeping the stress test intact.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Proposed |
 
 ## Current references
 
