@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Predict reusable file objects without changing the full rebuild's read set.
+//! Identify complete file objects and whole source leaves in a verified manifest prefix.
 
 use super::{DiscoveredSeries, Discovery, FILE_PACK_MAX_BYTES_PER_OBJECT, FilePrefixWork};
 use crate::{
@@ -10,13 +10,27 @@ use crate::{
 };
 use std::{collections::HashMap, path::Path};
 use sync_store::content::{
-    Commit, ObjectHash, PackIndex, PackLeafDescriptor, SeriesManifest,
+    Commit, ObjectHash, PackIndex, PackLeafDescriptor, PackObjectSpan, SeriesManifest,
     verify_complete_pack_against_manifest,
 };
 use tinyfs::EntryType;
 
 // Several normal Selfmon ticks (~17 commits each), shared by all file candidates.
 const LOOKBACK: usize = 64;
+
+#[derive(Default)]
+pub(super) struct FilePrefix {
+    pub spans: Vec<PackObjectSpan>,
+    pub whole_leaves: usize,
+    /// Part of the next leaf already covered by the last retained object.
+    pub boundary_bytes: u64,
+}
+
+impl FilePrefix {
+    pub fn bytes(&self) -> u64 {
+        self.spans.last().map_or(0, PackObjectSpan::physical_end)
+    }
+}
 
 /// Ordinary segments are keyed by pack hash, not series hash. Build just the
 /// needed suffix of the commit-to-pack map; opening a LocalPondSource would
@@ -90,7 +104,7 @@ impl RecentPacks {
     }
 }
 
-pub(super) async fn observe(
+pub(super) async fn plan(
     ship: &Ship,
     discovered: &mut [Discovery],
     work: &mut FilePrefixWork,
@@ -111,22 +125,22 @@ pub(super) async fn observe(
             Some(recent) => recent,
             None => history.insert(RecentPacks::open(ship).await?),
         };
-        series.predicted_prefix = predict(ship.pond_path(), series, recent, work).await?;
+        series.prefix = find_prefix(ship.pond_path(), series, recent, work).await?;
     }
     Ok(())
 }
 
-async fn predict(
+async fn find_prefix(
     root: &Path,
     series: &DiscoveredSeries,
     recent: &mut RecentPacks,
     work: &mut FilePrefixWork,
-) -> Result<Vec<ObjectHash>, StewardError> {
+) -> Result<FilePrefix, StewardError> {
     let mut manifest = series.manifest.clone();
     for _ in 0..LOOKBACK {
         let hash = manifest.hash();
         let Some(segment) = recent.segment(hash, work)? else {
-            return Ok(Vec::new());
+            return Ok(FilePrefix::default());
         };
         let leaves: Vec<_> = segment
             .leaf_descriptors()
@@ -136,7 +150,7 @@ async fn predict(
         content_pull::verify_series_segment(hash, &manifest, &segment, &leaves)?;
         let Some(parent_hash) = segment.parent_series_hash() else {
             work.no_predecessor += 1;
-            return Ok(Vec::new());
+            return Ok(FilePrefix::default());
         };
         let parent = SeriesManifest::decode(&recent.read(parent_hash, work)?).map_err(|error| {
             StewardError::Content(format!("decode predecessor series {parent_hash}: {error}"))
@@ -151,7 +165,7 @@ async fn predict(
         )?;
         if parent.logical_count() < FILE_PACK_MAX_BYTES_PER_OBJECT {
             work.too_short += 1;
-            return Ok(Vec::new());
+            return Ok(FilePrefix::default());
         }
         let mut packs = pack_store::list_local_pack_hashes(root, parent_hash).await?;
         packs.sort_unstable();
@@ -185,32 +199,32 @@ async fn predict(
             verify_complete_pack_against_manifest(parent_hash, &parent, &index).map_err(
                 |error| StewardError::Content(format!("previous pack {pack_hash}: {error}")),
             )?;
-            if let Some(prefix) = complete_objects(root, &index).await? {
-                let cut = prefix.len() as u64 * FILE_PACK_MAX_BYTES_PER_OBJECT;
-                check_prefix(series, &index, cut, work)?;
+            if let Some(spans) = complete_objects(root, &index).await? {
+                let prefix = check_prefix(series, &index, spans)?;
                 work.matched += 1;
-                work.objects += prefix.len();
-                work.object_bytes += cut;
+                work.objects += prefix.spans.len();
+                work.object_bytes += prefix.bytes();
+                work.whole_leaves += prefix.whole_leaves;
+                work.whole_leaf_bytes += prefix.bytes() - prefix.boundary_bytes;
                 return Ok(prefix);
             }
         }
         if found_cover {
             work.incompatible_layout += 1;
-            return Ok(Vec::new());
+            return Ok(FilePrefix::default());
         }
         manifest = parent;
     }
     work.limit_reached += 1;
-    Ok(Vec::new())
+    Ok(FilePrefix::default())
 }
 
-/// A structural prediction only: check presence and length, not payload
-/// integrity. The full rebuild independently produces the expected hashes.
+/// Check presence and length. The independent full fsck checks object contents.
 async fn complete_objects(
     root: &Path,
     index: &PackIndex,
-) -> Result<Option<Vec<ObjectHash>>, StewardError> {
-    let mut hashes = Vec::new();
+) -> Result<Option<Vec<PackObjectSpan>>, StewardError> {
+    let mut spans = Vec::new();
     for span in index.object_spans() {
         let hash = span.object_hash();
         let path = pack_store::pack_object_path(root, hash);
@@ -226,26 +240,31 @@ async fn complete_objects(
             )));
         }
         if span.physical_len() == FILE_PACK_MAX_BYTES_PER_OBJECT {
-            hashes.push(hash);
+            spans.push(*span);
         } else if span.physical_len() > FILE_PACK_MAX_BYTES_PER_OBJECT
             || span.physical_end() != index.physical_byte_count()
         {
             return Ok(None);
         }
     }
-    Ok(Some(hashes))
+    Ok(Some(spans))
 }
 
 fn check_prefix(
     series: &DiscoveredSeries,
     index: &PackIndex,
-    cut: u64,
-    work: &mut FilePrefixWork,
-) -> Result<(), StewardError> {
+    spans: Vec<PackObjectSpan>,
+) -> Result<FilePrefix, StewardError> {
     let ordered = series.ordered_meta.as_ref().ok_or_else(|| {
         StewardError::Content(format!("missing file metadata for {}", series.series_hash))
     })?;
     let mut live = ordered.iter().filter(|v| v.logical_leaf_hash.is_some());
+    let mut prefix = FilePrefix {
+        spans,
+        ..FilePrefix::default()
+    };
+    let cut = prefix.bytes();
+    prefix.boundary_bytes = cut;
     let mut end = 0;
     for descriptor in index.leaf_descriptors() {
         let version = live.next().ok_or_else(|| {
@@ -272,11 +291,11 @@ fn check_prefix(
         }
         end += descriptor.logical_count();
         if end <= cut {
-            work.whole_leaves += 1;
-            work.whole_leaf_bytes += descriptor.logical_count();
+            prefix.whole_leaves += 1;
+            prefix.boundary_bytes = cut - end;
         }
     }
-    Ok(())
+    Ok(prefix)
 }
 
 #[cfg(test)]

@@ -78,6 +78,7 @@ async fn main() -> Result<()> {
         Commands::Maintain {
             compact,
             collapse_versions,
+            incremental_packs,
             prune,
             keep_txns,
             allow_no_remote,
@@ -87,6 +88,7 @@ async fn main() -> Result<()> {
                 &ship_context,
                 compact,
                 collapse_versions,
+                incremental_packs,
                 prune,
                 keep_txns,
                 allow_no_remote,

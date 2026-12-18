@@ -298,6 +298,20 @@ impl Ship {
         &mut self,
         threshold: usize,
     ) -> Result<CollapseReport, StewardError> {
+        self.collapse_versions_with_mode(threshold, crate::PackMode::Full)
+            .await
+    }
+
+    /// As [`Self::collapse_versions`], optionally retaining complete file
+    /// prefixes. Run full `pond fsck` independently to audit retained bytes.
+    ///
+    /// # Errors
+    /// Propagates discovery, verification, publication and reclamation errors.
+    pub async fn collapse_versions_with_mode(
+        &mut self,
+        threshold: usize,
+        mode: crate::PackMode,
+    ) -> Result<CollapseReport, StewardError> {
         let meta = PondUserMetadata::new(vec![
             "pond".to_string(),
             "maintain".to_string(),
@@ -305,7 +319,7 @@ impl Ship {
         ]);
 
         let maintenance =
-            crate::pack_maintenance::run_pack_maintenance(self, threshold, &meta).await?;
+            crate::pack_maintenance::run_pack_maintenance(self, threshold, mode, &meta).await?;
 
         let mut report = CollapseReport {
             candidates: maintenance.candidates.len(),

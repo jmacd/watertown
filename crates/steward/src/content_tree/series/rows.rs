@@ -76,6 +76,39 @@ struct InlineContentRow {
     content: Option<Vec<u8>>,
 }
 
+// A different series may still need every version. Keep its broad version
+// predicate from pulling a retained file prefix back into the shared stream.
+fn suffix_filter(
+    requested: &HashMap<String, (PayloadKind, HashSet<i64>)>,
+    suffixes: &HashSet<String>,
+) -> String {
+    if suffixes.is_empty() {
+        return String::new();
+    }
+    let mut filter = String::from(" AND CASE node_id");
+    for node in suffixes {
+        let versions = &requested[node].1;
+        let ordered: BTreeSet<_> = versions.iter().copied().collect();
+        let clause = match (ordered.first(), ordered.last()) {
+            (Some(lo), Some(hi)) if hi.abs_diff(*lo) == ordered.len() as u64 - 1 => {
+                format!("version BETWEEN {lo} AND {hi}")
+            }
+            (Some(_), Some(_)) => {
+                let list = ordered
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("version IN ({list})")
+            }
+            _ => "false".to_string(),
+        };
+        filter.push_str(&format!(" WHEN '{node}' THEN {clause}"));
+    }
+    filter.push_str(" ELSE true END");
+    filter
+}
+
 /// Scan all series selected for one maintenance run once and spool their
 /// requested inline payloads to disk.
 ///
@@ -99,6 +132,7 @@ pub(crate) async fn spool_series_inline_content(
     spool_directory: &std::path::Path,
     pond_id: &str,
     requested: &HashMap<String, (PayloadKind, HashSet<i64>)>,
+    suffixes: &HashSet<String>,
     work: &mut PackWork,
 ) -> Result<SeriesInlineContentSpool, StewardError> {
     let file = tempfile::tempfile_in(spool_directory)?;
@@ -147,11 +181,12 @@ pub(crate) async fn spool_series_inline_content(
     let _previous = ctx
         .register_table("series_live", provider)
         .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
+    let filter = suffix_filter(requested, suffixes);
     let sql = format!(
         "SELECT node_id, version, content FROM series_live \
          WHERE pond_id = '{pond_id}' AND node_id IN ({node_ids}) \
          AND version BETWEEN {min_version} AND {max_version} \
-         AND version IN ({versions})",
+         AND version IN ({versions}){filter}",
     );
     let mut stream = ctx
         .sql(&sql)

@@ -26,7 +26,7 @@ use query_foundation::overlap::OverlapPolicy;
 use query_foundation::snapshot::EventTimeContract;
 use std::path::Path;
 use steward::{
-    ContentSource, LocalPondSource, Ship, compute_content_tree, fetch_object_graph,
+    ContentSource, LocalPondSource, PackMode, Ship, compute_content_tree, fetch_object_graph,
     fetch_object_graph_since, materialize_content_objects, rebuild_pond,
 };
 use sync_store::content::{
@@ -1094,11 +1094,36 @@ async fn collapse_versions_produces_a_pack_whose_leaf_spans_a_physical_object_bo
     })
     .await
     .expect("append past boundary");
-    let work = ship.collapse_versions(1).await.expect("repack").pack_work;
+    let work = ship
+        .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
+        .await
+        .expect("incremental boundary repack")
+        .pack_work;
     assert_eq!(work.file_prefix.object_bytes, four_mib);
     assert_eq!(work.file_prefix.whole_leaves, 1);
     assert_eq!(work.file_prefix.whole_leaf_bytes, LEAF_BYTES as u64);
-    assert_eq!(work.files.leaf_input_bytes, total + 1);
+    assert_eq!(work.files.leaf_input_bytes, total + 1 - LEAF_BYTES as u64);
+    assert_eq!(work.files.bytes_written, total + 1 - four_mib);
+    drop(ship);
+    let source = LocalPondSource::open(&pond_path)
+        .await
+        .expect("reopen source");
+    let (_, extended) = maintained_pack_for_series(
+        &source,
+        &pond_path,
+        "boundary.series",
+        EntryType::FilePhysicalSeries,
+    )
+    .await;
+    let mut tail = full_content[four_mib as usize..].to_vec();
+    tail.push(b'x');
+    assert_eq!(
+        extended.physical_object_hashes(),
+        &[
+            pack.physical_object_hashes()[0],
+            ContentHash::of_bytes(&tail)
+        ]
+    );
 }
 
 /// If a repack fails after durably writing its physical objects but before
@@ -1681,7 +1706,7 @@ async fn pack_work_separates_mixed_file_and_table_inputs_across_reopen() {
             .expect("append");
             if i == prefix + 1 {
                 let cold = ship
-                    .collapse_versions(1)
+                    .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
                     .await
                     .expect("initial maintenance");
                 assert_eq!(cold.pack_work.files.spooled_bytes, 7);
@@ -1693,26 +1718,37 @@ async fn pack_work_separates_mixed_file_and_table_inputs_across_reopen() {
         }
         drop(ship);
         let mut ship = Ship::open_pond(&path).await.expect("reopen");
+        let before = compute_content_tree(&ship)
+            .await
+            .expect("before")
+            .root_tree_hash;
         let report = ship
-            .collapse_versions(1)
+            .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
             .await
             .expect("repack after two appends");
         let files = report.pack_work.files;
         let tables = report.pack_work.tables;
-        let prediction = report.pack_work.file_prefix;
-        assert_eq!(prediction.matched, 1, "only the file is eligible");
-        assert_eq!(prediction.segments, 2, "two distinct append commits");
-        assert_eq!(prediction.objects, prefix);
-        assert_eq!(prediction.whole_leaves, prefix);
-        assert_eq!(prediction.whole_leaf_bytes, (prefix * OBJECT) as u64);
-        assert_eq!(files.leaf_input_bytes - prediction.whole_leaf_bytes, 18);
+        let retained = report.pack_work.file_prefix;
+        assert!(retained.incremental);
+        assert_eq!(retained.matched, 1, "only the file is eligible");
+        assert_eq!(retained.segments, 2, "two distinct append commits");
+        assert_eq!(retained.objects, prefix);
+        assert_eq!(retained.whole_leaves, prefix);
+        assert_eq!(retained.whole_leaf_bytes, (prefix * OBJECT) as u64);
         assert_eq!(report.content_delta_scans, 1);
-        assert_eq!(files.requested_versions, prefix + 4);
+        assert_eq!(files.requested_versions, 4);
+        assert_eq!(
+            files.delta_rows, 4,
+            "table requests must not fetch old file versions"
+        );
         assert_eq!(tables.requested_versions, 4);
         assert_eq!(files.spooled_bytes, 18);
-        assert_eq!(files.external_bytes, (prefix * OBJECT) as u64);
-        assert_eq!(files.leaf_input_bytes, files.external_bytes + 18);
-        assert_eq!(files.objects_reused, prefix);
+        assert_eq!(files.external_bytes, 0);
+        assert_eq!(files.leaf_input_bytes, 18);
+        assert_eq!(
+            files.objects_reused, 0,
+            "retained objects never reach the writer"
+        );
         assert_eq!(files.bytes_written, 18);
         assert!(tables.spooled_bytes > 0);
         assert_eq!(tables.external_bytes, 0);
@@ -1720,6 +1756,46 @@ async fn pack_work_separates_mixed_file_and_table_inputs_across_reopen() {
         assert_eq!(
             report.pack_bytes_written,
             files.bytes_written + tables.bytes_written
+        );
+        assert_eq!(
+            compute_content_tree(&ship)
+                .await
+                .expect("after")
+                .root_tree_hash,
+            before
+        );
+        drop(ship);
+
+        // Remove just this fixture's new advertisement. Full maintenance
+        // must reconstruct exactly the same index from all original bytes.
+        let source = LocalPondSource::open(&path).await.expect("open source");
+        let (hash, index) = maintained_pack_for_series(
+            &source,
+            &path,
+            "data.series",
+            EntryType::FilePhysicalSeries,
+        )
+        .await;
+        drop(source);
+        let advertisement = steward::get_data_path(&path)
+            .join(sync_store::pack_keys::PACK_INDEX_ROOT)
+            .join(sync_store::pack_keys::series_dir_name(hash))
+            .join(sync_store::pack_keys::pack_file_name(index.hash()));
+        std::fs::remove_file(&advertisement).expect("force full rebuild");
+        let mut ship = Ship::open_pond(&path).await.expect("reopen");
+        let full = ship.collapse_versions(1).await.expect("full rebuild");
+        assert!(!full.pack_work.file_prefix.incremental);
+        assert_eq!(
+            full.pack_work.files.external_bytes,
+            (prefix * OBJECT) as u64
+        );
+        assert_eq!(
+            full.pack_work.files.leaf_input_bytes,
+            (prefix * OBJECT) as u64 + 18
+        );
+        assert_eq!(
+            std::fs::read(advertisement).expect("full index"),
+            index.encode()
         );
     }
 }
@@ -1826,7 +1902,10 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
         .join(first_pack.physical_object_hashes()[0].to_hex());
     let saved = temp_dir.path().join("saved-prefix");
     std::fs::rename(&object, &saved).expect("hide prefix object");
-    let error = ship.collapse_versions(1).await.expect_err("missing prefix");
+    let error = ship
+        .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
+        .await
+        .expect_err("missing prefix");
     assert!(
         error.to_string().contains("previous pack object"),
         "{error}"
@@ -1834,7 +1913,7 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
     std::fs::rename(&saved, &object).expect("restore prefix object");
 
     let incremental_report = ship
-        .collapse_versions(1)
+        .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
         .await
         .expect("incremental pack maintenance");
     assert_eq!(incremental_report.series_repacked, 1);
@@ -1847,23 +1926,21 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
         4 * 1024 * 1024,
         "only the old 2 MiB tail plus the new 2 MiB leaf should be written"
     );
-    // Baseline for 0109: write deduplication still reads and hashes the old prefix.
     let files = incremental_report.pack_work.files;
-    let prediction = incremental_report.pack_work.file_prefix;
-    assert_eq!(prediction.matched, 1);
-    assert_eq!(prediction.segments, 1);
-    assert_eq!(prediction.index_bytes, first_pack.encode().len() as u64);
-    assert_eq!(prediction.whole_leaves, 2);
-    assert_eq!(prediction.whole_leaf_bytes, 2 * LEAF_BYTES as u64);
-    assert_eq!(prediction.object_bytes, files.bytes_reused);
-    assert_eq!(files.requested_versions, 4);
-    assert_eq!(files.delta_rows, 4);
+    let retained = incremental_report.pack_work.file_prefix;
+    assert_eq!(retained.matched, 1);
+    assert_eq!(retained.segments, 1);
+    assert_eq!(retained.index_bytes, first_pack.encode().len() as u64);
+    assert_eq!(retained.whole_leaves, 2);
+    assert_eq!(retained.whole_leaf_bytes, 2 * LEAF_BYTES as u64);
+    assert_eq!(files.requested_versions, 2);
+    assert_eq!(files.delta_rows, 2);
     assert_eq!(files.delta_bytes, 0);
     assert_eq!(files.spooled_bytes, 0);
-    assert_eq!(files.external_bytes, 4 * LEAF_BYTES as u64);
+    assert_eq!(files.external_bytes, 2 * LEAF_BYTES as u64);
     assert_eq!(files.leaf_input_bytes, files.external_bytes);
-    assert_eq!(files.objects_reused, 1);
-    assert_eq!(files.bytes_reused, 2 * LEAF_BYTES as u64);
+    assert_eq!(files.objects_reused, 0);
+    assert_eq!(files.bytes_reused, 0);
     assert_eq!(files.bytes_written, incremental_report.pack_bytes_written);
     assert_eq!(
         compute_content_tree(&ship)
@@ -1927,7 +2004,7 @@ async fn maintenance_reuses_unchanged_prefix_objects_after_incremental_append() 
     _ = tx.commit().await.expect("commit target read");
 
     let settled = ship
-        .collapse_versions(1)
+        .collapse_versions_with_mode(1, PackMode::IncrementalFiles)
         .await
         .expect("settled maintenance pass");
     assert_eq!(settled.series_repacked, 0);

@@ -84,6 +84,7 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
     let prefix = phase(&first, "pack", "prefix");
     assert!(prefix.contains("commits=0 segments=0"));
     assert!(prefix.contains("too_short=1 "));
+    assert!(prefix.contains("incremental=false"));
     assert!(phase(&warm, "pack", "prefix").contains("too_short=0 "));
     for run in [&first, &warm] {
         let detail = run
@@ -131,4 +132,19 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
     );
     assert!(!preview.contains("Maintain phase scope=pack"));
     assert!(!pond(&["maintain"], "info", true).contains("Maintain phase "));
+    let invalid = pond(&["maintain", "--incremental-packs"], trace, false);
+    assert!(invalid.contains("--incremental-packs requires --collapse-versions"));
+    assert!(!invalid.contains("Maintain phase "));
+    let incremental = pond(
+        &[
+            "maintain",
+            "--collapse-versions",
+            "1",
+            "--incremental-packs",
+        ],
+        trace,
+        true,
+    );
+    assert!(phase(&incremental, "pack", "prefix").contains("incremental=true"));
+    assert!(phase(&incremental, "pack", "spool").contains("delta_scans=0 inline_bytes=0"));
 }

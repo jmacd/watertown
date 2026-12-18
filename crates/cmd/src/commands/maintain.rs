@@ -18,10 +18,9 @@ use steward::maintenance::PhaseTimer;
 /// `Ship::collapse_versions` repacks each over-threshold native
 /// logical-series-v2 series into a smaller, bounded set of
 /// content-addressed physical pack objects published under this pond's own
-/// local `data/_packs` namespace. This never rewrites or deletes an Oplog
-/// append row and never changes a series' `watertown.series.v3` manifest, content
-/// tree/commit root, Delta version, or txn sequence -- only local disk
-/// state under `_packs/` is mutated, so it always returns `Ok`. A pre-v2
+/// local `data/_packs` namespace. Incremental packing retains complete file
+/// objects and leaves historical payload verification to full `pond fsck`.
+/// Neither path changes a user series' logical identity or source rows. A pre-v2
 /// (legacy) series carries no persisted v2 leaf identity and is reported as
 /// unsupported by this operation, not as an error.
 /// When `prune` is true, first deletes replicated control-table lifecycle
@@ -38,11 +37,17 @@ pub async fn maintain_command(
     ship_context: &ShipContext,
     compact: bool,
     collapse_versions: usize,
+    incremental_packs: bool,
     prune: bool,
     keep_txns: i64,
     allow_no_remote: bool,
     dry_run: bool,
 ) -> Result<()> {
+    if incremental_packs && collapse_versions == 0 {
+        return Err(anyhow!(
+            "--incremental-packs requires --collapse-versions greater than zero"
+        ));
+    }
     let pond_path = ship_context.resolve_pond_path()?;
     info!("Running maintenance on pond: {}", pond_path.display());
 
@@ -96,8 +101,13 @@ pub async fn maintain_command(
     // deleting obsolete reserved-index pointers can be reclaimed in this pass.
     // It never deletes user-series rows or their `_large_files` payloads.
     let collapse_report = if collapse_versions > 0 {
+        let mode = if incremental_packs {
+            steward::PackMode::IncrementalFiles
+        } else {
+            steward::PackMode::Full
+        };
         Some(
-            ship.collapse_versions(collapse_versions)
+            ship.collapse_versions_with_mode(collapse_versions, mode)
                 .await
                 .map_err(|e| anyhow!("Pack-only maintenance failed: {}", e))?,
         )

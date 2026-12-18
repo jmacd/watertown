@@ -439,6 +439,7 @@ async fn test_collapse_versions_multiple_files() {
         &pond_path,
         &ship.data_persistence().pond_id().to_string(),
         &requests,
+        &Default::default(),
         &mut work,
     )
     .await

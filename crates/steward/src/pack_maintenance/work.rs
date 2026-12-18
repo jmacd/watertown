@@ -13,14 +13,15 @@ use sync_store::content::{ObjectHash, PayloadKind};
 pub struct PackWork {
     pub files: PackKindWork,
     pub tables: PackKindWork,
-    /// Metadata-only estimate, independent of actual reads and writes.
+    /// File prefix comparison or reuse, depending on the mode.
     pub file_prefix: FilePrefixWork,
 }
 
-/// Observations for selected file series. Matching a prefix never authorizes
-/// skipping a payload read or trusting the bytes of an existing object.
+/// Matching file prefixes. In full mode these counts are predictions only.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FilePrefixWork {
+    /// Whether matched objects were retained instead of being rebuilt.
+    pub incremental: bool,
     /// Commits read once across all selected files.
     pub commits: usize,
     /// Ordinary append segments inspected.
@@ -53,7 +54,8 @@ impl FilePrefixWork {
         phase.finish(format_args!(
             "commits={} segments={} history_bytes={} index_bytes={} \
              too_short={} no_predecessor={} limit_reached={} incompatible_layout={} \
-             matched={} prefix_objects={} prefix_bytes={} whole_leaves={} whole_leaf_bytes={}",
+             matched={} prefix_objects={} prefix_bytes={} whole_leaves={} whole_leaf_bytes={} \
+             incremental={} boundary_bytes={}",
             self.commits,
             self.segments,
             self.history_bytes,
@@ -67,6 +69,8 @@ impl FilePrefixWork {
             self.object_bytes,
             self.whole_leaves,
             self.whole_leaf_bytes,
+            self.incremental,
+            self.object_bytes - self.whole_leaf_bytes,
         ));
     }
 }
@@ -79,9 +83,9 @@ pub struct PackKindWork {
     pub index_lookup: Duration,
     /// Encoded index bytes read during discovery, excluding layout markers and GC.
     pub index_bytes: u64,
-    /// Full rebuilds because no whole-range pack covered the current manifest.
+    /// Selected series with no whole-range pack for the current manifest.
     pub no_cover: usize,
-    /// Full rebuilds because an existing cover could use fewer objects.
+    /// Selected series whose existing cover could use fewer objects.
     pub relayout: usize,
     /// Leaf-bearing versions requested from the shared content scan.
     pub requested_versions: usize,

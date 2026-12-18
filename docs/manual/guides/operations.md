@@ -122,8 +122,14 @@ These operations serve different purposes:
   transactions according to `--keep-txns`. `--allow-no-remote` explicitly
   accepts unrecoverable history loss where no push destination exists.
 - `--collapse-versions N` selects native series above a physical fanout
-  threshold. Zero disables it. It builds verified local packs in `data/_packs`
-  without deleting user series rows or their large-file payloads.
+  threshold. Zero disables it. By default it rechecks every selected source
+  leaf and builds local packs in `data/_packs` without deleting user series
+  rows or their large-file payloads.
+- `--incremental-packs` requires a positive `--collapse-versions N`. After
+  an append it can retain complete 4 MiB objects from an earlier file pack.
+  It checks the manifest history, object presence and lengths, rehashes a
+  leaf crossing the boundary and rebuilds the tail. Tables and files without
+  a matching predecessor use the full path.
 
 Inspect pack work with `pond maintain --dry-run --collapse-versions 100`.
 This is not a general simulation of compaction or vacuum. After local packing,
@@ -132,6 +138,21 @@ matching snapshot. Ordinary pushes do not perform that step. See
 [maintenance options](../reference/cli/commands.md#maintain) and
 [upload cleanup](../reference/cli/commands.md#backup-cleanup-uploads).
 Erasing a bucket is never a recovery step.
+
+### Integrity checks with incremental packing
+
+Run `pond fsck --verbose` before opting in and regularly thereafter, for
+example daily in a separate job while the pond is idle. Full fsck recomputes
+source leaf hashes, counts and table schema fingerprints. It checks retained
+local pack indexes against their manifests and reads each distinct pack
+object to verify its length and hash. `--quick` only checks structure.
+
+Incremental maintenance skips historical payloads, so damage that preserves
+the file length can go undetected until a full check or verified read.
+Monitor the check's exit status and last successful completion separately.
+On failure, preserve the pond and source records and investigate before
+continuing. Omitting `--incremental-packs` restores full repacking of selected
+series; it does not audit an unchanged series or repair a damaged pack.
 
 ### Scheduling
 
