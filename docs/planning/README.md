@@ -187,11 +187,11 @@ The next proposal is a **second monitoring effort**. [The first](0102-post-commi
 
 ## Revisiting Selfmon
 
-November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. The next proposal targets that repeated work while keeping the stress test intact.
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. New counters distinguish that work from the writes already avoided by deduplication.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
-| 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Proposed |
+| 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Partial |
 
 ## Current references
 
