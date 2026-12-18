@@ -36,10 +36,10 @@ that Selfmon already collects. File and table work are reported separately.
   assembled but already present at write time. It measures avoided writes,
   not avoided reads.
 
-The [fixed-tail fixture](../../../crates/steward/tests/pack_maintenance_test.rs#L1654)
+The [fixed-tail fixture](../../../crates/steward/tests/pack_maintenance_test.rs#L1679)
 compares one and two complete 4 MiB file objects followed by the same
-seven-byte tail and eleven new bytes. Today's full path should read both
-prefixes in full even though each run writes only 18 new file-pack bytes.
+seven-byte tail and eleven new bytes. The full path reads the entire
+prefix even though the new file-pack object is only 18 bytes.
 
 **2026-12-18 — predecessor comparison on the development branch.**
 [`56b6b396`](https://github.com/jmacd/watertown/commit/56b6b3964dc9b99f2fc63ea2e3c1a56ba3ad75ed)
@@ -55,17 +55,39 @@ complete 4 MiB objects. For three 2.5 MiB leaves the first object covers
 one whole leaf and part of the next. Only 2.5 MiB counts toward potential
 read savings, even though the object covers 4 MiB.
 
-Every selected file still gets a full rebuild. Before publishing its index,
-maintenance checks the predicted prefix hashes against the rebuilt ones.
-A missing optional cover costs a full rebuild; a missing advertised object
-or contradictory proof fails the operation.
+In default mode every selected file still gets a full rebuild. Before
+publishing its index, maintenance compares the predicted prefix with the
+rebuilt spans. A missing optional cover costs a full rebuild; a missing
+advertised object or contradictory proof fails the operation.
 
-**Next:** Measure the comparison on Watershop. The planner checks old
-objects' presence and lengths; it does not read their contents. A same-size
-corruption can pass that check. Skipping live leaf verification would also
-stop detecting damage to the original bytes during a repack. Keep the full
-path until both guarantees have been reviewed. Deployment and live
-qualification are pending.
+**2026-12-18 — separate historical verification from timed maintenance.**
+The operator chose incremental packing for the Selfmon stress test and
+a separate full audit. The tradeoff is detection latency: a retained
+object's length and metadata cannot establish that its bytes are still
+intact. A damaged source prefix or a same-size change to a packed copy
+may only surface on a later verified read or full audit.
+
+- [Full `pond fsck`](https://github.com/jmacd/watertown/commit/cc4dbb6015295b14488307f5b864fd6040e576c2)
+  recomputes source leaf identities and verifies retained pack indexes and
+  objects [once per check](https://github.com/jmacd/watertown/commit/fd45ac68630f3d96415d8e4472eed446fc2a9574).
+  `--quick` remains structural.
+- [Opt-in `--incremental-packs`](https://github.com/jmacd/watertown/commit/5c91528c9872ce1cf0a632260bbe2f642901b9d2)
+  retains complete file objects. It skips whole prefix leaves in the shared
+  source query, verifies a crossing leaf in full and feeds only the remaining
+  bytes into the new tail. The fixed-tail fixture now requires 18 file bytes
+  hashed in either case and the same index bytes as a full rebuild.
+- [Watershop wiring](https://github.com/jmacd/caspar.water/commit/059739404741cc01b42a34991fdf7ecf4f1aa1b0)
+  defaults off. A baseline check precedes activation. A separate daily
+  service waits for the current tick to finish; a failed or interrupted
+  check holds Selfmon for operator review. Audit time and I/O stay outside
+  tick measurements.
+
+**Next:** Publish the native package first. After an approved
+[Selfmon rollout](https://github.com/jmacd/caspar.water/blob/059739404741cc01b42a34991fdf7ecf4f1aa1b0/README.operations.md#selfmon-incremental-packs-and-the-daily-audit),
+compare warm ticks and matched 24-hour windows, including actual
+`file_hashed_bytes`, `file_external_bytes`, spooled bytes and total
+maintenance time. Record audit duration and missed tick opportunities
+separately. Live qualification and table prefix reuse remain open.
 
 ## Original documents
 
