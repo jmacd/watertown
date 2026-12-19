@@ -470,6 +470,7 @@ async fn build_site_from_root(
             .ok_or_else(|| format!("File not in cache: {}", path))
     };
 
+    let matrix = crate::matrix::load(config.matrix.as_ref(), root, provider_ctx).await?;
     generate_site(
         config,
         &exports,
@@ -479,6 +480,7 @@ async fn build_site_from_root(
         root_base_url,
         pond_statuses,
         &generated_at,
+        matrix,
     )
     .map_other()?;
 
@@ -2412,6 +2414,7 @@ fn generate_site(
     root_base_url: &str,
     pond_statuses: Option<Vec<PondStatus>>,
     generated_at: &str,
+    matrix: Arc<crate::matrix::Matrix>,
 ) -> Result<(), GenerateError> {
     // Compute feed URL if site_url is configured
     let feed_url = if config.site.site_url.is_some() {
@@ -2566,6 +2569,7 @@ fn generate_site(
 
         // Rewrite {{ $0 }} -> {{ cap0 }}, nav-list -> nav_list, etc.
         let mut sc = shortcodes::register_shortcodes(sc_ctx);
+        crate::matrix::register(&mut sc, matrix.clone());
         let content_html = if let Some(documentation) = &config.documentation {
             let mut sources = BTreeMap::new();
             for path in documentation::source_paths(&body, documentation).map_err(GenerateError)? {
@@ -3560,6 +3564,7 @@ labels:
             "/",
             None,
             "first",
+            Default::default(),
         )
         .unwrap();
         let catalog_path = output.path().join(analytics::CATALOG_PATH);
@@ -3638,6 +3643,7 @@ labels:
             "/",
             None,
             "later",
+            Default::default(),
         )
         .unwrap();
         assert_eq!(before, std::fs::read(&catalog_path).unwrap());
@@ -3654,6 +3660,7 @@ labels:
             "/",
             None,
             "",
+            Default::default(),
         )
         .unwrap();
         config.analytics = None;
@@ -3667,6 +3674,7 @@ labels:
             "/",
             None,
             "",
+            Default::default(),
         )
         .unwrap();
         for path in ["index.html", "water.html", "sites/BDock.html"] {
@@ -3716,6 +3724,7 @@ routes:
                 "/",
                 None,
                 "",
+                Default::default(),
             )
             .unwrap();
             let html = std::fs::read_to_string(output.path().join("a\"&</index.html")).unwrap();
@@ -3859,6 +3868,7 @@ routes:
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![],
             partials: BTreeMap::new(),
             static_assets: vec![],
@@ -3993,6 +4003,7 @@ routes:
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![],
             partials: BTreeMap::new(),
             static_assets: vec![],
