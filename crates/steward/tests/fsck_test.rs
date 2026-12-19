@@ -10,7 +10,9 @@ use std::sync::Once;
 
 use steward::{FsckOptions, Ship};
 use tempfile::tempdir;
+use tinyfs::{EntryType, ResultExt};
 use tlogfs::PondUserMetadata;
+use tokio::io::AsyncWriteExt;
 
 static INIT_LOG: Once = Once::new();
 fn init_log() {
@@ -159,4 +161,56 @@ async fn fsck_detects_corrupted_large_file_blob() {
         quick.ok(),
         "structural-only --quick cannot see blob byte corruption"
     );
+}
+
+#[tokio::test]
+async fn full_check_detects_same_length_pack_damage_independently_of_source_rows() {
+    let tmp = tempdir().expect("tempdir");
+    let path = tmp.path().join("packed");
+    let mut ship = Ship::create_pond(&path, "fsck-test").await.expect("create");
+    for data in [b"first", b"other"] {
+        ship.write_transaction(&meta("append"), async move |fs| {
+            let root = fs.root().await?;
+            let mut writer = root
+                .async_writer_path_with_type("/events", EntryType::FilePhysicalSeries)
+                .await?;
+            writer.write_all(data).await.map_other()?;
+            writer.shutdown().await.map_other()?;
+            Ok(())
+        })
+        .await
+        .expect("append");
+    }
+    let _ = ship.collapse_versions(1).await.expect("pack");
+    let clean = steward::fsck(&ship, FsckOptions::default())
+        .await
+        .expect("full");
+    assert!(clean.ok(), "{clean:?}");
+    assert_eq!(clean.pack_objects_checked, 1);
+
+    let hash = sync_store::content::ObjectHash::of_bytes(b"firstother");
+    let object = steward::get_data_path(&path)
+        .join(sync_store::pack_keys::PACKS_ROOT)
+        .join("objects")
+        .join(hash.to_hex());
+    assert_eq!(std::fs::read(&object).expect("packed bytes"), b"firstother");
+    std::fs::write(&object, b"firstXther").expect("damage");
+    let damaged = steward::fsck(&ship, FsckOptions::default())
+        .await
+        .expect("full");
+    assert!(!damaged.ok());
+    assert!(damaged.errors.is_empty());
+    assert_eq!(damaged.error_count(), 1);
+    assert!(damaged.pack_errors[0].contains(&hash.to_hex()));
+    let quick = steward::fsck(
+        &ship,
+        FsckOptions {
+            verify_content: false,
+        },
+    )
+    .await
+    .expect("quick");
+    assert!(quick.ok());
+    assert_eq!(quick.root, clean.root);
+    assert_eq!(quick.pack_objects_checked, 0);
 }

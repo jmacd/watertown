@@ -7,8 +7,7 @@
 //! Computes a single deterministic **root checksum** that exhaustively
 //! commits to every row in the pond's data table (across every pond_id,
 //! including cross-pond imports) and -- unless `--quick` is passed --
-//! re-reads and re-hashes every file's content to confirm the bytes
-//! match their recorded `blake3`.
+//! verifies file contents, logical series leaves and maintained pack objects.
 //!
 //! By default only the root checksum is printed, so two replicas can be
 //! compared by eye or by script:
@@ -69,9 +68,12 @@ pub async fn fsck_command(ship_context: &ShipContext, quick: bool, verbose: bool
                 err.detail
             );
         }
+        for err in &report.pack_errors {
+            log::error!("[ERR] {err}");
+        }
         Err(anyhow!(
             "fsck found {} content error(s); pond is NOT intact",
-            report.errors.len()
+            report.error_count()
         ))
     }
 }
@@ -99,6 +101,7 @@ fn print_verbose(report: &FsckReport, quick: bool) {
     } else {
         println!("Inline verified: {}", report.inline_checked);
         println!("Blobs verified:  {}", report.blobs_checked);
+        println!("Pack objects verified: {}", report.pack_objects_checked);
     }
     if report.ok() {
         println!(
@@ -108,7 +111,7 @@ fn print_verbose(report: &FsckReport, quick: bool) {
     } else {
         println!(
             "Result:          FAILED ({} content error(s))",
-            report.errors.len()
+            report.error_count()
         );
     }
 }
