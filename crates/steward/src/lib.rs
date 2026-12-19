@@ -91,7 +91,10 @@ pub use limiter::{
 pub use limiter_usage::{
     LIMITER_USAGE_PENDING_KEY, LIMITER_USAGE_SERIES, LimiterUsageRow, UsageSample,
 };
-pub use pack_maintenance::{PackCandidateOutcome, PackMaintenanceCandidate};
+pub use pack_maintenance::{
+    FilePrefixWork, PackCandidateOutcome, PackKindWork, PackMaintenanceCandidate, PackMode,
+    PackWork,
+};
 pub use publication_ack::{
     PublicationAcknowledgement, clear_acknowledgements, read_pull_ack, read_pull_ack_for_remote,
     read_push_ack, same_publication_identity, write_pull_ack, write_push_ack,

@@ -53,6 +53,8 @@ pub struct CollapseReport {
     /// repacks. This is zero when no series needs work and one otherwise,
     /// independent of the number of candidate series or leaves.
     pub content_delta_scans: usize,
+    /// Discovery and payload work, including reads that produced no new objects.
+    pub pack_work: crate::PackWork,
     /// Number of series already at their achievable bounded floor (or
     /// never exceeding the threshold once evaluated) -- an idempotent
     /// no-op, proof that repeated maintenance settles.
@@ -296,6 +298,20 @@ impl Ship {
         &mut self,
         threshold: usize,
     ) -> Result<CollapseReport, StewardError> {
+        self.collapse_versions_with_mode(threshold, crate::PackMode::Full)
+            .await
+    }
+
+    /// As [`Self::collapse_versions`], optionally retaining complete file
+    /// prefixes. Run full `pond fsck` independently to audit retained bytes.
+    ///
+    /// # Errors
+    /// Propagates discovery, verification, publication and reclamation errors.
+    pub async fn collapse_versions_with_mode(
+        &mut self,
+        threshold: usize,
+        mode: crate::PackMode,
+    ) -> Result<CollapseReport, StewardError> {
         let meta = PondUserMetadata::new(vec![
             "pond".to_string(),
             "maintain".to_string(),
@@ -303,16 +319,17 @@ impl Ship {
         ]);
 
         let maintenance =
-            crate::pack_maintenance::run_pack_maintenance(self, threshold, &meta).await?;
+            crate::pack_maintenance::run_pack_maintenance(self, threshold, mode, &meta).await?;
 
         let mut report = CollapseReport {
             candidates: maintenance.candidates.len(),
             series_repacked: maintenance.series_repacked,
             content_delta_scans: maintenance.content_delta_scans,
+            pack_work: maintenance.work,
             already_bounded: maintenance.already_bounded,
             unsupported_legacy: maintenance.unsupported_legacy,
-            pack_objects_written: maintenance.pack_objects_written,
-            pack_bytes_written: maintenance.pack_bytes_written,
+            pack_objects_written: maintenance.work.objects_written(),
+            pack_bytes_written: maintenance.work.bytes_written(),
             pack_objects_removed: maintenance.pack_objects_removed,
             pack_bytes_freed: maintenance.pack_bytes_freed,
             reclaimed: crate::reclaim::ReclaimStats::default(),

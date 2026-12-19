@@ -24,9 +24,10 @@
 //! Oplog rows themselves. [`crate::content_tree::build_series_manifest`]
 //! (the exact same fold every push/verify path uses) is called on the
 //! series' live rows to get the untouched, canonical `watertown.series.v3`
-//! manifest; every leaf hash a fresh pack claims is recomputed from the
-//! real, live-fetched content and checked against that persisted leaf hash
-//! before it is trusted (requirement 3's "recompute/verify"); and the
+//! manifest. Full mode recomputes every leaf hash from the live content.
+//! Incremental mode retains complete file objects from an authenticated
+//! ancestor and rehashes the boundary leaf and suffix. It relies on separate
+//! full `pond fsck` runs for latent damage to retained bytes. The
 //! assembled [`PackIndex`] is self-verified against that same manifest
 //! ([`sync_store::content::verify_pack_against_manifest`]) before it is
 //! ever published. If any of that disagrees, this module fails loudly
@@ -76,9 +77,13 @@
 //! already repacked to its achievable bounded floor is never re-flagged
 //! (see [`discover_candidates`]'s candidacy test).
 
-use std::collections::HashSet;
+mod prefix;
+mod work;
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+pub use work::{FilePrefixWork, PackKindWork, PackWork};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -124,6 +129,16 @@ const TABLE_PACK_LAYOUT_VERSION: u32 = 2;
 /// leaf's bytes -- bounded, arbitrary, and unrelated to any pack layout
 /// cap.
 const FILE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
+/// How to build local packs after a file-series append.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PackMode {
+    /// Recompute every selected leaf from the original payload.
+    #[default]
+    Full,
+    /// Reuse complete file objects and check retained bytes separately with `pond fsck`.
+    IncrementalFiles,
+}
 
 /// Why one native v2 series was, or was not, repacked this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,8 +228,7 @@ pub(crate) struct PackMaintenanceReport {
     pub(crate) content_delta_scans: usize,
     pub(crate) already_bounded: usize,
     pub(crate) unsupported_legacy: usize,
-    pub(crate) pack_objects_written: usize,
-    pub(crate) pack_bytes_written: u64,
+    pub(crate) work: PackWork,
     pub(crate) pack_objects_removed: usize,
     pub(crate) pack_bytes_freed: u64,
     /// Obsolete `series=<oldhash>` directories deleted this run because
@@ -257,6 +271,14 @@ struct DiscoveredSeries {
     /// [`PackCandidateOutcome::AlreadyBounded`] series that never gets a
     /// fresh repack this run (requirement 2).
     existing_pack_hash: Option<ObjectHash>,
+    prefix: prefix::FilePrefix,
+}
+
+impl DiscoveredSeries {
+    fn retained(&self, mode: PackMode) -> Option<&prefix::FilePrefix> {
+        (mode == PackMode::IncrementalFiles && !self.prefix.spans.is_empty())
+            .then_some(&self.prefix)
+    }
 }
 
 /// Discovery's per-series verdict, before any mutation.
@@ -379,14 +401,17 @@ async fn current_pack_fanout(
     pond_root: &Path,
     series_hash: ObjectHash,
     manifest: &SeriesManifest,
+    work: &mut PackKindWork,
 ) -> Result<(usize, Option<ObjectHash>), StewardError> {
+    let start = std::time::Instant::now();
     let mut best: Option<(usize, ObjectHash)> = None;
     for pack_hash in pack_store::list_local_pack_hashes(pond_root, series_hash).await? {
-        let Some(index) =
+        let Some((index, bytes)) =
             pack_store::read_and_verify_pack_index(pond_root, series_hash, pack_hash).await?
         else {
             continue;
         };
+        work.index_bytes += bytes;
         for (descriptor_index, descriptor) in index.leaf_descriptors().iter().enumerate() {
             let _ =
                 effective_leaf_schema_fingerprint(manifest, &index, descriptor).map_err(|e| {
@@ -407,6 +432,7 @@ async fn current_pack_fanout(
             });
         }
     }
+    work.index_lookup += start.elapsed();
     match best {
         Some((n, hash)) => Ok((n, Some(hash))),
         None => Ok((
@@ -505,12 +531,20 @@ struct V2SeriesDetails {
 async fn survey_all_v2_series(
     ship: &mut crate::Ship,
     retain_metadata_above: Option<usize>,
+    work: &mut PackWork,
 ) -> Result<Vec<V2SeriesSurvey>, StewardError> {
     let pond_id = ship.data_persistence().pond_id().to_string();
     let pond_root = ship.pond_path().to_path_buf();
     let meta = tlogfs::PondUserMetadata::new(vec!["pond".into(), "survey-packs".into()]);
     let tx = ship.begin_read(&meta).await?;
-    let result = survey_snapshot(&tx.state()?, &pond_root, &pond_id, retain_metadata_above).await;
+    let result = survey_snapshot(
+        &tx.state()?,
+        &pond_root,
+        &pond_id,
+        retain_metadata_above,
+        work,
+    )
+    .await;
     _ = tx.commit().await?;
     result
 }
@@ -520,6 +554,7 @@ async fn survey_snapshot(
     pond_root: &Path,
     pond_id: &str,
     retain_metadata_above: Option<usize>,
+    work: &mut PackWork,
 ) -> Result<Vec<V2SeriesSurvey>, StewardError> {
     let coarse = state.survey_collapsible_series(0).await?;
     // Both queries see the same Delta snapshot. The sort can spill under
@@ -566,8 +601,14 @@ async fn survey_snapshot(
                 }
             };
             out.push(
-                survey_one_series(pond_root, candidate, ordered_meta, retain_metadata_above)
-                    .await?,
+                survey_one_series(
+                    pond_root,
+                    candidate,
+                    ordered_meta,
+                    retain_metadata_above,
+                    work,
+                )
+                .await?,
             );
         }
         series_time += start.elapsed();
@@ -583,6 +624,7 @@ async fn survey_one_series(
     candidate: &tlogfs::CollapsibleSeries,
     ordered_meta: &[content_tree::SeriesVersionData],
     retain_metadata_above: Option<usize>,
+    work: &mut PackWork,
 ) -> Result<V2SeriesSurvey, StewardError> {
     let file_id = candidate.file_id;
     let live_versions = candidate.live_versions;
@@ -605,8 +647,13 @@ async fn survey_one_series(
 
     let (manifest, _meta) = content_tree::build_series_manifest(entry_type, ordered_meta)?;
     let series_hash = manifest.hash();
-    let (current_physical_objects, best_pack_hash) =
-        current_pack_fanout(pond_root, series_hash, &manifest).await?;
+    let (current_physical_objects, best_pack_hash) = current_pack_fanout(
+        pond_root,
+        series_hash,
+        &manifest,
+        work.for_kind(manifest.payload_kind()),
+    )
+    .await?;
     let proposed_physical_objects = proposed_physical_objects(entry_type, &manifest, ordered_meta)?;
     let retained_metadata = retain_metadata_above
         .is_some_and(|threshold| live_versions > threshold)
@@ -667,6 +714,7 @@ fn classify_discovery(survey: &[V2SeriesSurvey], threshold: usize) -> Vec<Discov
                     current_physical_objects: details.current_physical_objects,
                     proposed_physical_objects: details.proposed_physical_objects,
                     existing_pack_hash: details.existing_pack_hash,
+                    prefix: prefix::FilePrefix::default(),
                 };
                 // The second clause is what makes discovery settle: a
                 // series already at its achievable bounded floor is never
@@ -718,7 +766,7 @@ async fn discover_candidates(
     ship: &mut crate::Ship,
     threshold: usize,
 ) -> Result<Vec<Discovery>, StewardError> {
-    let survey = survey_all_v2_series(ship, None).await?;
+    let survey = survey_all_v2_series(ship, None, &mut PackWork::default()).await?;
     Ok(classify_discovery(&survey, threshold))
 }
 
@@ -737,10 +785,8 @@ pub(crate) async fn survey_pack_maintenance(
     Ok(discovered.iter().map(candidate_from_discovery).collect())
 }
 
-/// What one repack call actually wrote.
+/// The layout published by one repack.
 struct RepackOutcome {
-    objects_written: usize,
-    bytes_written: u64,
     /// The number of physical objects the published pack actually
     /// contains (not merely those newly written this run -- an
     /// already-present, deduplicated object still counts). Used to report
@@ -754,15 +800,6 @@ struct RepackOutcome {
     pack_hash: ObjectHash,
 }
 
-/// What one series' streaming repack (before its index is published, so
-/// before its pack hash is known) actually wrote -- [`RepackOutcome`]
-/// minus `pack_hash`.
-struct StreamOutcome {
-    objects_written: usize,
-    bytes_written: u64,
-    final_physical_objects: usize,
-}
-
 /// Bounded byte accumulator for a File-payload physical pack object:
 /// buffers at most [`FILE_PACK_MAX_BYTES_PER_OBJECT`] bytes at a time,
 /// durably writing (content-addressed, idempotent) and clearing its buffer
@@ -771,6 +808,8 @@ struct StreamOutcome {
 struct FileObjectAccumulator {
     buf: Vec<u8>,
     cap: usize,
+    /// Bytes to hash in the crossing leaf but not feed back into the pack.
+    skip: u64,
     /// Unconditional running sum of every flushed physical object's actual
     /// byte length -- *including* an object that was already present
     /// (deduplicated) and so did not need writing. This, not
@@ -782,11 +821,12 @@ struct FileObjectAccumulator {
 }
 
 impl FileObjectAccumulator {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, retained: Option<&prefix::FilePrefix>) -> Self {
         Self {
             buf: Vec::new(),
             cap: cap.max(1),
-            total_bytes: 0,
+            skip: retained.map_or(0, |p| p.boundary_bytes),
+            total_bytes: retained.map_or(0, prefix::FilePrefix::bytes),
         }
     }
 
@@ -799,17 +839,18 @@ impl FileObjectAccumulator {
         pond_root: &Path,
         mut chunk: &[u8],
         object_spans: &mut Vec<PackObjectSpan>,
-        objects_written: &mut usize,
-        bytes_written: &mut u64,
+        work: &mut PackKindWork,
     ) -> Result<(), StewardError> {
+        let skip = self.skip.min(chunk.len() as u64);
+        self.skip -= skip;
+        chunk = &chunk[skip as usize..];
         while !chunk.is_empty() {
             let space = self.cap - self.buf.len();
             let take = space.min(chunk.len());
             self.buf.extend_from_slice(&chunk[..take]);
             chunk = &chunk[take..];
             if self.buf.len() == self.cap {
-                self.flush(pond_root, object_spans, objects_written, bytes_written)
-                    .await?;
+                self.flush(pond_root, object_spans, work).await?;
             }
         }
         Ok(())
@@ -819,15 +860,14 @@ impl FileObjectAccumulator {
         &mut self,
         pond_root: &Path,
         object_spans: &mut Vec<PackObjectSpan>,
-        objects_written: &mut usize,
-        bytes_written: &mut u64,
+        work: &mut PackKindWork,
     ) -> Result<(), StewardError> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let bytes = std::mem::take(&mut self.buf);
         let len = bytes.len() as u64;
-        let (hash, wrote) = pack_store::write_pack_object(pond_root, &bytes).await?;
+        let hash = work.write_object(pond_root, &bytes).await?;
         let end = self
             .total_bytes
             .checked_add(len)
@@ -840,36 +880,19 @@ impl FileObjectAccumulator {
         // final physical footprint whether or not this run had to write
         // them anew.
         self.total_bytes += len;
-        if wrote {
-            *objects_written += 1;
-            *bytes_written += len;
-        }
         Ok(())
-    }
-
-    /// Flush whatever partial object remains at end of stream.
-    async fn finish(
-        &mut self,
-        pond_root: &Path,
-        object_spans: &mut Vec<PackObjectSpan>,
-        objects_written: &mut usize,
-        bytes_written: &mut u64,
-    ) -> Result<(), StewardError> {
-        self.flush(pond_root, object_spans, objects_written, bytes_written)
-            .await
     }
 }
 
 /// Stream a `FilePhysicalSeries`' live leaves into a bounded physical pack,
-/// recomputing and verifying every leaf hash against its persisted value as
-/// it streams (never trusting the persisted `logical_leaf_hash` blindly),
+/// recomputing and verifying every leaf that contributes bytes to the new tail,
 /// and never holding more than one bounded physical object's bytes (plus
 /// the one leaf/chunk currently in flight) in memory at a time.
 ///
 /// `ordered` is this one series' *metadata-only* live rows (see
 /// [`content_tree::read_series_live_metadata_ordered`]) -- their
 /// `content` field is always `None` regardless of whether a version's row
-/// actually carries inline bytes. This function fetches each leaf's own
+/// actually carries inline bytes. This function fetches each new or crossing leaf's
 /// content from one disk-backed
 /// [`content_tree::spool_series_inline_content`] scan, one leaf at a time,
 /// immediately before that leaf is streamed. This avoids both whole-series
@@ -889,7 +912,9 @@ async fn repack_file_series(
     series: &DiscoveredSeries,
     ordered: &[content_tree::SeriesVersionData],
     inline_content: &mut content_tree::SeriesInlineContentSpool,
-) -> Result<(PackIndex, StreamOutcome), StewardError> {
+    work: &mut PackKindWork,
+    retained: Option<&prefix::FilePrefix>,
+) -> Result<PackIndex, StewardError> {
     let node_id = series.file_id.node_id().to_string();
     let leaf_versions: Vec<&content_tree::SeriesVersionData> = ordered
         .iter()
@@ -898,12 +923,11 @@ async fn repack_file_series(
 
     let mut whole_series_leaf_hashes = Vec::with_capacity(leaf_versions.len());
     let mut leaf_descriptors = Vec::with_capacity(leaf_versions.len());
-    let mut object_spans: Vec<PackObjectSpan> = Vec::new();
-    let mut objects_written = 0usize;
-    let mut bytes_written = 0u64;
+    let mut object_spans = retained.map_or_else(Vec::new, |p| p.spans.clone());
+    let skipped = retained.map_or(0, |p| p.whole_leaves);
     let cap = usize::try_from(FILE_PACK_MAX_BYTES_PER_OBJECT).unwrap_or(usize::MAX);
-    let mut accumulator = FileObjectAccumulator::new(cap);
-    for v in &leaf_versions {
+    let mut accumulator = FileObjectAccumulator::new(cap, retained);
+    for (i, v) in leaf_versions.iter().enumerate() {
         let expected_leaf_hash = v.logical_leaf_hash.expect("filtered for Some above");
         let logical_count = v.logical_count.ok_or_else(|| {
             StewardError::Content(
@@ -915,25 +939,33 @@ async fn repack_file_series(
             StewardError::Content("series version logical_count is negative".to_string())
         })?;
         let attrs = content_tree::canonical_leaf_attributes(v)?;
+        let descriptor = PackLeafDescriptor::new_with_leaf_hash(
+            expected_leaf_hash,
+            logical_count,
+            v.meta.min_event_time,
+            v.meta.max_event_time,
+            attrs,
+        )
+        .map_err(StewardError::Content)?;
+        if i < skipped {
+            whole_series_leaf_hashes.push(expected_leaf_hash);
+            leaf_descriptors.push(descriptor);
+            continue;
+        }
         let mut hasher = sync_store::content::IncrementalFileLeafHasher::new(
             logical_count,
             v.meta.min_event_time,
             v.meta.max_event_time,
-            attrs.as_deref(),
+            descriptor.logical_attributes(),
         )
         .map_err(StewardError::Content)?;
 
         match inline_content.take(pond_id, &node_id, v.version).await? {
             Some(bytes) => {
                 hasher.write(&bytes).map_err(StewardError::Content)?;
+                work.leaf_input_bytes += bytes.len() as u64;
                 accumulator
-                    .feed(
-                        pond_root,
-                        &bytes,
-                        &mut object_spans,
-                        &mut objects_written,
-                        &mut bytes_written,
-                    )
+                    .feed(pond_root, &bytes, &mut object_spans, work)
                     .await?;
             }
             None => {
@@ -953,15 +985,11 @@ async fn repack_file_series(
                     if n == 0 {
                         break;
                     }
+                    work.external_bytes += n as u64;
                     hasher.write(&buf[..n]).map_err(StewardError::Content)?;
+                    work.leaf_input_bytes += n as u64;
                     accumulator
-                        .feed(
-                            pond_root,
-                            &buf[..n],
-                            &mut object_spans,
-                            &mut objects_written,
-                            &mut bytes_written,
-                        )
+                        .feed(pond_root, &buf[..n], &mut object_spans, work)
                         .await?;
                 }
             }
@@ -976,26 +1004,19 @@ async fn repack_file_series(
             )));
         }
 
-        let descriptor = PackLeafDescriptor::new_with_leaf_hash(
-            recomputed,
-            logical_count,
-            v.meta.min_event_time,
-            v.meta.max_event_time,
-            attrs,
-        )
-        .map_err(StewardError::Content)?;
         whole_series_leaf_hashes.push(recomputed);
         leaf_descriptors.push(descriptor);
     }
 
     accumulator
-        .finish(
-            pond_root,
-            &mut object_spans,
-            &mut objects_written,
-            &mut bytes_written,
-        )
+        .flush(pond_root, &mut object_spans, work)
         .await?;
+    if accumulator.skip != 0 || accumulator.total_bytes != series.manifest.logical_count() {
+        return Err(StewardError::Content(format!(
+            "file pack byte count disagrees with series {}",
+            series.series_hash
+        )));
+    }
 
     // The unconditional sum of every actually-flushed physical object's
     // real byte length -- including any object that was already present
@@ -1006,24 +1027,13 @@ async fn repack_file_series(
     // output, not derived from input sizes, so it stays correct even if
     // that ever changes.
     let physical_byte_count = accumulator.total_bytes;
-    let final_physical_objects = object_spans.len();
-
-    let index = finish_pack_index(
+    finish_pack_index(
         series,
         whole_series_leaf_hashes,
         object_spans,
         leaf_descriptors,
         physical_byte_count,
-    )?;
-
-    Ok((
-        index,
-        StreamOutcome {
-            objects_written,
-            bytes_written,
-            final_physical_objects,
-        },
-    ))
+    )
 }
 
 /// Encode `pending`'s accumulated rows into one bounded physical Parquet
@@ -1035,8 +1045,7 @@ async fn flush_table_object(
     object_spans: &mut Vec<PackObjectSpan>,
     pending_rows: u64,
     logical_cursor: u64,
-    objects_written: &mut usize,
-    bytes_written: &mut u64,
+    work: &mut PackKindWork,
     physical_byte_count: &mut u64,
 ) -> Result<(), StewardError> {
     if pending.is_empty() {
@@ -1046,7 +1055,7 @@ async fn flush_table_object(
         .map_err(StewardError::Content)?;
     pending.clear();
     let len = bytes.len() as u64;
-    let (hash, wrote) = pack_store::write_pack_object(pond_root, &bytes).await?;
+    let hash = work.write_object(pond_root, &bytes).await?;
     let logical_start = logical_cursor
         .checked_sub(pending_rows)
         .ok_or_else(|| StewardError::Content("table pack logical span underflow".to_string()))?;
@@ -1069,10 +1078,6 @@ async fn flush_table_object(
     // `physical_byte_count` (requirement 1); a table repack re-encodes
     // Parquet, so the two can differ.
     *physical_byte_count = physical_end;
-    if wrote {
-        *objects_written += 1;
-        *bytes_written += len;
-    }
     Ok(())
 }
 
@@ -1116,7 +1121,8 @@ async fn repack_table_series(
     series: &DiscoveredSeries,
     ordered: &[content_tree::SeriesVersionData],
     inline_content: &mut content_tree::SeriesInlineContentSpool,
-) -> Result<(PackIndex, StreamOutcome), StewardError> {
+    work: &mut PackKindWork,
+) -> Result<PackIndex, StewardError> {
     let node_id = series.file_id.node_id().to_string();
     let leaf_versions: Vec<&content_tree::SeriesVersionData> = ordered
         .iter()
@@ -1127,9 +1133,6 @@ async fn repack_table_series(
     let mut leaf_descriptors = Vec::with_capacity(leaf_versions.len());
     let mut object_spans: Vec<PackObjectSpan> = Vec::new();
     let mut physical_byte_count: u64 = 0;
-    let mut objects_written = 0usize;
-    let mut bytes_written = 0u64;
-
     let mut canonical_schema: Option<Arc<Schema>> = None;
     let mut current_schema_fingerprint: Option<ObjectHash> = None;
     let mut pending_batches: Vec<RecordBatch> = Vec::new();
@@ -1165,8 +1168,7 @@ async fn repack_table_series(
                     &mut object_spans,
                     pending_rows,
                     logical_cursor,
-                    &mut objects_written,
-                    &mut bytes_written,
+                    work,
                     &mut physical_byte_count,
                 )
                 .await?;
@@ -1178,17 +1180,22 @@ async fn repack_table_series(
         }
         let raw_bytes: Vec<u8> = match inline_content.take(pond_id, &node_id, v.version).await? {
             Some(bytes) => bytes,
-            None => ship
-                .data_persistence()
-                .read_large_file_bytes(&v.blob_hash.to_hex())
-                .await
-                .map_err(|e| {
-                    StewardError::Content(format!(
-                        "read externalized table leaf {}: {e}",
-                        v.blob_hash
-                    ))
-                })?,
+            None => {
+                let bytes = ship
+                    .data_persistence()
+                    .read_large_file_bytes(&v.blob_hash.to_hex())
+                    .await
+                    .map_err(|e| {
+                        StewardError::Content(format!(
+                            "read externalized table leaf {}: {e}",
+                            v.blob_hash
+                        ))
+                    })?;
+                work.external_bytes += bytes.len() as u64;
+                bytes
+            }
         };
+        work.leaf_input_bytes += raw_bytes.len() as u64;
         let (decoded_schema, decoded_batches) = content_pull::decode_table_object(
             bytes::Bytes::from(raw_bytes),
             leaf_schema_fingerprint,
@@ -1296,8 +1303,7 @@ async fn repack_table_series(
                         &mut object_spans,
                         pending_rows,
                         logical_cursor,
-                        &mut objects_written,
-                        &mut bytes_written,
+                        work,
                         &mut physical_byte_count,
                     )
                     .await?;
@@ -1321,30 +1327,18 @@ async fn repack_table_series(
         &mut object_spans,
         pending_rows,
         logical_cursor,
-        &mut objects_written,
-        &mut bytes_written,
+        work,
         &mut physical_byte_count,
     )
     .await?;
 
-    let final_physical_objects = object_spans.len();
-
-    let index = finish_pack_index(
+    finish_pack_index(
         series,
         whole_series_leaf_hashes,
         object_spans,
         leaf_descriptors,
         physical_byte_count,
-    )?;
-
-    Ok((
-        index,
-        StreamOutcome {
-            objects_written,
-            bytes_written,
-            final_physical_objects,
-        },
-    ))
+    )
 }
 
 /// Assemble and self-verify a full-range `[0, leaf_count)` [`PackIndex`]
@@ -1416,9 +1410,8 @@ fn finish_pack_index(
 /// strictly before the index that names them is published here --
 /// satisfies the "objects-first, index-last" atomicity requirement.
 ///
-/// `ordered` is this one series' *metadata-only* live rows. Each leaf's own
-/// content is read from the run's shared disk-backed spool, one leaf at a
-/// time, during the streaming repack itself.
+/// `ordered` is this series' metadata-only live rows. Only source leaves
+/// needed for the chosen layout are requested from the shared spool.
 ///
 /// For a `TablePhysicalSeries`, also writes a [`pack_store::TableLayoutMarker`]
 /// sidecar naming this build's exact deterministic layout constants, so a
@@ -1440,13 +1433,34 @@ async fn repack_series(
     series: &DiscoveredSeries,
     ordered: &[content_tree::SeriesVersionData],
     inline_content: &mut content_tree::SeriesInlineContentSpool,
+    work: &mut PackKindWork,
+    mode: PackMode,
 ) -> Result<RepackOutcome, StewardError> {
-    let (index, outcome) = match series.entry_type {
+    let index = match series.entry_type {
         EntryType::FilePhysicalSeries => {
-            repack_file_series(ship, pond_root, pond_id, series, ordered, inline_content).await?
+            repack_file_series(
+                ship,
+                pond_root,
+                pond_id,
+                series,
+                ordered,
+                inline_content,
+                work,
+                series.retained(mode),
+            )
+            .await?
         }
         EntryType::TablePhysicalSeries => {
-            repack_table_series(ship, pond_root, pond_id, series, ordered, inline_content).await?
+            repack_table_series(
+                ship,
+                pond_root,
+                pond_id,
+                series,
+                ordered,
+                inline_content,
+                work,
+            )
+            .await?
         }
         other => {
             return Err(StewardError::Content(format!(
@@ -1454,6 +1468,12 @@ async fn repack_series(
             )));
         }
     };
+    if !index.object_spans().starts_with(&series.prefix.spans) {
+        return Err(StewardError::Content(format!(
+            "file series {}: previous pack prefix disagrees with full rebuild",
+            series.series_hash
+        )));
+    }
     let pack_hash = pack_store::publish_pack_index(pond_root, series.series_hash, &index).await?;
 
     if series.entry_type == EntryType::TablePhysicalSeries {
@@ -1471,9 +1491,7 @@ async fn repack_series(
     }
 
     Ok(RepackOutcome {
-        objects_written: outcome.objects_written,
-        bytes_written: outcome.bytes_written,
-        final_physical_objects: outcome.final_physical_objects,
+        final_physical_objects: index.object_spans().len(),
         pack_hash,
     })
 }
@@ -1536,6 +1554,7 @@ async fn repack_series(
 pub(crate) async fn run_pack_maintenance(
     ship: &mut crate::Ship,
     threshold: usize,
+    mode: PackMode,
     meta: &tlogfs::PondUserMetadata,
 ) -> Result<PackMaintenanceReport, StewardError> {
     let control_dir = crate::get_control_path(ship.pond_path());
@@ -1543,20 +1562,43 @@ pub(crate) async fn run_pack_maintenance(
     txn_meta.pond_id = ship.control_table().pond_id_uuid().to_string();
     let _write_lock = crate::write_lock::WriteLockGuard::try_acquire(&control_dir, &txn_meta)?;
 
+    let mut report = PackMaintenanceReport::default();
     let phase = PhaseTimer::start("pack", "discover");
-    let survey = survey_all_v2_series(ship, Some(threshold)).await?;
-    let discovered = classify_discovery(&survey, threshold);
+    let survey = survey_all_v2_series(ship, Some(threshold), &mut report.work).await?;
+    let mut discovered = classify_discovery(&survey, threshold);
     let pond_root = ship.pond_path().to_path_buf();
     let table = ship.data_persistence().table().clone();
     let pond_id = ship.data_persistence().pond_id().to_string();
 
-    let mut report = PackMaintenanceReport::default();
     // The one pack advertisement worth retaining for each series touched
     // this run, whether freshly repacked or already bounded -- fed to
     // `retain_selected_pack_only` below, after pruning.
     let mut selected_packs: Vec<(ObjectHash, ObjectHash)> = Vec::new();
-    let mut requested_content = Vec::new();
+    let mut requested_content = HashMap::new();
 
+    let mut selected = 0;
+    for entry in &discovered {
+        if let Discovery::NeedsRepack(series) = entry {
+            selected += 1;
+            let work = report.work.for_kind(series.manifest.payload_kind());
+            if series.existing_pack_hash.is_some() {
+                work.relayout += 1;
+            } else {
+                work.no_cover += 1;
+            }
+        }
+    }
+    report
+        .work
+        .finish_discovery(phase, survey.len(), discovered.len(), selected);
+
+    let phase_lookup = PhaseTimer::start("pack", "prefix");
+    report.work.file_prefix.incremental = mode == PackMode::IncrementalFiles;
+    prefix::plan(ship, &mut discovered, &mut report.work.file_prefix).await?;
+    report.work.file_prefix.finish(phase_lookup);
+
+    let phase = PhaseTimer::start("pack", "spool");
+    let mut suffixes = HashSet::new();
     for entry in &discovered {
         let Discovery::NeedsRepack(series) = entry else {
             continue;
@@ -1567,32 +1609,38 @@ pub(crate) async fn run_pack_maintenance(
                 "pack maintenance did not retain metadata for candidate node {node_id}"
             ))
         })?;
+        let skipped = series.retained(mode).map_or(0, |p| p.whole_leaves);
+        if skipped > 0 {
+            let _ = suffixes.insert(node_id.clone());
+        }
         let versions = ordered
             .iter()
             .filter(|version| version.logical_leaf_hash.is_some())
+            .skip(skipped)
             .map(|version| version.version)
             .collect();
-        requested_content.push((node_id.clone(), versions));
+        let kind = series.manifest.payload_kind();
+        if requested_content
+            .insert(node_id.clone(), (kind, versions))
+            .is_some()
+        {
+            return Err(StewardError::Content(format!(
+                "pack maintenance selected node {node_id} more than once"
+            )));
+        }
     }
-    phase.finish(format_args!(
-        "surveyed={} candidates={} selected={}",
-        survey.len(),
-        discovered.len(),
-        requested_content.len()
-    ));
-    let phase = PhaseTimer::start("pack", "spool");
     let mut inline_content = content_tree::spool_series_inline_content(
-        table.clone(),
+        table,
         &pond_root,
         &pond_id,
         &requested_content,
+        &suffixes,
+        &mut report.work,
     )
     .await?;
+    drop(requested_content);
     report.content_delta_scans = inline_content.delta_scans();
-    phase.finish(format_args!(
-        "delta_scans={} inline_bytes={}",
-        report.content_delta_scans, inline_content.bytes_spooled
-    ));
+    report.work.finish_spool(phase, report.content_delta_scans);
 
     let phase = PhaseTimer::start("pack", "repack");
     for entry in discovered {
@@ -1625,11 +1673,11 @@ pub(crate) async fn run_pack_maintenance(
                     series,
                     ordered,
                     &mut inline_content,
+                    report.work.for_kind(series.manifest.payload_kind()),
+                    mode,
                 )
                 .await?;
                 report.series_repacked += 1;
-                report.pack_objects_written += outcome.objects_written;
-                report.pack_bytes_written += outcome.bytes_written;
                 selected_packs.push((series.series_hash, outcome.pack_hash));
                 let mut candidate = candidate_from_series(series, PackCandidateOutcome::Repacked);
                 candidate.proposed_physical_objects = outcome.final_physical_objects;
@@ -1638,10 +1686,7 @@ pub(crate) async fn run_pack_maintenance(
         }
     }
 
-    phase.finish(format_args!(
-        "series={} objects_written={} bytes_written={}",
-        report.series_repacked, report.pack_objects_written, report.pack_bytes_written
-    ));
+    report.work.finish_repack(phase, report.series_repacked);
     let phase = PhaseTimer::start("pack", "gc");
     // Requirement 2: prune every `series=<hash>` directory whose hash is
     // not among any series currently live pond-wide (independent of this

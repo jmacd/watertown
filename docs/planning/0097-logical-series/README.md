@@ -10,7 +10,7 @@
 |---|---|---|
 | [logical-series-identity-design.md](logical-series-identity-design.md) | [2026-08-16 · `cfb79fa0`](https://github.com/jmacd/watertown/blob/cfb79fa01302fcac85eadaaca3c5de742557072c/docs/logical-series-identity-design.md) | [jmacd/watertown#145][pr145] on 2026-08-16 |
 
-Related: [0084 Incremental content trees and unified storage](../0084-incremental-content-tree/README.md) · [0100 Low-cost publication and recovery](../0100-low-cost-publication/README.md)
+Related: [0084 Incremental content trees and unified storage](../0084-incremental-content-tree/README.md) · [0100 Low-cost publication and recovery](../0100-low-cost-publication/README.md) · [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
 
 Previous: [0096 Named storage profiles](../0096-storage-profiles/README.md) · [Planning history](../README.md#cost-recovery-and-operations) · Next: [0098 Portable recovery capsules](../0098-recovery-capsules/README.md)
 

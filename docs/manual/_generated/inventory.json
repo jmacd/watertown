@@ -2629,7 +2629,7 @@
       "path": "freeze/status"
     },
     "cli:fsck": {
-      "about": "Filesystem-check: verify content checksums and Merkle trees, and print a single root checksum that exhaustively fingerprints every row in the pond (across all pond_ids).  Two replicas are identical iff their root checksums match",
+      "about": "Check local structure, source content, series leaves and maintained pack objects. Print the logical root checksum across all pond IDs",
       "aliases": [],
       "arguments": [
         {
@@ -3398,6 +3398,23 @@
           "id": "hostmount",
           "long": "hostmount",
           "num_args": "1",
+          "positional": null,
+          "required": false,
+          "short": null,
+          "values": []
+        },
+        {
+          "action": "SetTrue",
+          "aliases": [],
+          "conflicts": [],
+          "defaults": [
+            "false"
+          ],
+          "global": false,
+          "help": "With --collapse-versions N, reuse complete file pack prefixes. Run full `pond fsck` separately to check retained bytes",
+          "id": "incremental_packs",
+          "long": "incremental-packs",
+          "num_args": "0",
           "positional": null,
           "required": false,
           "short": null,

@@ -5,11 +5,13 @@
 //! Read live series metadata for pack maintenance; spool selected inline payloads in a separate pass.
 
 use super::{SeriesVersionData, repeated_live_version, series_version_data};
-use crate::StewardError;
+use crate::{PackWork, StewardError};
 use datafusion::execution::context::SessionContext;
 use futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
+use std::time::{Duration, Instant};
+use sync_store::content::PayloadKind;
 use tlogfs::schema::{CollapseRange, live_series_versions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -25,7 +27,6 @@ pub(crate) struct SeriesInlineContentSpool {
     file: tokio::fs::File,
     entries: HashMap<(String, i64), Option<(u64, u64)>>,
     delta_scans: usize,
-    pub(crate) bytes_spooled: u64,
 }
 
 impl SeriesInlineContentSpool {
@@ -75,6 +76,39 @@ struct InlineContentRow {
     content: Option<Vec<u8>>,
 }
 
+// A different series may still need every version. Keep its broad version
+// predicate from pulling a retained file prefix back into the shared stream.
+fn suffix_filter(
+    requested: &HashMap<String, (PayloadKind, HashSet<i64>)>,
+    suffixes: &HashSet<String>,
+) -> String {
+    if suffixes.is_empty() {
+        return String::new();
+    }
+    let mut filter = String::from(" AND CASE node_id");
+    for node in suffixes {
+        let versions = &requested[node].1;
+        let ordered: BTreeSet<_> = versions.iter().copied().collect();
+        let clause = match (ordered.first(), ordered.last()) {
+            (Some(lo), Some(hi)) if hi.abs_diff(*lo) == ordered.len() as u64 - 1 => {
+                format!("version BETWEEN {lo} AND {hi}")
+            }
+            (Some(_), Some(_)) => {
+                let list = ordered
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("version IN ({list})")
+            }
+            _ => "false".to_string(),
+        };
+        filter.push_str(&format!(" WHEN '{node}' THEN {clause}"));
+    }
+    filter.push_str(" ELSE true END");
+    filter
+}
+
 /// Scan all series selected for one maintenance run once and spool their
 /// requested inline payloads to disk.
 ///
@@ -97,50 +131,48 @@ pub(crate) async fn spool_series_inline_content(
     table: deltalake::DeltaTable,
     spool_directory: &std::path::Path,
     pond_id: &str,
-    requested_series: &[(String, Vec<i64>)],
+    requested: &HashMap<String, (PayloadKind, HashSet<i64>)>,
+    suffixes: &HashSet<String>,
+    work: &mut PackWork,
 ) -> Result<SeriesInlineContentSpool, StewardError> {
     let file = tempfile::tempfile_in(spool_directory)?;
-    let requested = requested_series
-        .iter()
-        .flat_map(|(node_id, versions)| {
-            versions
-                .iter()
-                .map(move |version| (node_id.clone(), *version))
-        })
-        .collect::<HashSet<_>>();
+    let mut requested_count = 0;
+    for (kind, versions) in requested.values() {
+        requested_count += versions.len();
+        work.for_kind(*kind).requested_versions += versions.len();
+    }
     let mut spool = SeriesInlineContentSpool {
         file: tokio::fs::File::from_std(file),
-        entries: HashMap::with_capacity(requested.len()),
+        entries: HashMap::with_capacity(requested_count),
         delta_scans: 0,
-        bytes_spooled: 0,
     };
-    if requested.is_empty() {
+    if requested_count == 0 {
         return Ok(spool);
     }
 
-    let node_ids = requested_series
-        .iter()
-        .map(|(node_id, _)| format!("'{node_id}'"))
+    let trace = log::log_enabled!(target: "pond::maintain_phases", log::Level::Debug);
+    let start = || trace.then(Instant::now);
+    let setup = start();
+    let node_ids = requested
+        .keys()
+        .map(|node_id| format!("'{node_id}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let versions = requested
-        .iter()
-        .map(|(_, version)| *version)
-        .collect::<BTreeSet<_>>()
+        .values()
+        .flat_map(|(_, versions)| versions.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let min_version = *versions
+        .first()
+        .expect("nonempty request has a minimum version");
+    let max_version = *versions
+        .last()
+        .expect("nonempty request has a maximum version");
+    let versions = versions
         .into_iter()
         .map(|version| version.to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let min_version = requested
-        .iter()
-        .map(|(_, version)| *version)
-        .min()
-        .expect("nonempty request has a minimum version");
-    let max_version = requested
-        .iter()
-        .map(|(_, version)| *version)
-        .max()
-        .expect("nonempty request has a maximum version");
     let ctx = utilities::query_session::pond_session_with_batch_size(1)?;
     let provider = table
         .table_provider()
@@ -149,11 +181,12 @@ pub(crate) async fn spool_series_inline_content(
     let _previous = ctx
         .register_table("series_live", provider)
         .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
+    let filter = suffix_filter(requested, suffixes);
     let sql = format!(
         "SELECT node_id, version, content FROM series_live \
          WHERE pond_id = '{pond_id}' AND node_id IN ({node_ids}) \
          AND version BETWEEN {min_version} AND {max_version} \
-         AND version IN ({versions})",
+         AND version IN ({versions}){filter}",
     );
     let mut stream = ctx
         .sql(&sql)
@@ -164,16 +197,42 @@ pub(crate) async fn spool_series_inline_content(
         .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
     spool.delta_scans = 1;
 
+    let setup = setup.map(|t| t.elapsed()).unwrap_or_default();
+    let mut wait = Duration::ZERO;
+    let mut decode = Duration::ZERO;
+    let mut write = Duration::ZERO;
+    let mut batches = 0usize;
     let mut offset = 0u64;
-    while let Some(batch) = stream.next().await {
+    loop {
+        let poll = start();
+        let batch = stream.next().await;
+        if let Some(t) = poll {
+            wait += t.elapsed();
+        }
+        let Some(batch) = batch else { break };
         let batch = batch.map_err(|e| StewardError::DeltaLake(e.to_string()))?;
+        batches += 1;
+        let parse = start();
         let rows: Vec<InlineContentRow> = serde_arrow::from_record_batch(&batch)
             .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
+        if let Some(t) = parse {
+            decode += t.elapsed();
+        }
         for row in rows {
-            let key = (row.node_id.clone(), row.version);
-            if !requested.contains(&key) {
+            let (kind, versions) = requested.get(&row.node_id).ok_or_else(|| {
+                StewardError::DeltaLake(format!(
+                    "pond {pond_id}: inline-content scan returned unexpected node {}",
+                    row.node_id
+                ))
+            })?;
+            // Count the SQL cross product before discarding unrequested pairs.
+            let counts = work.for_kind(*kind);
+            counts.delta_rows += 1;
+            counts.delta_bytes += row.content.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            if !versions.contains(&row.version) {
                 continue;
             }
+            let key = (row.node_id.clone(), row.version);
             let entry = match row.content {
                 Some(bytes) => {
                     let length = u64::try_from(bytes.len()).map_err(|_| {
@@ -182,13 +241,18 @@ pub(crate) async fn spool_series_inline_content(
                             row.node_id, row.version
                         ))
                     })?;
+                    let io = start();
                     spool.file.write_all(&bytes).await?;
+                    if let Some(t) = io {
+                        write += t.elapsed();
+                    }
                     let entry = Some((offset, length));
                     offset = offset.checked_add(length).ok_or_else(|| {
                         StewardError::Content(format!(
                             "pond {pond_id}: inline-content spool length overflow"
                         ))
                     })?;
+                    counts.spooled_bytes += length;
                     entry
                 }
                 None => None,
@@ -203,10 +267,11 @@ pub(crate) async fn spool_series_inline_content(
         }
     }
 
-    if spool.entries.len() != requested.len() {
+    if spool.entries.len() != requested_count {
         let missing = requested
             .iter()
-            .filter(|key| !spool.entries.contains_key(*key))
+            .flat_map(|(node, (_, versions))| versions.iter().map(move |v| (node.clone(), *v)))
+            .filter(|key| !spool.entries.contains_key(key))
             .map(|(node_id, version)| format!("{node_id}@{version}"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -214,8 +279,14 @@ pub(crate) async fn spool_series_inline_content(
             "pond {pond_id}: requested inline-content rows are missing for [{missing}]"
         )));
     }
+    let io = start();
     spool.file.flush().await?;
-    spool.bytes_spooled = offset;
+    if let Some(t) = io {
+        write += t.elapsed();
+        log::debug!(target: "pond::maintain_phases",
+            "Pack spool detail batches={batches} setup_ms={} stream_wait_ms={} decode_ms={} write_ms={}",
+            setup.as_millis(), wait.as_millis(), decode.as_millis(), write.as_millis());
+    }
     Ok(spool)
 }
 
