@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/init-sprintr.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -48,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - run: bash scripts/init-sprintr.sh
       
       - name: Free up disk space
         run: |
@@ -91,6 +93,9 @@ jobs:
       
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Check recorded partition stream lifecycle
+        run: cargo test --locked -p utilities --features sprintr recording_plan::tests
 
       - name: Validate typed documentation and build same-revision renderer
         run: |
@@ -196,6 +201,7 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/init-sprintr.sh
       
       - name: Set up Podman
         run: |
@@ -413,6 +419,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: bash scripts/init-sprintr.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable

@@ -23,6 +23,23 @@ use query_foundation::plans::combine::{CombineInput, combine_same_scope};
 use std::future::Future;
 use std::sync::Arc;
 
+fn observed_provider(
+    table: Arc<dyn datafusion::catalog::TableProvider>,
+    url: &Url,
+    files: &[tinyfs::NodePath],
+    bounds: tinyfs::SeriesReadBounds,
+) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+    Ok(utilities::recording::resolved_provider(
+        table,
+        url,
+        files
+            .iter()
+            .map(|f| (f.path.display().to_string(), f.id().to_string())),
+        bounds.event_time_lo,
+        bounds.version_gt,
+    )?)
+}
+
 /// Provider for creating DataFusion TableProviders from URL patterns
 ///
 /// Supports:
@@ -163,7 +180,12 @@ impl Provider {
             && scheme == "file"
             && matches!(url.entry_type(), Some("table") | Some("series"))
         {
-            return self.create_host_parquet_table_provider(&url).await;
+            return observed_provider(
+                self.create_host_parquet_table_provider(&url).await?,
+                &url,
+                &[],
+                bounds,
+            );
         }
 
         if crate::SchemeRegistry::is_builtin(scheme) {
@@ -173,7 +195,7 @@ impl Provider {
             // analogue of the host cast above and requires no ProviderContext.
             // See docs/planning/0057-hydrovu-archive/url-entry-type-casting.md.
             if matches!(url.entry_type(), Some("table") | Some("series"))
-                && let Some(provider) = self.try_cast_data_node_to_parquet(&url).await?
+                && let Some(provider) = self.try_cast_data_node_to_parquet(&url, bounds).await?
             {
                 return Ok(provider);
             }
@@ -290,6 +312,7 @@ impl Provider {
     async fn try_cast_data_node_to_parquet(
         &self,
         url: &Url,
+        bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
         use tinyfs::Lookup;
 
@@ -332,8 +355,12 @@ impl Provider {
             return Ok(None);
         }
 
-        let provider = read_pond_node_as_parquet(&node_path).await?;
-        Ok(Some(provider))
+        let provider = utilities::pond_file_trace_await!(
+            read_pond_node_as_parquet(&node_path),
+            node_path,
+            "open Parquet file"
+        )??;
+        observed_provider(provider, url, std::slice::from_ref(&node_path), bounds).map(Some)
     }
 
     /// Create TableProvider from builtin TinyFS file using QueryableFile trait
@@ -374,13 +401,20 @@ impl Provider {
             ))
         })?;
 
-        let table_provider = queryable_file
-            .as_table_provider_bounded(node_path.id(), provider_context, bounds)
-            .await
-            .map_err(|e| Error::InvalidUrl(format!("Failed to create table provider: {}", e)))?;
+        let table_provider = utilities::pond_file_trace_await!(
+            queryable_file.as_table_provider_bounded(node_path.id(), provider_context, bounds),
+            node_path,
+            "open table provider"
+        )?
+        .map_err(|e| Error::InvalidUrl(format!("Failed to create table provider: {}", e)))?;
 
         drop(file_guard);
-        Ok(table_provider)
+        observed_provider(
+            table_provider,
+            url,
+            std::slice::from_ref(&node_path),
+            bounds,
+        )
     }
 
     /// Expand pattern and invoke callback for each matched file
@@ -451,19 +485,21 @@ impl Provider {
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let root = self.root().await?;
+        let node = root.get_node_path(url.path()).await?;
         if bounds != tinyfs::SeriesReadBounds::NONE
-            && root.get_node_path(url.path()).await?.entry_type()
-                == tinyfs::EntryType::FilePhysicalSeries
+            && node.entry_type() == tinyfs::EntryType::FilePhysicalSeries
             && let Some(batch) = format_provider
                 .read_bounded_series(&root, url, &bounds, &self.format_state)
                 .await?
         {
-            return Ok(Arc::new(MemTable::try_new(
-                batch.schema(),
-                vec![vec![batch]],
-            )?));
+            return observed_provider(
+                Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?),
+                url,
+                std::slice::from_ref(&node),
+                bounds,
+            );
         }
-        let reader = crate::open_pond_url_bounded(&root, url, bounds).await?;
+        let reader = crate::open_pond_node_bounded(&root, &node, url, bounds).await?;
 
         // Stream data with format provider
         let (schema, mut stream) = format_provider.open_stream(reader, url).await?;
@@ -476,7 +512,7 @@ impl Provider {
 
         // Create MemTable
         let table = MemTable::try_new(schema, vec![batches])?;
-        Ok(Arc::new(table))
+        observed_provider(Arc::new(table), url, std::slice::from_ref(&node), bounds)
     }
 
     /// Create a cached table from a format URL.
@@ -495,15 +531,21 @@ impl Provider {
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
         let scheme = url.scheme();
-        let (node_id, versions) = self
-            .cache_url_contents(url, format_provider, cache_dir)
+        let (node, versions) = self
+            .cached_url_node(url, format_provider, cache_dir)
             .await?;
 
         // Bounds prune the query's selected versions, not the file's history.
-        crate::format_cache::listing_table_from_cache_bounded(
-            cache_dir, scheme, &node_id, &versions, &bounds, ctx,
+        let table = crate::format_cache::listing_table_from_cache_bounded(
+            cache_dir,
+            scheme,
+            &node.id().node_id(),
+            &versions,
+            &bounds,
+            ctx,
         )
-        .await
+        .await?;
+        observed_provider(table, url, std::slice::from_ref(&node), bounds)
     }
 
     /// A table union reads each matching target once, regardless of aliases.
@@ -551,15 +593,26 @@ impl Provider {
         format_provider: &dyn FormatProvider,
         cache_dir: &std::path::Path,
     ) -> Result<(tinyfs::NodeID, Vec<tinyfs::FileVersionInfo>)> {
-        let node_path = self.resolve_url_node(url).await?;
-        let mut records = self
-            .discover_node_contents(
-                &[(url.clone(), node_path)],
-                Some(format_provider),
-                Some(cache_dir),
-            )
+        let (node, versions) = self
+            .cached_url_node(url, format_provider, cache_dir)
             .await?;
-        Ok(records.remove(0))
+        Ok((node.id().node_id(), versions))
+    }
+
+    async fn cached_url_node(
+        &self,
+        url: &Url,
+        format_provider: &dyn FormatProvider,
+        cache_dir: &std::path::Path,
+    ) -> Result<(tinyfs::NodePath, Vec<tinyfs::FileVersionInfo>)> {
+        let source = [(url.clone(), self.resolve_url_node(url).await?)];
+        let mut records = utilities::pond_file_trace_await!(
+            self.discover_node_contents(&source, Some(format_provider), Some(cache_dir)),
+            source[0].1,
+            "resolve cached file versions"
+        )??;
+        let [(_, node)] = source;
+        Ok((node, records.remove(0).1))
     }
 
     /// The records a read of each source contributes from: every live record
@@ -926,7 +979,7 @@ impl Provider {
                 files.len(),
                 url,
             );
-            return set.table_provider(ctx).await;
+            return observed_provider(set.table_provider(ctx).await?, url, files, bounds);
         }
 
         // Without a format cache: individual providers + typed same-scope combine.
@@ -950,27 +1003,34 @@ impl Provider {
         }
 
         let inputs = table_providers
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(sequence, (path, table_provider))| {
                 Ok(CombineInput::new(
-                    path,
+                    path.as_str(),
                     u64::try_from(sequence).map_err(|_| {
                         Error::SessionContext(
                             "wildcard source count exceeds supported sequence range".to_owned(),
                         )
                     })?,
-                    ctx.read_table(table_provider)?,
+                    ctx.read_table(Arc::clone(table_provider))?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let combined = combine_same_scope(inputs, &OverlapPolicy::PreserveAll).await?;
-        Ok(Arc::new(ViewTable::new(
-            combined.logical_plan().clone(),
-            Some(format!(
-                "typed PreserveAll combine for wildcard source {url}"
+        let provider = observed_provider(
+            Arc::new(ViewTable::new(
+                combined.logical_plan().clone(),
+                Some(format!(
+                    "typed PreserveAll combine for wildcard source {url}"
+                )),
             )),
-        )))
+            url,
+            files,
+            bounds,
+        )?;
+        utilities::recording::provider_inputs(&provider, &table_providers)?;
+        Ok(provider)
     }
 
     /// Resolve a shared event-time axis without constructing source providers.
