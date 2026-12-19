@@ -7,6 +7,15 @@ doc_id: sitegen:configuration
 
 This page explains site-wide routes, content, exports, navigation, themes, feeds, reports, and subsites. For installation, a minimal configuration, and the complete generated schema, start with the [sitegen factory](../factories/sitegen.md).
 
+## Choose what reaches the browser
+
+For a small result, `matrix.source` lets Sitegen read a queryable table at
+build time and render [tables and signed bars](shortcodes.md#build-time-tables-and-charts).
+For interactive exploration, `exports` supplies [browser-readable Parquet](browser.md).
+In both cases, select the information visitors may see **before** rendering.
+The [pump cost example](../../guides/timeseries-site.md#electricity-cost-per-1000-gallons)
+combines two private inputs without giving the website either original file.
+
 ## Routes and content
 
 Static routes render one Markdown `page`. Template routes expand export

@@ -45,12 +45,66 @@ These are deployment patterns, not additional steps in the offline example.
   instruments by time to compare measurements at one site. [Pivot](../reference/factories/timeseries-pivot.md)
   by measurement to compare temperature across sites. Reduce the views the
   site needs, then match their paths in the export configuration.
+- **One system, different units.** A water meter and a journal both record
+  changes over time. [Combine gallons and dollars](#electricity-cost-per-1000-gallons)
+  to explain a change in operating cost.
 
 Sitegen reads the dynamic outputs during a build. There is no separate
 reduction update job. If a dedicated site pond consumes the measurements,
 [pull the imports](operations.md#backup-versus-import) before building.
 
+## Electricity cost per 1000 gallons
+
+Did the power bill rise because the system pumped more water, or did it
+cost more to pump the same amount? Consider these illustrative figures
+for one pump. This is a worked calculation, not part of the sensor fixture.
+
+| Month | Gallons pumped | Net power expense | Dollars per 1,000 gallons |
+|---|---:|---:|---:|
+| April | 30,000 | $90 | $3.00 |
+| May | 40,000 | $100 | $2.50 |
+
+The system spent $10 more in May, but each thousand gallons cost 50 cents
+less to pump. Neither series alone tells that story.
+
+1. **Measure volume.** The [CSV provider](../reference/formats/csv.md)
+   reads a cumulative meter register. If it showed 100,000 gallons at the
+   start of April and 130,000 at the start of May, April's volume was
+   30,000 gallons. Subtract the readings; don't sum them. Check for meter
+   resets and missing boundary readings first.
+2. **Measure expense.** The [hledger provider](../reference/formats/hledger.md)
+   reads signed postings. Suppose the pump's electricity expense account
+   has a $96 debit and a $6 credit in April. Sum those postings in the same
+   currency to get $90. Don't add the bank or payable side of the entries.
+   Use the expense recognition period, not the date the check cleared.
+3. **Join the totals.** In a [SQL-derived table](../reference/factories/sql-derived-table.md),
+   reduce each input to one row per pump and month *before* joining.
+   Joining raw readings to raw postings repeats each expense for every
+   reading. Compute `1000 * expense / NULLIF(gallons, 0)` using decimal
+   arithmetic. Keep missing or zero-volume results unavailable. For several
+   months, divide the combined expense by the combined volume in thousands,
+   rather than averaging the monthly rates.
+4. **Publish the result.** Check the monthly totals against the meter and
+   the books. Give a separate Sitegen build only the approved periods and
+   measures. Use a [build-time table or chart](../reference/sitegen/shortcodes.md#build-time-tables-and-charts)
+   for a small report. If you instead export Parquet for an interactive
+   chart, visitors can read every exported column, not just the plotted ones.
+
+The useful distinction is **flow versus balance**, not telemetry versus
+finance. Gallons pumped and expenses are flows over an interval. A meter
+register and a balance sheet describe a position at a cutoff. Summing
+this month's postings alone gives the change, not the closing balance.
+
+A corrected reading and a backdated expense can both change April's rate
+after May has closed. Recompute affected periods from the corrected inputs
+and review the result before replacing a published report. An append-only
+job that reads just the newest dates would miss both corrections.
+
 ## Preview with local data
+
+For a report on local files, a [host-mode build](blog.md) can use a
+directory containing just the approved data and site sources. A local
+preview does not require another copy of the source pond.
 
 For a self-contained site, restore its published backup into a fresh preview
 directory. For a composite site, initialize a separate consumer with

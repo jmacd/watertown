@@ -3,42 +3,18 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/jmacd/watertown/badge)](https://scorecard.dev/viewer/?uri=github.com/jmacd/watertown)
 [![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
 
-Watertown is a file machine.<br>
-Watertown is a timeseries database.<br>
-Watertown is a site generator.<br>
-Watertown is a telemetry system.<br>
+Watertown is an **all-in-one file processing tool** for people who build
+and run their own systems. Use one command-line program, `pond`, to collect
+files, query them with SQL, run your own programs, and publish reports and
+websites.
 
-Watertown is local-first.<br>
-Watertown is transactional.<br>
-Watertown is replicated.<br>
-Watertown is small.<br>
+Start with files on your computer. When a one-off task becomes a routine,
+give it a path in a **pond**. A pond is a transactional filesystem where a
+path can name a stored file or a computation. A report can read the result
+of a query the same way it reads a file, without a script to keep an
+intermediate copy up to date.
 
-## What is Watertown?
-
-Watertown is a file system tool to help organize process files and
-file-based processes. Watertown lets you place your CSV, Parquet, and
-JSON files into application-specific paths, then pattern-match and
-query them using pre-built file factories or ad-hoc SQL statements.
-
-Watertown is built in Rust, using Apache DataFusion embedded query
-engine and DeltaLake transaction system. Watertown reads and writes
-local storage, cloud storage, git repositories, REST APIs, and more.
-
-Watertown's abstract file system has first-class support for tabular,
-time-series, and multi-version file data. File and directory factory
-instances can be registered to create dynamic, derivative file
-content. Watertown includes built-in factories for combining, joining,
-and reducing timeseries.
-
-Watertown is useful for data collection, analysis, and monitoring in
-small industrial settings.
-
-## Start with a reproducible example
-
-The [development manual](https://jmacd.github.io/watertown/) documents the
-current interfaces and their verification limits. It is not a stable-release
-compatibility promise; original data sources should remain independently
-recoverable.
+## Try it on a CSV file
 
 Build from a checkout with the Rust toolchain, then run the complete
 [CSV example](testsuite/examples/csv-query/run.sh):
@@ -49,14 +25,39 @@ export PATH="$PWD/target/debug:$PATH"
 bash testsuite/examples/csv-query/run.sh
 ```
 
-No pond, service, or credential is needed. The shared input has three rows,
-temperature total `75`, and mean humidity `45`; numbered test `057` asserts
-these results and the delimiter example. The script creates a fresh workspace
-and prints its output path; the README does not maintain a second quickstart.
+The script queries three readings, prints the two with temperatures at or
+above 25, and calculates the mean humidity (`45`). It writes the results to
+a fresh directory and prints its path. No pond, server, or credentials are
+needed.
+
 See [build/package instructions](docs/README.md#obtaining-a-compatible-binary)
 and [releases](https://github.com/jmacd/watertown/releases).
 
+## What can you build?
+
+- **A benchmark report.** Read CSV results from successive builds, compare
+  timings by revision, and chart the changes.
+- **A field notebook.** Combine instrument logs with observations in Markdown
+  and publish a page for each station.
+- **A cost analysis.** Join meter readings with accounting entries to find
+  [what it costs to pump 1,000 gallons](docs/manual/guides/timeseries-site.md#electricity-cost-per-1000-gallons).
+
+In each case, a **format provider** reads files as typed rows. A **factory**
+defines a reusable operation at a path, such as a SQL query that runs when
+you read its result. **Sitegen** turns selected results and Markdown into a
+static site. On Linux, the [exec factory](crates/exec-factory/src/factory/documentation.md)
+can run an existing program in a sandbox and commit its declared outputs
+together.
+
+Watertown is written in Rust and uses Apache DataFusion for SQL and Delta
+Lake for transactional storage. The [architecture guide](docs/manual/guides/architecture.md#before-extending-the-platform)
+explains how to compose these tools and where to extend them.
+
 ## Guides and reference
+
+The [development manual](https://jmacd.github.io/watertown/) describes the
+current interfaces and their verification limits, not a stable-release
+compatibility promise. Keep original data independently recoverable.
 
 | Task | Tested entry point / reference |
 |---|---|
@@ -73,8 +74,9 @@ and production-image GitHub Pages publishing.
 
 ## Who is building Watertown?
 
-Watertown is built by the [Caspar Water System](https://casparwater.us)
-for small water systems everywhere.
+Watertown grew out of the work of running the [Caspar Water System](https://casparwater.us).
+Its owner-operator is also the developer. The same person who needs to
+understand a change in water use builds the tools to investigate it.
 
 The author is [Joshua MacDonald](https://github.com/jmacd), an
 open-source lead and software engineer at Microsoft, working in
