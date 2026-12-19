@@ -8581,6 +8581,19 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "marker_tag": {
+          "default": null,
+          "description": "Permit a posting-free transaction only with this nonempty transaction tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "posting_dates": {
+          "default": false,
+          "description": "Use an explicit ISO `date:` posting tag as the row date.",
+          "type": "boolean"
         }
       },
       "title": "Options",

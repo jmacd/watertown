@@ -31,11 +31,19 @@ const SCALE: u32 = 18;
 #[cfg_attr(feature = "documentation", derive(schemars::JsonSchema))]
 pub(crate) struct Options {
     batch_size: usize,
+    /// Permit a posting-free transaction only with this nonempty transaction tag.
+    marker_tag: Option<String>,
+    /// Use an explicit ISO `date:` posting tag as the row date.
+    posting_dates: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { batch_size: 8192 }
+        Self {
+            batch_size: 8192,
+            marker_tag: None,
+            posting_dates: false,
+        }
     }
 }
 
@@ -81,8 +89,10 @@ impl FormatProvider for HledgerProvider {
         let rows = tokio::task::spawn_blocking(move || {
             // Constructing the upstream Chumsky parser can exhaust Tokio's
             // default worker stack, even on empty input in debug builds.
-            stacker::grow(16 * 1024 * 1024, || parse_journal(&text))
-                .map_err(|e| Error::Hledger(format!("{parse_source}: {e}")))
+            stacker::grow(16 * 1024 * 1024, || {
+                parse_journal(&text, options.marker_tag.as_deref(), options.posting_dates)
+            })
+            .map_err(|e| Error::Hledger(format!("{parse_source}: {e}")))
         })
         .await
         .map_err(|e| Error::Hledger(format!("{source}: journal parsing task failed: {e}")))??;
@@ -184,7 +194,11 @@ struct InspectedJournal {
     source_lines: Vec<usize>,
 }
 
-fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
+fn parse_journal(
+    text: &str,
+    marker_tag: Option<&str>,
+    posting_dates: bool,
+) -> Result<Vec<PostingRow>> {
     let inspected = inspect_source(text)?;
     let directives = hledger_parser::parse(&inspected.text).map_err(|errors| {
         Error::Hledger(
@@ -214,7 +228,7 @@ fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
         .accounts
         .into_iter()
         .map(|(name, comments)| {
-            parse_tags(&comments)
+            parse_tags(&comments, false)
                 .map(|tags| (name.clone(), tags))
                 .map_err(|e| Error::Hledger(format!("account '{name}': {e}")))
         })
@@ -235,6 +249,20 @@ fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
                         tx.postings.len()
                     )));
                 }
+                let transaction_tags = parse_tags(&source.comments, false).map_err(|e| {
+                    Error::Hledger(format!(
+                        "transaction {}, line {}: {e}",
+                        index + 1,
+                        source.line
+                    ))
+                })?;
+                if tx.postings.is_empty()
+                    && marker_tag
+                        .and_then(|key| transaction_tags.get(key))
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    continue;
+                }
                 let amounts = resolve_amounts(&tx).map_err(|e| {
                     Error::Hledger(format!(
                         "transaction {}, line {}: {e}",
@@ -244,13 +272,6 @@ fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
                 })?;
                 let date = i32::try_from(tx.date.signed_duration_since(epoch).num_days())
                     .map_err(|e| Error::Hledger(format!("date out of Arrow range: {e}")))?;
-                let transaction_tags = parse_tags(&source.comments).map_err(|e| {
-                    Error::Hledger(format!(
-                        "transaction {}, line {}: {e}",
-                        index + 1,
-                        source.line
-                    ))
-                })?;
                 let transaction_comment = join_comments(source.comments);
                 for ((posting, amount), comments) in
                     tx.postings.iter().zip(amounts).zip(source.posting_comments)
@@ -261,7 +282,7 @@ fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
                         if let Some(inherited) = account_tags.get(&account) {
                             merge_tags(&mut tags, inherited)?;
                         }
-                        merge_tags(&mut tags, &parse_tags(&comments)?)?;
+                        merge_tags(&mut tags, &parse_tags(&comments, posting_dates)?)?;
                         Ok::<_, Error>(tags)
                     })()
                     .map_err(|e| {
@@ -272,6 +293,19 @@ fn parse_journal(text: &str) -> Result<Vec<PostingRow>> {
                             account
                         ))
                     })?;
+                    let date = if let Some(value) = tags.get("date") {
+                        let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|e| {
+                            Error::Hledger(format!(
+                                "line {}: invalid posting date: {e}",
+                                source.line
+                            ))
+                        })?;
+                        i32::try_from(day.signed_duration_since(epoch).num_days()).map_err(|e| {
+                            Error::Hledger(format!("posting date out of Arrow range: {e}"))
+                        })?
+                    } else {
+                        date
+                    };
                     rows.push(PostingRow {
                         transaction_sequence: (index + 1) as u64,
                         date,
@@ -335,7 +369,7 @@ fn join_comments(comments: Vec<String>) -> Option<String> {
     }
 }
 
-fn parse_tags(comments: &[String]) -> Result<Tags> {
+fn parse_tags(comments: &[String], posting_dates: bool) -> Result<Tags> {
     let mut tags = Tags::new();
     for comment in comments {
         let mut rest = comment.as_str();
@@ -347,7 +381,7 @@ fn parse_tags(comments: &[String]) -> Result<Tags> {
                 rest = after_colon;
                 continue;
             }
-            if matches!(key, "date" | "date2") {
+            if key == "date2" || (key == "date" && !posting_dates) {
                 return unsupported("comment-based date overrides");
             }
             let (value, next) = after_colon.split_once(',').unwrap_or((after_colon, ""));

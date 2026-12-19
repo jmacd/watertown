@@ -335,6 +335,34 @@ async fn hledger_balanced_commodities_and_ambiguous_inference() -> provider::Res
 }
 
 #[tokio::test]
+async fn explicit_marker_and_posting_date_options() -> provider::Result<()> {
+    let text = "2026-01-31 Closure\n    ; closed: January\n\n2026-02-01 Service\n    A  $1  ; date: 2026-01-31\n    B\n";
+    assert!(read(text, "").await.is_err());
+    assert!(
+        read(text, "?marker_tag=other&posting_dates=true")
+            .await
+            .is_err()
+    );
+    assert!(read(text, "?marker_tag=closed").await.is_err());
+    let (_, batches) = read(text, "?marker_tag=closed&posting_dates=true").await?;
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 2);
+    let dates = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .unwrap();
+    assert_eq!(dates.value(0) + 1, dates.value(1));
+    let seq = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(seq.value(0), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn hledger_unsupported_accounting_features_fail_explicitly() {
     for (text, feature) in [
         ("include sibling.journal\n", "include"),
