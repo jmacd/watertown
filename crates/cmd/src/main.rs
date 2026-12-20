@@ -97,6 +97,7 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
         Commands::Maintain {
             compact,
             collapse_versions,
+            incremental_packs,
             prune,
             keep_txns,
             allow_no_remote,
@@ -106,6 +107,7 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
                 &ship_context,
                 compact,
                 collapse_versions,
+                incremental_packs,
                 prune,
                 keep_txns,
                 allow_no_remote,

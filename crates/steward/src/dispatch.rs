@@ -257,16 +257,25 @@ impl Steward {
         }
     }
 
-    /// Collapse multi-version `data:series` files whose live version count
-    /// exceeds `threshold` into a single merged version.
+    /// Repack eligible series without rewriting their logical versions.
     ///
     /// Returns a default (empty) report for Host stewards.
     pub async fn collapse_versions(
         &mut self,
         threshold: usize,
     ) -> Result<crate::CollapseReport, StewardError> {
+        self.collapse_versions_with_mode(threshold, crate::PackMode::Full)
+            .await
+    }
+
+    /// See [`Ship::collapse_versions_with_mode`].
+    pub async fn collapse_versions_with_mode(
+        &mut self,
+        threshold: usize,
+        mode: crate::PackMode,
+    ) -> Result<crate::CollapseReport, StewardError> {
         match self {
-            Steward::Pond(ship) => ship.collapse_versions(threshold).await,
+            Steward::Pond(ship) => ship.collapse_versions_with_mode(threshold, mode).await,
             Steward::Host(_) => Ok(crate::CollapseReport::default()),
         }
     }

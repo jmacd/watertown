@@ -503,7 +503,7 @@ Global options are documented in [Global options](global-options.md).
 pond fsck
 ```
 
-Filesystem-check: verify content checksums and Merkle trees, and print a single root checksum that exhaustively fingerprints every row in the pond (across all pond_ids).  Two replicas are identical iff their root checksums match
+Check local structure, source content, series leaves and maintained pack objects. Print the logical root checksum across all pond IDs
 
 | Argument / option | Accepted values | Required | Default | Description |
 |---|---|---|---|---|
@@ -618,6 +618,7 @@ Run Delta Lake maintenance (checkpoint, vacuum, optional compaction)
 | --compact | flag (no value) | no | false | Also compact small parquet files into larger ones |
 | --dry-run | flag (no value) | no | false | Report which local series packs would be rebuilt, without changing anything |
 | -h, --help | flag (no value) | no | not specified | Print help |
+| --incremental-packs | flag (no value) | no | false | With --collapse-versions N, reuse complete file pack prefixes. Run full pond fsck separately to check retained bytes |
 | --keep-txns | 1 value(s) | no | 1000 | With --prune: number of most-recent transactions to always retain |
 | --prune | flag (no value) | no | false | Also prune replicated control-table lifecycle history at or below a safe horizon, reclaimed by this same checkpoint + vacuum pass |
 

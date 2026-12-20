@@ -10,7 +10,7 @@ The long-lived workload predates this design summary: [`e147236e`][e147236e] and
 |---|---|---|
 | [selfmon-design.md](selfmon-design.md) | [2026-07-15 · `5abf80f2`](https://github.com/jmacd/watertown/blob/5abf80f2b4bae59058e46a2de8304c4d937f3fca/docs/selfmon-design.md) | [jmacd/watertown#114][pr114] on 2026-07-16 |
 
-Related: [0064 Collecting system journals](../0064-journal-ingest/README.md) · [0070 Delta history and the journal memory experiment](../0070-journal-memory/README.md) · [0099 Reusable sessions for multiple operations](../0099-session-reuse/README.md)
+Related: [0064 Collecting system journals](../0064-journal-ingest/README.md) · [0070 Delta history and the journal memory experiment](../0070-journal-memory/README.md) · [0099 Reusable sessions for multiple operations](../0099-session-reuse/README.md) · [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
 
 Previous: [0087 Selfmon Debian updates](../0087-selfmon-deb/README.md) · [Planning history](../README.md#the-remote-rewrite) · Next: [0089 Sealed runs and the hot window](../0089-sealed-rollups/README.md)
 

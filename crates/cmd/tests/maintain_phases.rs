@@ -78,7 +78,14 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
         assert!(ms.parse::<u128>().is_ok());
         work.to_owned()
     };
-    assert!(phase(&first, "pack", "discover").contains("selected=1"));
+    let discovery = phase(&first, "pack", "discover");
+    assert!(discovery.contains("selected=1 "));
+    assert!(discovery.contains("file_no_cover=1 file_relayout=0"));
+    let prefix = phase(&first, "pack", "prefix");
+    assert!(prefix.contains("commits=0 segments=0"));
+    assert!(prefix.contains("too_short=1 "));
+    assert!(prefix.contains("incremental=false"));
+    assert!(phase(&warm, "pack", "prefix").contains("too_short=0 "));
     for run in [&first, &warm] {
         let detail = run
             .lines()
@@ -86,10 +93,21 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
             .unwrap();
         assert!(detail.contains(" metadata_queries=2 "), "{detail}");
     }
-    assert!(phase(&first, "pack", "spool").contains("delta_scans=1 inline_bytes=8"));
-    assert!(phase(&first, "pack", "repack").contains("series=1 "));
-    assert!(phase(&warm, "pack", "spool").contains("delta_scans=0 inline_bytes=0"));
-    assert!(phase(&warm, "pack", "repack").contains("series=0 "));
+    let spool = phase(&first, "pack", "spool");
+    assert!(spool.contains("delta_scans=1 inline_bytes=8"));
+    assert!(
+        spool.contains("file_versions=2 file_delta_rows=2 file_delta_bytes=8 file_spooled_bytes=8")
+    );
+    assert!(first.contains("Pack spool detail batches="));
+    assert!(!warm.contains("Pack spool detail"));
+    let repack = phase(&first, "pack", "repack");
+    assert!(repack.contains("series=1 objects_written=1 bytes_written=8"));
+    assert!(repack.contains("file_external_bytes=0 file_hashed_bytes=8"));
+    assert!(repack.contains("table_external_bytes=0 table_decoded_bytes=0"));
+    assert!(phase(&warm, "pack", "spool").contains("delta_scans=0 inline_bytes=0 file_versions=0"));
+    let settled = phase(&warm, "pack", "repack");
+    assert!(settled.contains("series=0 objects_written=0 bytes_written=0"));
+    assert!(settled.contains("file_hashed_bytes=0 file_objects_reused=0"));
     for (scope, name) in [
         ("control", "prune"),
         ("data", "reclaim_index"),
@@ -114,4 +132,19 @@ fn maintenance_phases_distinguish_work_noops_and_refused_prune() {
     );
     assert!(!preview.contains("Maintain phase scope=pack"));
     assert!(!pond(&["maintain"], "info", true).contains("Maintain phase "));
+    let invalid = pond(&["maintain", "--incremental-packs"], trace, false);
+    assert!(invalid.contains("--incremental-packs requires --collapse-versions"));
+    assert!(!invalid.contains("Maintain phase "));
+    let incremental = pond(
+        &[
+            "maintain",
+            "--collapse-versions",
+            "1",
+            "--incremental-packs",
+        ],
+        trace,
+        true,
+    );
+    assert!(phase(&incremental, "pack", "prefix").contains("incremental=true"));
+    assert!(phase(&incremental, "pack", "spool").contains("delta_scans=0 inline_bytes=0"));
 }

@@ -35,14 +35,14 @@
 //! the bytes it points at.  When [`FsckOptions::verify_content`] is set
 //! (the default), fsck additionally:
 //!
-//! - re-hashes inline file content via [`OplogEntry::verified_content`], and
+//! - re-hashes inline file content via [`OplogEntry::verified_content`],
 //! - re-reads every external `_large_files/blake3=<hash>.parquet` blob
 //!   through [`ChunkedReader`], which validates the blob's embedded hash
-//!   chain; for non-series version/table entries it also confirms the
-//!   reassembled bytes hash to the recorded `blake3`.
+//!   chain,
+//! - recomputes logical series identities with the write-time codec, and
+//! - verifies retained local pack indexes and their physical objects.
 //!
-//! Content failures are collected into [`FsckReport::errors`] rather than
-//! aborting, so a single corrupt blob does not hide the rest of the report.
+//! Collect content failures so a corrupt blob does not hide later errors.
 //!
 //! ## Repeated version numbers
 //!
@@ -55,8 +55,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+use sync_store::content::{SeriesManifest, verify_complete_pack_against_manifest};
 use sync_store::{ObjectHash, TreeEntry, tree_hash};
 use tinyfs::EntryType;
 use tlogfs::large_files::find_large_file_path;
@@ -64,15 +66,13 @@ use tlogfs::schema::OplogEntry;
 use utilities::chunked_files::ChunkedReader;
 
 use crate::content_tree::build_content_tree_for_table;
-use crate::{Ship, StewardError, get_data_path};
+use crate::{Ship, StewardError, get_data_path, local_content::LocalContentStore, pack_store};
 
 /// Options controlling an [`fsck`] run.
 #[derive(Debug, Clone, Copy)]
 pub struct FsckOptions {
-    /// Re-read and re-hash every file's content (inline and external
-    /// large-file blobs) to confirm the bytes match their recorded
-    /// `blake3`.  When `false` (`--quick`), only the structural row
-    /// Merkle / root checksum is computed.
+    /// Verify source content, series leaves and locally maintained packs.
+    /// When `false` (`--quick`), compute only the structural checksum.
     pub verify_content: bool,
 }
 
@@ -131,6 +131,10 @@ pub struct FsckReport {
     pub blobs_checked: usize,
     /// Number of inline-content rows re-hashed.
     pub inline_checked: usize,
+    /// Distinct physical objects verified across all retained local pack indexes.
+    pub pack_objects_checked: usize,
+    /// Errors in local packs, which can be shared by multiple nodes.
+    pub pack_errors: Vec<String>,
     /// Content-verification failures (empty on a clean pond).
     pub errors: Vec<FsckError>,
 }
@@ -139,7 +143,13 @@ impl FsckReport {
     /// `true` iff no content-verification errors were found.
     #[must_use]
     pub fn ok(&self) -> bool {
-        self.errors.is_empty()
+        self.error_count() == 0
+    }
+
+    /// Total source and maintained pack failures.
+    #[must_use]
+    pub fn error_count(&self) -> usize {
+        self.errors.len() + self.pack_errors.len()
     }
 
     /// Hex-encoded root hash.
@@ -152,11 +162,8 @@ impl FsckReport {
 /// Run a filesystem check over `ship`'s data table.
 ///
 /// Builds the per-directory content `tree_hash`es and the single content
-/// root (over every `pond_id`), and -- unless [`FsckOptions::verify_content`]
-/// is `false` -- re-validates every file's content against its recorded
-/// `blake3`.  Returns an error only for failures that prevent the check from
-/// running at all (e.g. the data table cannot be read); per-file content
-/// mismatches are reported in [`FsckReport::errors`].
+/// root (over every `pond_id`). The optional content pass also checks the
+/// original series bytes and retained local packs independently of that root.
 pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardError> {
     let table = ship.data_persistence().table().clone();
     let data_dir = get_data_path(ship.pond_path());
@@ -262,22 +269,27 @@ pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardE
     let mut errors: Vec<FsckError> = Vec::new();
     let mut blobs_checked = 0usize;
     let mut inline_checked = 0usize;
+    let mut pack_objects_checked = 0;
+    let mut pack_errors = Vec::new();
 
     if opts.verify_content {
-        let batches = ctx
-            .sql("SELECT * FROM fsck_live ORDER BY pond_id, part_id, node_id, version")
+        // Only failures need ordering. Sorting the payload column would retain
+        // the entire pond's inline history during the content check.
+        let mut batches = ctx
+            .sql("SELECT * FROM fsck_live")
             .await
             .map_err(|e| StewardError::DeltaLake(e.to_string()))?
-            .collect()
+            .execute_stream()
             .await
             .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
 
-        for batch in &batches {
-            let rows: Vec<OplogEntry> = serde_arrow::from_record_batch(batch)
+        while let Some(batch) = batches.next().await {
+            let batch = batch.map_err(|e| StewardError::DeltaLake(e.to_string()))?;
+            let rows: Vec<OplogEntry> = serde_arrow::from_record_batch(&batch)
                 .map_err(|e| StewardError::DeltaLake(e.to_string()))?;
-            for row in rows {
+            for mut row in rows {
                 if let Err(detail) =
-                    verify_row_content(&row, &data_dir, &mut blobs_checked, &mut inline_checked)
+                    verify_row_content(&mut row, &data_dir, &mut blobs_checked, &mut inline_checked)
                         .await
                 {
                     errors.push(FsckError {
@@ -290,6 +302,11 @@ pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardE
                 }
             }
         }
+        errors.sort_unstable_by(|a, b| {
+            (&a.pond_id, &a.part_id, &a.node_id, a.version)
+                .cmp(&(&b.pond_id, &b.part_id, &b.node_id, b.version))
+        });
+        pack_objects_checked = verify_local_packs(ship.pond_path(), &mut pack_errors).await?;
     }
 
     Ok(FsckReport {
@@ -298,6 +315,8 @@ pub async fn fsck(ship: &Ship, opts: FsckOptions) -> Result<FsckReport, StewardE
         rows_checked,
         blobs_checked,
         inline_checked,
+        pack_objects_checked,
+        pack_errors,
         errors,
     })
 }
@@ -390,11 +409,44 @@ async fn repeated_live_series_versions(
     Ok(found)
 }
 
-/// Verify one row's content against its recorded `blake3`.  Returns
-/// `Err(detail)` describing the first failure; `Ok(())` when the row
-/// either has no content to check or verifies cleanly.
+/// Include previous advertisements in their reader grace period, but not
+/// orphaned objects. Shared content only needs one physical verification.
+async fn verify_local_packs(root: &Path, errors: &mut Vec<String>) -> Result<usize, StewardError> {
+    let store = LocalContentStore::new(root);
+    let mut objects = BTreeMap::new();
+    for (series, hash, index) in pack_store::all_local_pack_indexes(root).await? {
+        let bytes = store.read(series)?;
+        let manifest = SeriesManifest::decode(&bytes)
+            .map_err(|e| StewardError::Content(format!("decode pack manifest {series}: {e}")))?;
+        if let Err(e) = verify_complete_pack_against_manifest(series, &manifest, &index) {
+            errors.push(format!("pack {hash} for series {series}: {e}"));
+        }
+        for span in index.object_spans() {
+            let object = span.object_hash();
+            if let Some(previous) = objects.insert(object, span.physical_len())
+                && previous != span.physical_len()
+            {
+                errors.push(format!("conflicting lengths for pack object {object}"));
+            }
+        }
+    }
+    let mut checked = 0;
+    for (hash, expected) in objects {
+        match pack_store::verify_pack_object(root, hash).await {
+            Ok(length) if length == expected => checked += 1,
+            Ok(length) => errors.push(format!(
+                "pack object {hash} has {length} bytes, expected {expected}"
+            )),
+            Err(e) => errors.push(format!("pack object {hash}: {e}")),
+        }
+    }
+    Ok(checked)
+}
+
+/// The row belongs to this scan batch. Reuse its decoded content for leaf
+/// verification rather than opening the external blob a second time.
 async fn verify_row_content(
-    row: &OplogEntry,
+    row: &mut OplogEntry,
     data_dir: &Path,
     blobs_checked: &mut usize,
     inline_checked: &mut usize,
@@ -434,11 +486,6 @@ async fn verify_row_content(
             .map_err(|e| format!("blob integrity check failed for blake3={blake3}: {e}"))?;
         *blobs_checked += 1;
 
-        // For non-series entries the recorded blake3 is blake3(content),
-        // so tie the reassembled bytes back to the row's recorded hash.
-        // FilePhysicalSeries stores a cumulative bao root that cannot be
-        // compared to a single version's content, so rely on the blob's
-        // internal validation above.
         if row.file_type != EntryType::FilePhysicalSeries {
             let actual = blake3::hash(&sink).to_hex().to_string();
             if actual != blake3 {
@@ -447,20 +494,64 @@ async fn verify_row_content(
                 ));
             }
         }
-        Ok(())
+        row.content = Some(sink);
     } else if row.content.is_some() && row.file_type.is_file() {
         let _verified = row.verified_content().map_err(|e| e.to_string())?;
         *inline_checked += 1;
-        Ok(())
-    } else {
-        Ok(())
     }
+    if matches!(
+        row.file_type,
+        EntryType::FilePhysicalSeries | EntryType::TablePhysicalSeries
+    ) {
+        let hash = row.logical_leaf_hash.take();
+        let count = row.logical_count.take();
+        let schema = row.series_schema_fingerprint.take();
+        tlogfs::series_identity::stamp_logical_leaf(data_dir, row)
+            .await
+            .map_err(|error| format!("recompute logical leaf: {error}"))?;
+        if row.logical_leaf_hash != hash
+            || row.logical_count != count
+            || row.series_schema_fingerprint != schema
+        {
+            return Err(
+                "series content disagrees with its recorded logical leaf hash, count or schema"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tlogfs::schema::ForArrow;
+
+    #[tokio::test]
+    async fn full_check_recomputes_inline_series_identity() {
+        let series = tinyfs::FileID::root().new_child_id(EntryType::FilePhysicalSeries);
+        let mut row = OplogEntry::new_small_file(series, 1, 1, b"old".to_vec(), 1);
+        let root = Path::new("/unused");
+        tlogfs::series_identity::stamp_logical_leaf(root, &mut row)
+            .await
+            .expect("stamp");
+        let mut damaged = row.clone();
+        damaged.content = Some(b"new".to_vec());
+        let mut wrong_count = row.clone();
+        wrong_count.logical_count = Some(4);
+        let mut wrong_bounds = row.clone();
+        wrong_bounds.min_event_time = Some(10);
+        let (mut blobs, mut inline) = (0, 0);
+        verify_row_content(&mut row, root, &mut blobs, &mut inline)
+            .await
+            .expect("original");
+        for mut input in [damaged, wrong_count, wrong_bounds] {
+            let err = verify_row_content(&mut input, root, &mut blobs, &mut inline)
+                .await
+                .expect_err("changed source or metadata");
+            assert!(err.contains("logical leaf"), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn lists_live_series_versions_held_by_more_than_one_record() {

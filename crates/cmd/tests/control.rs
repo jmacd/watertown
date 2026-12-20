@@ -1725,9 +1725,18 @@ async fn test_maintain_prune_shrinks_in_one_pass() {
     assert!(below_before > 0);
 
     // compact=false, collapse=0, prune=true, keep_txns, allow_no_remote=true.
-    maintain_command(&setup.ship_context, false, 0, true, keep_txns, true, false)
-        .await
-        .expect("maintain --prune");
+    maintain_command(
+        &setup.ship_context,
+        false,
+        0,
+        false,
+        true,
+        keep_txns,
+        true,
+        false,
+    )
+    .await
+    .expect("maintain --prune");
 
     let below_after = count_control_rows(
         &setup.ship_context,
@@ -1831,8 +1840,17 @@ async fn test_maintain_collapse_gate_is_a_reported_noop_not_a_failure() {
     // collapse_versions=1: any series with >1 live version is a candidate,
     // so the 4-version series above always gates. compact=false, prune=true,
     // allow_no_remote=true, dry_run=false.
-    let result =
-        maintain_command(&setup.ship_context, false, 1, true, keep_txns, true, false).await;
+    let result = maintain_command(
+        &setup.ship_context,
+        false,
+        1,
+        false,
+        true,
+        keep_txns,
+        true,
+        false,
+    )
+    .await;
 
     assert!(
         result.is_ok(),

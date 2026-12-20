@@ -314,6 +314,10 @@ pub enum Commands {
         /// `pond backup publish-consolidated NAME`.
         #[arg(long, default_value = "0")]
         collapse_versions: usize,
+        /// With --collapse-versions N, reuse complete file pack prefixes.
+        /// Run full `pond fsck` separately to check retained bytes.
+        #[arg(long)]
+        incremental_packs: bool,
         /// Also prune replicated control-table lifecycle history at or below a
         /// safe horizon, reclaimed by this same checkpoint + vacuum pass.
         #[arg(long)]
@@ -398,10 +402,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: TlogCommand,
     },
-    /// Filesystem-check: verify content checksums and Merkle trees, and
-    /// print a single root checksum that exhaustively fingerprints every
-    /// row in the pond (across all pond_ids).  Two replicas are identical
-    /// iff their root checksums match.
+    /// Check local structure, source content, series leaves and maintained
+    /// pack objects. Print the logical root checksum across all pond IDs.
     Fsck {
         /// Skip the content-rehash pass; compute only the structural
         /// root checksum (fast).

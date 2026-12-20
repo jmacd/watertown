@@ -9,6 +9,7 @@ mod series;
 use super::{FetchedGraph, FetchedObject, squash_publication_changes, verify};
 use crate::{ContentSource, StewardError};
 use series::fetch_series;
+pub(crate) use series::{verify_series_extension, verify_series_segment};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use sync_store::PublicationState;
 use sync_store::content::{
