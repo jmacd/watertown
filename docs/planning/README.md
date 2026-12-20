@@ -201,9 +201,11 @@ Watertown would start with statements. The [compiled entity model](0110-semantic
 
 The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk) would follow the engine's share-nothing model: workers build OTAP locally and send sealed batches to a separate consumer. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
 
+The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-otap-baseline) found no warmed SDK allocations for scalar statements or prepared context. Repeated record and entity references allocated four and eight times per call respectively. Watertown's end-to-end cost remains open.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
-| 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Proposed |
+| 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
 
 ## Current references
 

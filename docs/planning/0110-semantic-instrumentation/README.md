@@ -1,6 +1,10 @@
 # 0110 - Semantic instrumentation and agent-assisted observability
 
-**Proposed** · First record: 2026-12-20 (UTC)
+**Partial** · First record: 2026-12-20 (UTC)
+
+The [first producer baseline](#direct-otap-baseline) found zero SDK
+allocations for warmed scalar statements and prepared context, but repeated
+references missed the allocation target. Application impact remains open.
 
 Can an agent explain why Watertown did unnecessary work from the records
 alone, at a cost low enough to leave recording on? The [plan](semantic-instrumentation-plan.md)
@@ -67,9 +71,38 @@ producer first so the comparison includes the cost of crossing the channel.
 
 ## Outcome
 
-**Next evidence:** compare the direct OTAP statement path with recording off,
-then account for sealing, delivery and the cost to the running application.
-Record the revisions, workload, budgets, measurements and decision here.
+### Direct OTAP baseline
+
+On 2026-12-20, [Sprintr's hosted run](https://github.com/jmacd/sprintr/actions/runs/50691982425)
+measured [the scoped producer at `bddda925`](https://github.com/jmacd/sprintr/blob/bddda92537d3b9ae10bd581582a178ba33460a0e/README.md#direct-otap-producer-baseline)
+with DFE `92c9008f`, optimized Rust 1.96.1 and one emitting thread on
+GitHub's Ubuntu 24.04 x86-64 runner. This is a later SDK revision than
+Watertown's pin. The two writers produced identical `LOGS` and `LOG_ATTRS`
+tables for the same startup and workload rows.
+
+Times are medians of 101 batch means in ns/call, rounded to whole numbers.
+Each batch has 256 calls. The first three columns use no stack capture.
+Arrow alone replays prepared rows. SDK alone stages into a counting sink;
+the allocation columns measure that path in a separate binary.
+
+| Call | Arrow | SDK | SDK + Arrow | SDK + Arrow, stack limit 10 | SDK allocations/call | SDK bytes/call |
+|---|---:|---:|---:|---:|---:|---:|
+| Fixed statement | 232 | 139 | 407 | 1,789 | 0 | 0 |
+| Changing string and integer | 348 | 146 | 549 | 1,963 | 0 | 0 |
+| Record reference | 278 | 312 | 684 | 2,089 | 4 | 165 |
+| Published entity reference | 275 | 458 | 837 | 2,275 | 8 | 390 |
+| Enter prepared context and log | 343 | 156 | 559 | 2,018 | 0 | 0 |
+| Fresh span: start, member and end | 939 | 3,593 | 5,041 | 9,578 | 45.14 | 3,805 |
+
+**Decision:** keep the zero-allocation criterion open for both kinds of
+reference. The prepared context case excludes binding creation; it does
+not establish the cost of creating a new entity. Treat the timings as
+exploratory. The hosted run excludes batch sealing, the process writer,
+contention and disk I/O.
+
+**Next evidence:** compare the same Watertown rollup with recording off
+and on. Separate sealing and delivery from statement cost and verify
+identical query results. Record the application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
