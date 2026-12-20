@@ -640,22 +640,21 @@ Measure the producer cost against the same decisions written by hand.
 
 A z-page is one possible result. For example, an operator could ask:
 
-> Show every pending operation with its age, task and last observed wait.
+> Show spans whose start we've seen but whose end we haven't seen yet.
 > As operations finish, keep a sample of spans in memory for each operation
 > name and latency bucket. Let me follow the same links in both views.
 
-Track matching starts independently of the completed-span sample. On
-close or cancellation, remove the pending entry exactly once and apply
-the history policy. Show when coverage began and any gaps or overflow.
-An absent end in a [closed recording][span-pairs] alone cannot establish
-that a task is still running.
+**Start emission and history sampling are independent decisions.** A policy
+can emit starts as spans open. The view lists each observed start as pending
+until it receives the matching end or cancellation, even if the completed
+span is then sampled out. A policy that defers the start until close gives
+up that live view for the span. Show when coverage began and any gaps.
 
-Try [Sprintr's lock example][lock-example] with B still waiting. Follow B
-to the contested lock and its observed holder A, even if B's worker never
-polls again or seals another batch. This requires making the wait visible
-before the worker blocks. Price that separately from ordinary batch delivery.
-A long wait alone cannot establish a deadlock. An agent should be able to
-navigate the same result without rendering a page.
+A pending span describes the events observed, not the state of its worker.
+As in a [closed recording][span-pairs], a missing end alone cannot establish
+a deadlock. If the view also receives the wait and acquisition events in
+[Sprintr's lock example][lock-example], a person or agent can follow B to
+the contested lock and its observed holder A.
 
 ### A diagnostic contract for agents and people
 
