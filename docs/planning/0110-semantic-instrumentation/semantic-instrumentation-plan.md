@@ -95,6 +95,58 @@ the caller, including URL formatting, schema serialization, timestamp
 formatting and filter rendering. Report producer and sink costs separately
 and together. Charge queued work and final flush to the run that produced it.
 
+### Compile the entity model with the callsites
+
+**Declare once what a set of statements can say.** DFE's [metric and
+attribute macros][dfe-sets] give the worker typed Rust fields and give
+tools ordered descriptors of those fields. Newer DFE work [checks a Weaver
+v2 registry against Rust declarations][dfe-registry] and generates an
+[interactive SVG][dfe-map] from the registry. For Sprintr, generate the
+registry itself from the linked program. A reviewer should be able to
+explore the model of a particular `pond` build before running a query.
+
+The pinned SDK already gathers `DECLARATIONS` and `CATALOG_SITES` with
+[`linkme`][linked-sites]. [`schema::catalog()`][catalog] resolves the same
+names as the writer and includes sites that never ran. The [scalar
+example][wire-registry] generates Weaver definitions for physical fields.
+That answers "what can be stored in `args.0`?" A semantic catalog can also
+answer "which statement uses that slot for a file path, and in what role
+does it refer to a provider?"
+
+**Generate a typed struct for each related set of callsites.** Declare
+the shared entity roles once. Have the macro generate a typed method for
+each statement. Check the role targets, key types and argument bindings
+in Rust. Emit the templates, ordered slots, fixed OTAP keys and definition
+dependencies alongside the code. From these descriptors produce two views:
+
+- **Recording.** Resolve cross-crate names and collisions once. Give each
+  worker direct access to the prepared sites. An enabled call supplies
+  changing values and actual entity references to the OTAP builders. Keep
+  catalog walks, name lookups and Weaver out of the call. Compare a compact
+  [append plan with specialized code][append-plan] for the same statements;
+  measure startup, binary size and worker memory as well as warmed calls.
+- **Discovery.** Export the linked catalog for the exact target and feature
+  set, without starting a logger, evaluating arguments or assigning runtime
+  IDs. Generate a Weaver v2 registry of entities, attributes and named
+  events. Retain unnamed statements, dynamic slots and Sprintr-specific
+  bindings in the catalog. Use both to generate a searchable SVG linking
+  types to their identity scopes, roles, statements and source. Validate
+  the physical wire fields separately.
+
+Use [Watertown's composite provider](../../../crates/utilities/src/recording.rs)
+as the first example. `datafusion.provider` and `datafusion.input_provider`
+both target `datafusion.table_provider`. The `combined input` statement
+binds only a path; today both providers arrive through context. Declare the
+two roles on the set so the map can show both without guessing from the
+sentence. Only the recording can say **which** provider used **which**
+input. Neither role establishes an identity scope.
+
+In CI, export the catalog before calling that site. Require both roles in
+the model and zero emitted instances. Then record one combination and
+verify that the decoded roles, slot and resolved names agree with the
+catalog. Reject the first write and retry: the first accepted record must
+still carry any pending definitions.
+
 ### Who owns an entity?
 
 **Make the unused entity cheap. Define it on first recorded use. Pay for
@@ -451,8 +503,9 @@ Never retry a committed mutation to repair its recording.
    with one staging workload; production needs a separate decision.
 2. **Publish complete runs.** A tick can launch many `pond` processes. Give
    each a unique execution ID and directory under its instance and tick.
-   Record the build, recording policy, command outcome, completeness and
-   counts in a manifest published last. Keep incomplete or crashed attempts
+   Record the build, [compiled catalog](#compile-the-entity-model-with-the-callsites)
+   identifier, recording policy, command outcome, completeness and counts
+   in a manifest published last. Keep incomplete or crashed attempts
    distinguishable from empty runs. Enforce size, age and disk limits. Report
    write failures and gaps through an independent service signal.
 3. **Protect the data.** Replace diagnostic capture of verbatim arguments
@@ -537,6 +590,13 @@ criteria.
 [scopes]: https://github.com/jmacd/sprintr/blob/008f2cdcfd8f843f6dd6e5e9ce8ba1533ef09568/crates/sprintr-prototype/README.md#scoped-entity-context
 [reader]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/browser/recording.rs
 [dfe-example]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#an-rpc-exchange-as-otap-parquet
+[dfe-sets]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#metric-macros
+[dfe-registry]: https://github.com/open-telemetry/otel-arrow/blob/b28ac084d866d361e5fa2d8aa90499811ff3af63/rust/otap-dataflow/semconv/README.md#validation
+[dfe-map]: https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg
+[linked-sites]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/lib.rs#L562-L566
+[catalog]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#compiled-catalog
+[wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
+[append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581
 [dfe-workers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#architecture
 [dfe-its]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/docs/self_tracing_architecture.md#internal-telemetry-receiver-itr
 [dfe-metrics]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#architectural-highlights
