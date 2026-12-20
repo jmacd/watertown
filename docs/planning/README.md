@@ -197,6 +197,8 @@ November's work made it cheaper to find series that needed packing. December's m
 
 Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, explicit [identity scopes](0110-semantic-instrumentation/semantic-instrumentation-plan.md#which-bank-issued-the-account-number), first-use definitions and explicit sharing.
 
+The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk) would follow the engine's share-nothing model: workers build OTAP locally and send sealed batches to a separate consumer.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Proposed |

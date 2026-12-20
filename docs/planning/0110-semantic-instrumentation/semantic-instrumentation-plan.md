@@ -312,13 +312,64 @@ capture separately from temporary deep diagnostics with stacks and verbose
 events. A profile that meets the budget only with expensive fields disabled
 must say which questions it can still answer.
 
-Start by comparing multiple thread scopes per batch with worker-local
-builders. Keep producer memory finite as worker count and history grow.
-Move file writes off the emitting worker and keep disk I/O out of any shared
-producer lock. Measure the cost of handoff, copies, synchronization and idle
-buffers before choosing a design. If a queue fills, exercise the declared
-backpressure or rejection policy. A dropped record, lost definition or
-failed flush must never look like a complete successful capture.
+### Continuous recording: use the DFE as an embedded SDK
+
+Treat the engine as a way to build a high-throughput SDK as well as a
+collector. Follow its [share-nothing execution model][dfe-workers] and
+[Internal Telemetry System (ITS)][dfe-its]. The closest precedent is the
+[metrics path][dfe-metrics]: mutate local state, hand off a snapshot, then
+aggregate and export elsewhere. **Cross the worker boundary once per
+sealed batch, not once per log statement.**
+
+```text
+worker A: local definitions + OTAP builders ──┐
+worker B: local definitions + OTAP builders ──┴─> bounded batch channel
+                                                     │
+                                           recording worker
+                                                     ├─ DFE: native Arrow pipeline input
+                                                     └─ Watertown: closed Parquet recording
+```
+
+**What to reuse.** Sprintr already uses DFE's Arrow builders. At the
+[pinned DFE revision][dfe-channel], the cross-thread log channel carries
+`ObservedEvent` values. The [internal receiver][dfe-receiver] batches
+individual logs as OTLP. Keep that path as a comparison. For Sprintr,
+use the same channel pattern with an owned `Logs` batch and adapt it to
+[`OtapArrowRecords`][dfe-logs] at the DFE boundary. The [pipeline payload][dfe-payload]
+already supports Arrow; the missing piece is native batch input to the
+observability pipeline. Watertown can use the same producer
+with a Parquet consumer without running a collector or converting through
+OTLP. Keep the engine adapter out of the SDK's dependency graph.
+
+**Worker ownership.** Give each emitting worker its own mutable encoder,
+definition bookkeeping and reusable builders. Keep local handles local;
+only the sealed payload needs to be `Send` for transport. In Watertown,
+use the worker doing the current poll, not a permanent assignment of a
+future to a core. Carry logical context across migration. Seal on row,
+byte or age limits and worker exit, never because another worker logged.
+Arrange a flush for idle workers too. Compare against the current process
+writer using the alternating-worker fixture above. Count channel sends,
+buffer copies and retained bytes, including idle builders and queued data.
+Force B's reference to arrive before A's definition. Resolve by the exact
+recorded address once A arrives, never by queue order or display name.
+
+**Handoff and failure.** The current [sink callback][builder] borrows
+`&Logs`. Evaluate an ownership-taking handoff that returns the batch on
+failed admission. Limit both queued batches and retained bytes. Follow
+the [reporter's deferred-send pattern][dfe-reporter] under pressure: keep
+an unaccepted batch for retry within the memory limit, and report rejected
+new work independently of the congested channel. Never silently discard a
+definition while continuing to publish references to it. Exercise a stopped
+consumer, full channel, failed export and a worker exiting with a partial
+batch. Keep compression and disk I/O off the emitting worker.
+
+**Shutdown.** Stop producers, collect each worker's last batch and wait for
+an ordered flush acknowledgement while the recording worker is still
+running. As with the [ITS drain][dfe-drain], use a deadline. Distinguish
+queue admission from delivery and, for Watertown, from closing all four
+files and publishing the recording. A timeout or failed flush must leave
+visible evidence of an incomplete run. Report recorder failures outside
+its own input channel to avoid feeding the recorder back into itself.
 
 ### Verify the data at each boundary
 
@@ -486,6 +537,15 @@ criteria.
 [scopes]: https://github.com/jmacd/sprintr/blob/008f2cdcfd8f843f6dd6e5e9ce8ba1533ef09568/crates/sprintr-prototype/README.md#scoped-entity-context
 [reader]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/browser/recording.rs
 [dfe-example]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#an-rpc-exchange-as-otap-parquet
+[dfe-workers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#architecture
+[dfe-its]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/docs/self_tracing_architecture.md#internal-telemetry-receiver-itr
+[dfe-metrics]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#architectural-highlights
+[dfe-channel]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/state/src/store.rs#L111-L145
+[dfe-receiver]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/receivers/internal_telemetry_receiver/README.md#L75-L86
+[dfe-logs]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/pdata/src/otap.rs#L220-L225
+[dfe-payload]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#otappdata
+[dfe-reporter]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/src/reporter.rs#L122-L166
+[dfe-drain]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/receivers/internal_telemetry_receiver/logs.rs#L390-L444
 [runner]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run.sh
 [deployment]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L388-L392
 [selfmon]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run-selfmon.sh

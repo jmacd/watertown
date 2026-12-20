@@ -20,6 +20,13 @@ The pinned SDK already defers logging at construction, but eagerly encodes
 the payload and uses a global ID counter and atomic reference counts.
 This criterion remains open.
 
+**Continuous recording proposal (2026-12-20).** Use the [DFE as an
+embedded SDK](semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
+Each worker builds OTAP locally and sends sealed batches to a separate
+consumer. The existing internal telemetry log receiver takes individual
+OTLP events; a native OTAP handoff remains proposed. Measure the existing
+producer first so the comparison includes the cost of crossing the channel.
+
 ## Evidence at proposal time
 
 - [Watertown's recording draft](https://github.com/jmacd/watertown/pull/245)
