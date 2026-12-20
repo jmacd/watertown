@@ -113,10 +113,24 @@ That answers "what can be stored in `args.0`?" A semantic catalog can also
 answer "which statement uses that slot for a file path, and in what role
 does it refer to a provider?"
 
-**Generate a typed struct for each related set of callsites.** Declare
-the shared entity roles once. Have the macro generate a typed method for
-each statement. Check the role targets, key types and argument bindings
-in Rust. Emit the templates, ordered slots, fixed OTAP keys and definition
+**Start with statements in Watertown.** Write the sentence where the
+decision is made, using typed attributes and entity roles. Let the macro
+produce the descriptor. An ordinary statement needs no event name, version
+or separate registry entry. Where several statements share a context,
+declare the roles once and generate a typed struct with a method for each
+statement. Both forms should check role targets, key types and argument
+bindings in Rust and produce the same kind of descriptor.
+
+**Make change control optional.** Today's [`sprintr schema diff`][schema-diff]
+compares linked catalogs and reports changes for review. A team running
+alerts on particular events could retain catalogs by build, give those
+statements stable names and track revisions to their wording, severity,
+slots and roles. CI could require approval or a new version for a breaking
+change to a monitored statement while leaving ordinary diagnostics alone.
+Keep ambiguous edits as removals and additions. A source line or a
+process-local statement number cannot establish continuity across builds.
+
+Emit the templates, ordered slots, fixed OTAP keys and definition
 dependencies alongside the code. From these descriptors produce two views:
 
 - **Recording.** Resolve cross-crate names and collisions once. Give each
@@ -595,6 +609,7 @@ criteria.
 [dfe-map]: https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg
 [linked-sites]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/lib.rs#L562-L566
 [catalog]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#compiled-catalog
+[schema-diff]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#compare-the-compiled-telemetry-schema
 [wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
 [append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581
 [dfe-workers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#architecture

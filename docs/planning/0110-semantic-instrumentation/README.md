@@ -22,10 +22,12 @@ This criterion remains open.
 
 **Compiled model proposal (2026-12-20).** [Compile the entity model with
 the callsites](semantic-instrumentation-plan.md#compile-the-entity-model-with-the-callsites).
-Sprintr can already list linked statements before any of them run. Generate
-a typed Rust struct per set of callsites for direct OTAP recording, and
-derive Weaver definitions and an interactive SVG from the same declarations.
-The map shows possible relationships; a recording identifies the instances.
+Sprintr can already list linked statements before any of them run. Start
+with ordinary statements in Watertown. Generate typed Rust sets for shared
+roles, Weaver definitions and an interactive SVG from the same declarations.
+Teams that monitor specific events could use catalog history and CI rules
+to control changes to those statements. The map shows possible relationships;
+a recording identifies the instances.
 
 **Continuous recording proposal (2026-12-20).** Use the [DFE as an
 embedded SDK](semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
