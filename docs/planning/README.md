@@ -195,7 +195,7 @@ November's work made it cheaper to find series that needed packing. December's m
 
 ## Semantic instrumentation
 
-Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. For entities the goal is to [create cheaply, define on first use and share explicitly](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity).
+Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, first-use definitions and explicit sharing.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

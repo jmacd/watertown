@@ -103,6 +103,28 @@ request and log only the failures. Price the successful requests as well
 as the failures. Keep two decisions independent: has a record used this
 entity, and does another worker need it?
 
+**Construction is infallible.** The declaration fixes the Rust type of the
+identity: a scalar, a newtype or a struct of identifying fields. Given that
+type, the constructor returns a handle directly. For example, if the
+declaration selects `AccountId`, the proposed call is:
+
+```rust
+let account = bank_account.named(account_id);
+```
+
+Validate external input when creating `account_id`. Rust rejects a
+`CustomerId` even when both newtypes contain a `u64`. For a scoped entity,
+check the parent's type as well. Keep the key typed until recording;
+preserve its declared field names, types and order on the wire. The handle
+identifies the account. A deposit statement references it and records the
+amount and resulting balance. Neither value belongs in the constructor.
+
+Anonymous construction likewise returns a fresh local handle. Local aliases
+must already agree on its identity before a writer assigns a wire ID.
+Report schema errors at registration and ID exhaustion, encoding errors or
+sink rejection at the operation that encounters them. Moving a `Result`
+behind an `unwrap` or returning a dummy handle fails this contract.
+
 | Event | Required behavior |
 |---|---|
 | Create, bind, clone locally or drop unused | No log record, definition, stack capture or writer access. No coordination with other workers. Defer building the wire representation. |
@@ -111,14 +133,14 @@ entity, and does another worker need it?
 | Later mentions | Record each observation, referring to the accepted definition without re-encoding it. Respect the output's identity scope across batch boundaries. |
 | Promote for sharing | Change the ownership representation explicitly, preserving identity. Promotion alone emits nothing. Explicit publication of a pending entity counts as a use. |
 
-Today [`new`][handles] emits nothing but already snapshots the object into
-a JSON value and encodes its definition. The JSON writer emits that definition
-on first use per output and thread. [Native OTAP][native-entities] currently
-requires an explicitly published reference for an application entity.
-Lazy first use on that path is work to do. Compare an owned typed value or
-a borrow of stable data with the current eager snapshot. Preserve what the
-fields mean: deferring encoding must not silently turn a creation-time
-snapshot into a read of later mutable state.
+Today [the SDK][handles] checks `impl Into<IdentityValues>` at runtime
+and accepts a separate serializable payload. Construction emits nothing
+but already snapshots the object into a JSON value and encodes its
+definition. The JSON writer emits that definition on first use per output
+and thread. [Native OTAP][native-entities] currently requires an explicitly
+published reference for an application entity. Keep existing payload
+snapshots stable during migration; the proposed identity-only path has
+no application object to serialize or revisit.
 
 The [Sprintr design][ownership] describes local handles and explicit
 export. The [pinned implementation][handles] still calls a process-wide
@@ -163,12 +185,16 @@ Sharing must not mint a second logical entity.
 
 **Required evidence in CI:**
 
+- Compile construction of scalar, newtype, compound, scoped and anonymous
+  handles in functions returning `()`, with no logger installed. Reject a
+  wrong key type, a lookalike struct and a wrong parent at compile time.
+  Record two state changes and verify one identity and two distinct values.
 - Compare identical workloads in which zero, one in a hundred and all
   requests log their entity. Hold creation count fixed. Report time and
   allocated bytes per entity created, per first use, per subsequent use
   and per promotion. Count definition encodes and emissions independently.
   With no mentions or explicit publications, require zero of both. Repeat
-  with larger payloads to expose eager copying and with a failed first use.
+  with larger compound keys to expose eager copying and with a failed first use.
 - Exercise create/drop without a logger, then local aliases, nested names,
   context capture, repeated mentions and cleanup with a worker-local sink.
   Compare one worker with many creating unrelated entities. Inspect optimized
@@ -288,9 +314,9 @@ Measure the change again with the same inputs.
   when the whole function shares its inputs. Carry the submission context
   explicitly into workers. Check interleaved siblings and cleanup. Avoid a
   thread-local guard held across an await.
-- **Name the decision and its evidence.** Put changing values in typed
-  arguments, stable properties on the owning entity and references in the
-  sentence or context where they matter. Prefer a recorded reason for a
+- **Name the decision and its evidence.** Keep identity in the handle.
+  Put changing values in typed arguments and references in the sentence
+  or context where they matter. Prefer a recorded reason for a
   rebuild over a message saying only that it happened. Keep rendering,
   symbolization and aggregation in the reader.
 - **Preserve the meaning of a link.** Compare querying span ancestry with
