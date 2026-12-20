@@ -389,6 +389,7 @@ run. Repeat just below and above the duration threshold, with cancellation
 and under memory pressure. Compare context-only, immediate and deferred
 costs against recording off, including discarded work. Give readers the
 policy revision and distinguish intentional omissions from lost records.
+One future source of these decisions is a [query for a live diagnostic](#compile-a-query-into-a-live-diagnostic).
 
 ### Proposed acceptance criteria
 
@@ -620,6 +621,42 @@ failure or unreliable attribution. Keep the ordinary runner and monitoring
 working, preserve evidence for diagnosis, and reconcile the backlog before
 resuming. No pond reset or change in workload to make the numbers look better.
 
+### Compile a query into a live diagnostic
+
+**Could the query that describes a view also decide what to record?**
+Consider a subset of SQL or [DFE's OPL][opl] as input. DFE translates
+queries to an [intermediate language][dfe-query] for processing OTAP
+batches. Here the compiler would also work backwards from the requested
+result to the [linked callsites](#compile-the-entity-model-with-the-callsites),
+before the events exist.
+
+Compile the query into two parts. A small sampling program tells workers
+which sites to enable, which context and argument slots to read, and which
+predicates to evaluate at start, on an event or at close. A consumer uses
+the grouping and retention rules to maintain the result in memory.
+Show the required capture and estimated memory cost before activation.
+Reject requests that need unavailable fields or exceed policy limits.
+Measure the producer cost against the same decisions written by hand.
+
+A z-page is one possible result. For example, an operator could ask:
+
+> Show every pending operation with its age, task and last observed wait.
+> As operations finish, keep a sample of spans in memory for each operation
+> name and latency bucket. Let me follow the same links in both views.
+
+Track matching starts independently of the completed-span sample. On
+close or cancellation, remove the pending entry exactly once and apply
+the history policy. Show when coverage began and any gaps or overflow.
+An absent end in a [closed recording][span-pairs] alone cannot establish
+that a task is still running.
+
+Try [Sprintr's lock example][lock-example] with B still waiting. Follow B
+to the contested lock and its observed holder A, even if B's worker never
+polls again or seals another batch. This requires making the wait visible
+before the worker blocks. Price that separately from ordinary batch delivery.
+A long wait alone cannot establish a deadlock. An agent should be able to
+navigate the same result without rendering a page.
+
 ### A diagnostic contract for agents and people
 
 Reuse the [DataFusion reader][reader]. Start with a documented, read-only
@@ -684,6 +721,10 @@ criteria.
 [propagation]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/README.md#L408-L416
 [recorded-span]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/context.rs#L174-L190
 [dfe-sampler]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#logging-suppression-and-sampling
+[opl]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/query-engine-languages/docs/opl-user-guide/src/introduction.md
+[dfe-query]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/query-engine/README.md#pipeline-definition
+[span-pairs]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#L408-L416
+[lock-example]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/recording.rs#L161-L199
 [first-use]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L425-L439
 [wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
 [append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581

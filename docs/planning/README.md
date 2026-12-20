@@ -199,7 +199,7 @@ Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a re
 
 Watertown would start with statements. The [compiled entity model](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-the-entity-model-with-the-callsites) would support an interactive map and optional change controls for monitored events. [Context-specific sampling](0110-semantic-instrumentation/semantic-instrumentation-plan.md#choose-detail-in-context) would let operators follow selected work and defer retention decisions until an operation finishes.
 
-The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk) would follow the engine's share-nothing model: workers build OTAP locally and send sealed batches to a separate consumer.
+The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk) would follow the engine's share-nothing model: workers build OTAP locally and send sealed batches to a separate consumer. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
