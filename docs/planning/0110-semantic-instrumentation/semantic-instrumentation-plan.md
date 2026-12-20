@@ -323,11 +323,81 @@ Sharing must not mint a second logical entity.
   Verify exact definition resolution, retry after rejection, no duplicate
   publication from aliases and one close for a transferred operation.
 
+### Choose detail in context
+
+Suppose we want every error, the duration of every slow rollup and the
+individual range reads for just one pond while investigating it. Leave
+the statements in the code. **Verbosity chooses which details are eligible.
+Sampling chooses whose work to follow. A deferred decision chooses which
+of the captured observations to keep.** These are requirements to explore,
+not a configuration syntax or a default sampling rate.
+
+**Keep the operation alive independently of its recording.** A span or
+operation can propagate identity and policy without writing a start,
+can record locally pending a decision, or can record for export. Keep
+the single owner responsible for closing it in all three cases. A child
+can inherit a decision even when there is no published parent record.
+Preserve [trace flags and tracestate][propagation] independently of local
+logging decisions.
+
+This matters in Watertown. [The command's `POND_SPRINTR_LOG` filter](../../../crates/cmd/src/recording.rs)
+selects `log` bridge events. Several [native adapters](../../../crates/utilities/src/recording.rs)
+gate work on `Context::span()`, which [requires a recorded start][recorded-span].
+Use the policy in the active context to decide what to capture. Keep
+`SpanRef` for an accepted start. Skipping a start by policy must neither
+fail the wrapped query nor hide an independently selected error.
+
+**Decide as early as the inputs allow.** Let an operator change policy
+for new work without rebuilding. Carry the chosen revision in context so
+a change halfway through a trace doesn't resample its children.
+
+| Decision point | Example policy | Work to do |
+|---|---|---|
+| Load a policy | Keep errors, enable one statement, leave per-read detail off by default. | Resolve selectors against the compiled catalog. Report stale or ambiguous selectors. Prepare a cheap per-site check before evaluating arguments, formatting or capturing a stack, as in [DFE's sampler][dfe-sampler]. |
+| Enter a context | Follow a fraction of traces, one operation and its children, or every use of a selected entity. | Decide once for the chosen unit. Carry the decision through child tasks, polls, retries and worker changes. For independently created handles, select by the typed key and its full identity scope. |
+| Request more detail | Enable range reads for the next rollup of one pond. | Match the pond at entry, carry the extra verbosity in that scope and restore the caller's policy on exit. Interleaved work on the same worker keeps its own policy. |
+| Close an operation | Retain spans whose elapsed time exceeds a threshold. | Carry the criterion and monotonic start time in context. Decide once at close, including a defined outcome for cancellation. |
+
+An "always record errors" rule overrides ordinary sampling within an
+enabled, permitted capture. Keep the error and its required definitions
+even if the surrounding span is discarded. Recording an error and retaining
+the whole operation on error are separate policies. Neither overrides the
+data allowlist or guarantees delivery through a failed sink.
+
+**What should survive a slow operation?** Compare three costs explicitly:
+
+- **Duration only.** Remember enough at entry to report the operation and
+  elapsed time at close. Fast operations emit nothing under this rule.
+- **Detail from the threshold onward.** Enable selected statements once
+  the operation has run long enough. Mark where detail began; earlier
+  range reads were never captured.
+- **Detail from the start.** Capture eligible records provisionally and
+  export them only if the operation qualifies. Fast operations pay capture
+  and buffering costs too. Limit retained bytes, concurrent candidates and
+  time waiting for a decision. Report truncation, expiry and late arrivals.
+
+For deferred capture, keep provisional references private until acceptance.
+Discarding a fast operation must leave [first-use definitions][first-use]
+available to a later retained record. Preserve the original timestamps and
+worker attribution. Account for any coordination needed when several
+workers contribute to one decision; keep it off the ordinary local path.
+
+**Evidence.** Interleave two rollups, migrate one across workers and inject
+an error into the unselected one. Verify the error survives exactly once,
+the selected detail stays with its operation and skipped arguments never
+run. Repeat just below and above the duration threshold, with cancellation
+and under memory pressure. Compare context-only, immediate and deferred
+costs against recording off, including discarded work. Give readers the
+policy revision and distinguish intentional omissions from lost records.
+
 ### Proposed acceptance criteria
 
-- Disabled instrumentation evaluates no diagnostic-only payloads, allocates
-  nothing per call, captures no stack and installs no provider, plan or cache
-  wrappers. Check both compile-time and runtime disablement.
+- Fully disabled instrumentation evaluates no diagnostic-only payloads,
+  allocates nothing per call, captures no stack and installs no provider,
+  plan or cache wrappers. Check both compile-time and runtime disablement.
+  With sampling active, measure the rejected call separately. Require no
+  diagnostic payload evaluation, allocation, stack capture or writer access
+  when the site and context suffice to skip it.
 - For warmed statements that fit prepared storage, require **zero SDK heap
   allocations and zero allocated bytes per call** for scalar, prepared
   context and repeated reference cases. Keep a separate end-to-end allocation
@@ -556,8 +626,9 @@ Reuse the [DataFusion reader][reader]. Start with a documented, read-only
 query surface over records, statements, typed values, definitions, references
 and span intervals. Expose schema discovery, paged machine-readable results
 and exact addresses. Distinguish direct mentions, enclosing context and
-expansion to a trace. Keep a missing endpoint or a sampling gap visible;
-it cannot prove that an operation took zero time or did no work.
+expansion to a trace. Show the [capture policy](#choose-detail-in-context)
+and any interval with partial detail. A missing endpoint or a sampling gap
+cannot prove that an operation took zero time or did no work.
 
 Give an agent a recording and the question **"What work looks unnecessary,
 and what evidence would change your conclusion?"** Withhold the diagnosis.
@@ -610,6 +681,10 @@ criteria.
 [linked-sites]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/lib.rs#L562-L566
 [catalog]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#compiled-catalog
 [schema-diff]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#compare-the-compiled-telemetry-schema
+[propagation]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/README.md#L408-L416
+[recorded-span]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/context.rs#L174-L190
+[dfe-sampler]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#logging-suppression-and-sampling
+[first-use]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L425-L439
 [wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
 [append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581
 [dfe-workers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#architecture

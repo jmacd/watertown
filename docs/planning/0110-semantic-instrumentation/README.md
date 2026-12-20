@@ -29,6 +29,12 @@ Teams that monitor specific events could use catalog history and CI rules
 to control changes to those statements. The map shows possible relationships;
 a recording identifies the instances.
 
+**Sampling requirements (2026-12-20).** [Choose detail in context](semantic-instrumentation-plan.md#choose-detail-in-context).
+Keep errors independently, follow a span, operation, trace or scoped entity
+consistently, and turn up detail for selected work. A span can carry policy
+without exporting a record. For slow operations, price a duration summary,
+detail after the threshold and a buffered history from the start separately.
+
 **Continuous recording proposal (2026-12-20).** Use the [DFE as an
 embedded SDK](semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
 Each worker builds OTAP locally and sends sealed batches to a separate
