@@ -103,23 +103,63 @@ request and log only the failures. Price the successful requests as well
 as the failures. Keep two decisions independent: has a record used this
 entity, and does another worker need it?
 
-**Construction is infallible.** The declaration fixes the Rust type of the
-identity: a scalar, a newtype or a struct of identifying fields. Given that
-type, the constructor returns a handle directly. For example, if the
-declaration selects `AccountId`, the proposed call is:
+**Construction is infallible.** The declaration fixes both the Rust type
+of the key (a scalar, newtype or struct) and **where that key is unique**.
+Given the right key and scope, the constructor returns a handle directly.
+
+#### Which bank issued the account number?
+
+Suppose each bank issues account numbers independently and `BankId` comes
+from a globally unique identifier scheme. Declare `bank` as global and
+`bank.account` as local within `bank`. The declaration identifies the
+**type** of scope; the caller supplies the **particular bank**. Proposed
+typed syntax:
 
 ```rust
-let account = bank_account.named(account_id);
+entities! {
+    /// Bank identified by its global institution ID.
+    #[named(global)]
+    bank: BankId = "bank";
+    /// Account number issued by one bank.
+    #[named(within = bank)]
+    bank_account: AccountNumber = "bank.account";
+}
+
+let issuer = bank.named(bank_id);
+let accounts = bank_account.within(&issuer);
+let account = accounts.named(account_number);
 ```
 
-Validate external input when creating `account_id`. Rust rejects a
-`CustomerId` even when both newtypes contain a `u64`. For a scoped entity,
-check the parent's type as well. Keep the key typed until recording;
-preserve its declared field names, types and order on the wire. The handle
-identifies the account. A deposit statement references it and records the
-amount and resulting balance. Neither value belongs in the constructor.
+Only the scoped constructor `accounts` accepts the number alone. Rust
+should reject `bank_account.named(account_number)`, a non-bank scope, and
+a `CustomerId` with the same underlying representation as `AccountNumber`.
+Validate external input before construction. If a bank reissues numbers,
+include the identifying fields that distinguish account incarnations in
+the local key. A deposit references the account and records the amount and
+resulting balance as observations.
 
-Anonymous construction likewise returns a fresh local handle. Local aliases
+The [OpenTelemetry identity scope proposal][otel-scope] distinguishes
+`global`, `local` and `unspecified`. The account's own ID contains only
+its local key. Its global identity combines that key with the bank's
+global identity. If the bank ID is itself local, continue through its
+declared scope. Identity scope describes uniqueness, independently of
+ownership, topology, the current `with!` context or a span's parent.
+One transfer can refer to accounts at two different banks.
+
+Sprintr's [existing `within` implementation][scoped-keys] already retains
+the typed chain, even when only the child is logged. Preserve each level's
+type, key names, types and order through first use and export. A handle
+must keep its identity after the issuer handle is dropped. For imported
+OpenTelemetry data, an unspecified scope, missing or ambiguous issuer, or
+a cycle leaves identity unresolved. Keep the local evidence; never merge
+across Resources on account number alone. An OTel Entity State event can
+identify its scoping entity [explicitly or through its Resource][otel-events].
+Sprintr's native key encoding and that carrier need separate checks.
+
+#### Local use and transfer
+
+Here *local* refers to the worker holding the handle, not the uniqueness
+of its ID. Anonymous construction returns a fresh local handle. Local aliases
 must already agree on its identity before a writer assigns a wire ID.
 Report schema errors at registration and ID exhaustion, encoding errors or
 sink rejection at the operation that encounters them. Moving a `Result`
@@ -187,8 +227,13 @@ Sharing must not mint a second logical entity.
 
 - Compile construction of scalar, newtype, compound, scoped and anonymous
   handles in functions returning `()`, with no logger installed. Reject a
-  wrong key type, a lookalike struct and a wrong parent at compile time.
-  Record two state changes and verify one identity and two distinct values.
+  wrong key type, a lookalike struct, an omitted scope and a wrong scope
+  type at compile time.
+- Give two banks the same account number. Record a transfer between them
+  after dropping the bank handles. Require two distinct accounts. Rebuild
+  one handle independently and record a second balance: the same qualified
+  account has two observations. Repeat with an unrelated bank in the active
+  context and with incomplete scope information on import.
 - Compare identical workloads in which zero, one in a hundred and all
   requests log their entity. Hold creation count fixed. Report time and
   allocated bytes per entity created, per first use, per subsequent use
@@ -423,6 +468,9 @@ criteria.
 [goals]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#performance-goals
 [ownership]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#references
 [handles]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/entity.rs
+[scoped-keys]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/tests/identity.rs#L78-L133
+[otel-scope]: https://github.com/open-telemetry/opentelemetry-specification/pull/5361
+[otel-events]: https://github.com/open-telemetry/opentelemetry-specification/blob/7263f288ea6dc2af7e564d11f7d3282a05c28a2c/specification/entities/entity-events.md#identity-scope
 [native-entities]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#direct-otap-logs-scalar-prototype
 [registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/runtime.rs#L41-L54
 [pending]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/stream.rs#L68-L143

@@ -12,8 +12,9 @@ Parquet writer or opens a browser.
 
 **Ownership requirement (2026-12-20).** [Create cheaply, define on first
 use and share explicitly](semantic-instrumentation-plan.md#who-owns-an-entity).
-The declaration fixes the identity type. Construction returns a handle
-directly; observations record changes in state. An unused local entity
+The declaration fixes the key type and [where the key is unique](semantic-instrumentation-plan.md#which-bank-issued-the-account-number).
+Construction supplies the concrete scope for a local ID and returns a
+handle directly; observations record changes in state. An unused local entity
 should cost no synchronization or wire encoding.
 The pinned SDK already defers logging at construction, but eagerly encodes
 the payload and uses a global ID counter and atomic reference counts.
