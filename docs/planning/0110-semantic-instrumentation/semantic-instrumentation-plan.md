@@ -97,12 +97,28 @@ and together. Charge queued work and final flush to the run that produced it.
 
 ### Who owns an entity?
 
-**A worker must be able to create, use and drop a local entity without
-synchronizing with another worker.** This includes entities created on
-every request, not just repeated mentions of a warmed handle. Pay for
-shared ownership only when the application asks for it. The scope of a
-recorded name (global, scoped or anonymous) and the ownership of the Rust
-handle are independent.
+**Make the unused entity cheap. Define it on first recorded use. Pay for
+sharing only when requested.** A worker might create a handle for every
+request and log only the failures. Price the successful requests as well
+as the failures. Keep two decisions independent: has a record used this
+entity, and does another worker need it?
+
+| Event | Required behavior |
+|---|---|
+| Create, bind, clone locally or drop unused | No log record, definition, stack capture or writer access. No coordination with other workers. Defer building the wire representation. |
+| First enabled mention in an argument or context | Include the definition with the referencing record. Two mentions in one record share the definition. Only acceptance establishes its address. |
+| Filtered or rejected first attempt | A filtered statement leaves the entity untouched. A rejected write reports the error and leaves the definition available for retry. |
+| Later mentions | Record each observation, referring to the accepted definition without re-encoding it. Respect the output's identity scope across batch boundaries. |
+| Promote for sharing | Change the ownership representation explicitly, preserving identity. Promotion alone emits nothing. Explicit publication of a pending entity counts as a use. |
+
+Today [`new`][handles] emits nothing but already snapshots the object into
+a JSON value and encodes its definition. The JSON writer emits that definition
+on first use per output and thread. [Native OTAP][native-entities] currently
+requires an explicitly published reference for an application entity.
+Lazy first use on that path is work to do. Compare an owned typed value or
+a borrow of stable data with the current eager snapshot. Preserve what the
+fields mean: deferring encoding must not silently turn a creation-time
+snapshot into a read of later mutable state.
 
 The [Sprintr design][ownership] describes local handles and explicit
 export. The [pinned implementation][handles] still calls a process-wide
@@ -120,9 +136,11 @@ allocation count does not detect an atomic increment.
 | Refer to an entity elsewhere | Explicitly publish or export an immutable `Send + Sync` reference. A worker that needs only the address takes that value. | Charge publication once. A reference need not keep the original payload alive or acquire the right to close an operation. |
 | Keep several owners | Use an explicit conversion to a shareable representation; use `Arc` when several owners need the same backing storage. | Measure promotion, fan-out, contention and last drop separately. Borrow the shared value for repeated log statements. |
 
-`Send` permits ownership transfer. `Sync` permits sending `&T`. Neither
-trait requests synchronization. A local handle cannot change its auto
-traits at runtime. Wrapping `Rc<T>` in `Arc` does not make it shareable.
+`Send` permits ownership transfer. `Sync` permits sending `&T`. Both are
+compile-time properties. Judge the cost of the representation, not the
+absence of a trait. A uniquely owned value can already be `Send` at no
+extra cost. For thread-confined data, promotion produces a different type;
+wrapping `Rc<T>` in `Arc` does not make it shareable.
 Prefer the [existing local error / transferable reference split][errors]
 as a model. Specify which values cross the boundary before choosing API
 names. Preserve the existing transferable `Context` and `SpanRef` contracts;
@@ -138,12 +156,19 @@ Do not move coordination into a hidden refill or first-use path. Prove
 uniqueness across worker churn and native thread ID reuse; reject exhaustion
 before aliasing an ID. Preserve named-key conflict checks and per-output
 definition acceptance. Export an existing accepted origin when available;
-otherwise publish on the owning worker before handing out a reference.
+if a worker needs a recorded address before first mention, explicitly
+publish on the owning worker before handing out that address.
 A rejected publication leaves the original usable and supplies no target.
 Sharing must not mint a second logical entity.
 
 **Required evidence in CI:**
 
+- Compare identical workloads in which zero, one in a hundred and all
+  requests log their entity. Hold creation count fixed. Report time and
+  allocated bytes per entity created, per first use, per subsequent use
+  and per promotion. Count definition encodes and emissions independently.
+  With no mentions or explicit publications, require zero of both. Repeat
+  with larger payloads to expose eager copying and with a failed first use.
 - Exercise create/drop without a logger, then local aliases, nested names,
   context capture, repeated mentions and cleanup with a worker-local sink.
   Compare one worker with many creating unrelated entities. Inspect optimized
@@ -372,6 +397,7 @@ criteria.
 [goals]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#performance-goals
 [ownership]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#references
 [handles]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/entity.rs
+[native-entities]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#direct-otap-logs-scalar-prototype
 [registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/runtime.rs#L41-L54
 [pending]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/stream.rs#L68-L143
 [bindings]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/context.rs

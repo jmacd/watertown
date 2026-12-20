@@ -10,10 +10,12 @@ is also intended for the OpenTelemetry Arrow dataflow engine (DFE). Its
 workers need a cheap way to record statements even when nobody runs a
 Parquet writer or opens a browser.
 
-**Ownership requirement (2026-12-20).** [Local entity creation and use](semantic-instrumentation-plan.md#who-owns-an-entity)
-must incur no synchronization. Measure moving a value, publishing a
-reference and sharing ownership separately. The pinned SDK still uses a
-global ID counter and atomic reference counts; this criterion remains open.
+**Ownership requirement (2026-12-20).** [Create cheaply, define on first
+use and share explicitly](semantic-instrumentation-plan.md#who-owns-an-entity).
+An unused local entity should cost no synchronization or wire encoding.
+The pinned SDK already defers logging at construction, but eagerly encodes
+the payload and uses a global ID counter and atomic reference counts.
+This criterion remains open.
 
 ## Evidence at proposal time
 
