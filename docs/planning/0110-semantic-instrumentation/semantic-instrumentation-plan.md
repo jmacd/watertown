@@ -1,0 +1,319 @@
+# What does it cost to explain a Watertown run?
+
+**Proposal · 2026-12-20 (UTC).** Record enough of an operation's inputs,
+decisions and effects that an agent can find a behavior problem, explain it
+and point a person to the evidence. The application should still do the same
+work for its users. A recorder that changes scheduling enough to conceal the
+problem defeats the experiment.
+
+Judge the work in this order:
+
+1. **Performance impact.** What does one statement cost the calling worker?
+   What does continuous recording cost the whole application?
+2. **Style, idioms and legibility.** Can a maintainer read the instrumentation
+   as an explanation of the program, and tell which facts it records?
+3. **Browser and diagnostics.** Can a person and an agent reach the same
+   conclusion from the same records?
+
+Correct attribution, faithful results and visible failures are required
+throughout. A faster run that skipped work or lost evidence fails the
+comparison. More elaborate tooling cannot compensate for expensive capture.
+
+## What we know
+
+Sprintr's [direct OTAP writer][encoder] captures typed arguments and appends
+them to [Arrow log builders][builder]. It need not render a message, parse a
+JSON log line or construct an OTLP protobuf on the way to OTAP. That is a
+reason to expect low statement cost, **not a measurement**. The existing
+[warm allocation checks][allocations] exercise the JSON writer. We need the
+equivalent evidence for direct OTAP, including references.
+
+The [Watertown draft][draft] uses a process-wide logger and writes one
+closed recording per command. The [rollup example](../../../scripts/record-rollup.sh)
+queries the same pond before and after appending two samples. These are
+observations from local development recordings; the recordings are not
+checked in. Scheduling and file counts can vary.
+
+| Recording | Buckets / samples | Stale metadata replacements | TinyFS range reads | Logical bytes returned | OTAP partitions |
+|---|---:|---:|---:|---:|---:|
+| `rollup-0009` append | 4 / 4 | 6 | 14 | 3,323 | 1,205 |
+| `rollup-0010` append | 4 / 4 | 0 | 8 | 1,137 | 1,094 |
+
+The later build includes [persisted modification times][footer]. The
+observations agree with the expected reduction in repeated footer reads.
+Other changes landed between captures; use a controlled comparison to
+attribute a speedup. Returned ranges measure the TinyFS API, not disk I/O.
+
+In `rollup-0010/append`, 12 native threads emitted 2,749 records. Of the
+1,094 partitions, 805 held **one record**. Each partition has four Parquet
+files, for 4,376 files in total. The [sink][builder] seals on a thread
+change as well as on row or byte limits. The [process writer][process] holds
+its mutex through acceptance, which can flush a batch and invoke [synchronous
+Parquet output][parquet]. Measure the resulting stalls separately from
+encoding. A slow disk can hold up an unrelated worker.
+
+## 1. Establish the recording budget
+
+**Measure before extending coverage.** The first deliverable is a matched
+comparison on a controlled CI or performance host. Publish a
+reproducible workload, revisions of Sprintr, Watertown and otel-arrow,
+release profile, hardware, worker count, event rate and mix, writer limits,
+stack depth and output device. Keep the application inputs, answers and
+accepted event population comparable. Record cold startup separately from
+repeated calls at warmed sites.
+
+### Follow one statement to its destination
+
+| Comparison | What it isolates | Evidence |
+|---|---|---|
+| Instrumentation compiled out vs compiled in but disabled | Cost paid by every installation | CPU, wall time, allocations, binary size, evaluations of otherwise unused arguments |
+| Enabled, append to reusable OTAP builders with no rollover during the measured loop | Cost paid at the call site | ns/call, p50/p95/p99 latency, allocations and allocated bytes per accepted event, bytes appended |
+| Same stream through seal and a consuming in-memory sink | Batching and contention, independent of storage | events/s, CPU/event, lock wait and hold time, records/batch, peak and retained memory per worker |
+| Same stream through closed Parquet publication | Compression, file creation, backpressure and shutdown | worker stalls, queue high-water mark, files, physical bytes/event, flush and final drain time |
+| Matched application runs with collection off and on | Effect on useful work | completed work/s, CPU, p95/p99 latency, wall time, RSS, logical and physical I/O, failures and missed schedules |
+
+Use the same statement shapes in each comparison: fixed text, changing
+strings and integers, repeated record and entity references, inherited
+associations, span members, start/end pairs and partition metrics. Price
+first-use definitions, creation of a new entity, preparation of a binding
+and buffer growth separately. Include them at their observed rates in the
+application comparison.
+
+**How much does the abstraction cost?** Start with a hand-written append
+to the same OTAP builders. Give it the same values, timestamps, identities,
+definitions and stack policy as the Sprintr statement. Check the decoded
+rows for equivalence, then report the difference in CPU time and allocations.
+This comparison can expose a redundant copy or lookup even if both writers
+beat JSON plus conversion. Include that conversion and an equally featured
+OTLP-to-OTAP path as in [Sprintr's performance goals][goals]. The application
+baseline is still **recording off**.
+
+Exercise one worker, many workers, rapid alternation and sustained load.
+Compare stack capture off and on, including the [current default][stack],
+and measure the compatibility `log` bridge separately. Count work done by
+the caller, including URL formatting, schema serialization, timestamp
+formatting and filter rendering. Report producer and sink costs separately
+and together. Charge queued work and final flush to the run that produced it.
+
+### Proposed acceptance criteria
+
+- Disabled instrumentation evaluates no diagnostic-only payloads, allocates
+  nothing per call, captures no stack and installs no provider, plan or cache
+  wrappers. Check both compile-time and runtime disablement.
+- For warmed statements that fit prepared storage, require **zero SDK heap
+  allocations and zero allocated bytes per call** for scalar, prepared
+  context and repeated reference cases. Keep a separate end-to-end allocation
+  count including the caller and Arrow builders. In particular, investigate
+  the [qualified entity reference converted to a string][reference] on each
+  use. Measure snapshot entry and repeated poll/drop separately from creating
+  or extending a snapshot.
+- Hold the event stream and budgets fixed. Interleaving worker threads must
+  not cause one seal per switch. For example, emit 8,192 small records from
+  eight workers, 1,024 each, alternating workers after every record. With
+  1,024-row batches, sufficient byte capacity and no timed flush, expect
+  eight full batches, just as for consecutive emission. Verify every
+  thread and sequence after decoding. Also exercise partial tails and a
+  long-lived, low-rate producer that must flush on time.
+- Set application budgets **before** comparing candidate implementations.
+  Derive the producer budget from the allowed CPU share and the peak event
+  rate per worker. For example, 1% of one core at 100,000 events/s leaves
+  100 ns/event for all additional CPU charged to that core. This illustrates
+  the calculation, not a measured rate or an approved limit. Agree separately
+  on allowable throughput loss, tail latency, memory, drain time, disk per
+  day and backlog age for DFE and Watershop. Record the numbers in the
+  [decision record](README.md); missing budgets or inconclusive measurements
+  leave qualification open.
+- Alternate baseline and candidate runs from equivalent snapshots. Report
+  repeated paired differences, sample counts and uncertainty. Use deterministic
+  allocation, work-count and correctness checks in CI; use controlled hardware
+  for timing decisions. Require the upper estimate of each regression to fit
+  its agreed budget. Report overload, rejected events and missing data even
+  when the throughput target passes.
+
+### Two consumers of one producer
+
+**DFE.** The intended integration is inside the OpenTelemetry Arrow dataflow
+engine. Measure the cost on its workers while they process a fixed input
+stream, including burst load and a stalled consumer. Compare input and
+output counts, throughput, queue delay, CPU per item and tail latency.
+Keep reusable OTAP builders and sealed-batch handoff independent of the
+Watertown, DataFusion, browser and Parquet dependencies. Measure direct
+delivery to an in-memory consumer before adding an exporter. Prevent the
+engine from recursively recording its own telemetry delivery. A Watertown
+result alone cannot qualify the SDK for DFE.
+
+**Watertown.** Repeat the small rollup and a representative scheduled
+`pond run` from identical starting ponds. Include a no-change run, a small
+append, an error and cancellation. Compare output, transaction outcomes,
+versions selected and independent I/O counters. Measure default continuous
+capture separately from temporary deep diagnostics with stacks and verbose
+events. A profile that meets the budget only with expensive fields disabled
+must say which questions it can still answer.
+
+Start by comparing multiple thread scopes per batch with worker-local
+builders. Keep producer memory finite as worker count and history grow.
+Move file writes off the emitting worker and keep disk I/O out of any shared
+producer lock. Measure the cost of handoff, copies, synchronization and idle
+buffers before choosing a design. If a queue fills, exercise the declared
+backpressure or rejection policy. A dropped record, lost definition or
+failed flush must never look like a complete successful capture.
+
+### Verify the data at each boundary
+
+Preserve the four OTAP tables: `logs`, `log_attrs`, `resource_attrs` and
+`scope_attrs`. Check joins by recording, partition and local ID. Remap
+both ends of every physical link when combining batches. Preserve the
+logical `(execution GUID, native thread, sequence)` address, entity
+definition origin, typed argument slots, context references and span IDs.
+An accepted record includes all its rows. Rejecting it must leave first-use
+definitions available for retry. Distinguish acceptance, delivery and
+publication of a closed recording.
+
+Decode the same fixture at the SDK boundary, after DFE transport/export and
+after a Selfmon round trip. Force ID reuse in different partitions, thread
+changes, reordered inputs, size limits, failed sinks, cancellation and
+shutdown. Check exact memberships, span parentage and unresolved references,
+not merely row totals. The [split-batch DFE example][dfe-example] demonstrates
+why resource and thread attribution need an independent check. Reproduce
+that class of failure on the logs path rather than assuming the same behavior.
+
+## 2. Make the instrumentation read like the work
+
+Once the producer passes, review a small change to an actual scheduled
+command. Compare the instrumented and original Rust side by side. A reviewer
+should be able to identify the operation's owner, the inputs, the decision,
+the measured effect and the error path without expanding a macro. Keep
+feature switches, export plumbing and recording errors in shared adapters.
+Measure the change again with the same inputs.
+
+- **An operation is a span.** Use `span!` for work owned by a future and
+  `operation!` for work held by a request or stream across polls. Borrow an
+  operation for an attempt; close it once when its owner finishes. Preserve
+  the distinction between completion, failure, partial consumption and
+  cancellation. Neither spelling adds a second telemetry identity.
+- **State associations separately from sentences.** Prepare a binding once.
+  Use `with!` and `.in_scope()` for synchronous work, `.scope()` or
+  `.instrument()` around independently polled futures, and `#[sprintr::with]`
+  when the whole function shares its inputs. Carry the submission context
+  explicitly into workers. Check interleaved siblings and cleanup. Avoid a
+  thread-local guard held across an await.
+- **Name the decision and its evidence.** Put changing values in typed
+  arguments, stable properties on the owning entity and references in the
+  sentence or context where they matter. Prefer a recorded reason for a
+  rebuild over a message saying only that it happened. Keep rendering,
+  symbolization and aggregation in the reader.
+- **Preserve the meaning of a link.** Compare querying span ancestry with
+  propagating `watertown.operation` on every descendant before removing or
+  adding such links. Keep explicit cross-task or cross-trace evidence where
+  ancestry alone cannot establish the association. Distinguish an inherited
+  provider from a provider that actually supplied a scan.
+
+Use the [new SDK idioms][scopes] only after selecting an available, reviewed
+Sprintr revision. The first review should cover the existing
+[recording adapters](../../../crates/utilities/src/recording.rs) and
+[`pond run` phases](../../../crates/cmd/src/commands/run.rs). Retain the
+current CLI output and independent phase timings as a comparison.
+
+| Investigation | Facts to capture once or link |
+|---|---|
+| Why did this tick run so long? | Instance and environment, tick, command invocation, build, pond, factory, transaction or read snapshot, open/begin/setup/factory/local commit/post-commit or abort, outcomes |
+| Why did this rollup rebuild? | Resolution, previous and current source identities, changed version or invalidation reason, reuse/incremental/rebuild decision, affected interval and rows written |
+| Why were these bytes read twice? | Query, provider, operator and partition, input version and occurrence, schema vs row selection, metadata cache result, request and returned half-open range |
+| Why did maintenance revisit history? | Series, selected versions, reusable prefix and rejection reason, bytes queried, spooled, hashed and written, linked to the [independent pack counters](../../../crates/steward/src/pack_maintenance/work.rs) |
+
+Exercise one success and one failure from each selected path. Keep
+unreached phases absent. Preserve a failed command's diagnostics, and
+distinguish a telemetry failure after commit from a failed transaction.
+Never retry a committed mutation to repair its recording.
+
+## 3. Put the evidence to work
+
+### Watershop and Selfmon
+
+1. **Publish the producer first.** The [image](../../../Dockerfile) currently
+   builds without the optional feature. Qualify both the image and native
+   package with recording disabled by default. Staging and production share
+   [one runner][runner] and a [configuration upload][deployment]. Feed only
+   explicitly selected instances and commands into a private spool. Start
+   with one staging workload; production needs a separate decision.
+2. **Publish complete runs.** A tick can launch many `pond` processes. Give
+   each a unique execution ID and directory under its instance and tick.
+   Record the build, recording policy, command outcome, completeness and
+   counts in a manifest published last. Keep incomplete or crashed attempts
+   distinguishable from empty runs. Enforce size, age and disk limits. Report
+   write failures and gaps through an independent service signal.
+3. **Protect the data.** Replace diagnostic capture of verbatim arguments
+   with allowlisted fields for continuous use. Exclude credentials, raw SQL,
+   URL parameters, expanded configuration and arbitrary exception or bridge
+   text by default. Audit file paths, stack data and module maps separately.
+   Keep raw evidence private and outside the published site. Verify the
+   policy with recognizable synthetic secrets before staging.
+4. **Ingest incrementally.** The existing [logfile ingest](../../../crates/provider/src/factory/logfile_ingest/documentation.md)
+   tracks an append-only file. Here the unit is a closed recording. Have
+   Selfmon validate the manifest and all four tables, then commit the data
+   and receipt together. Key retries by producer and execution ID; identical
+   replays add no rows, conflicting content raises an error. Preserve the
+   source recording until acknowledged and through the agreed recovery
+   window. Test interrupted ingestion and late arrivals. Expire evidence in
+   complete units; report references to expired targets as unresolved.
+5. **Check the cost of observing ourselves.** Exclude the ingestion and
+   recording pipeline from its own feed initially. Measure its health using
+   the [existing journal and tick counters][selfmon]. Keep the full-history
+   count, cadence, feed transactions, retention and maintenance settings
+   intact. Separate catch-up from warm runs. Compare at least five comparable
+   warm ticks and then matched 24-hour windows. Hold new input fixed and
+   increase retained history: incremental ingestion must not reread all old
+   payloads. Track files, backlog age, CPU, RSS, bytes and missed ticks.
+
+Stop collection for the affected instance on unacceptable impact, privacy
+failure or unreliable attribution. Keep the ordinary runner and monitoring
+working, preserve evidence for diagnosis, and reconcile the backlog before
+resuming. No pond reset or change in workload to make the numbers look better.
+
+### A diagnostic contract for agents and people
+
+Reuse the [DataFusion reader][reader]. Start with a documented, read-only
+query surface over records, statements, typed values, definitions, references
+and span intervals. Expose schema discovery, paged machine-readable results
+and exact addresses. Distinguish direct mentions, enclosing context and
+expansion to a trace. Keep a missing endpoint or a sampling gap visible;
+it cannot prove that an operation took zero time or did no work.
+
+Give an agent a recording and the question **"What work looks unnecessary,
+and what evidence would change your conclusion?"** Withhold the diagnosis.
+Require a reproducible query, scope, units, record addresses, counterevidence
+and a link a person can open in the explorer. Compare with the same task
+using the ordinary service logs. Track correct diagnoses, false alarms,
+unanswered questions, time and records examined. Have a reviewer reproduce
+each finding without the agent's narrative.
+
+Use the earlier footer problem as a positive control. For a negative control,
+the later append returned `[4,85)` of `2.parquet` twice: one request belonged
+to **Write sealed segment**, the other to **Recompute hot window**. Matching
+offsets alone establish neither a cache fault nor an avoidable read. A useful
+agent should identify both operations and say what comparison would show
+whether sharing a scan is safe. Repeat with a small-append maintenance case
+and a deliberately incomplete capture. Keep public walkthrough examples
+separate from held-out exercises.
+
+Record qualification results and deferrals in the [effort README](README.md).
+Adopt a diagnostic only when its claim survives the independent check and
+its required recording profile still passes the performance and readability
+criteria.
+
+[draft]: https://github.com/jmacd/watertown/pull/245
+[footer]: https://github.com/jmacd/watertown/pull/242
+[goals]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#performance-goals
+[encoder]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap.rs
+[reference]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap.rs#L135-L149
+[builder]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/lib.rs
+[process]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap/process.rs
+[parquet]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/recording.rs
+[stack]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/stack.rs
+[allocations]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/tests/allocations.rs
+[scopes]: https://github.com/jmacd/sprintr/blob/008f2cdcfd8f843f6dd6e5e9ce8ba1533ef09568/crates/sprintr-prototype/README.md#scoped-entity-context
+[reader]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/browser/recording.rs
+[dfe-example]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#an-rpc-exchange-as-otap-parquet
+[runner]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run.sh
+[deployment]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L388-L392
+[selfmon]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run-selfmon.sh

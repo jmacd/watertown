@@ -10,7 +10,7 @@ The July field findings produced reclamation work ([`d0764d01`][d0764d01]), a re
 |---|---|---|
 | [SELFMON-FINDINGS.md](SELFMON-FINDINGS.md) | [2026-07-27 · `8e0cabe2`](https://github.com/jmacd/watertown/blob/8e0cabe2b6edb72e8095308ac25655336604ad3d/SELFMON-FINDINGS.md) | [jmacd/watertown#122][pr122] on 2026-07-27 |
 
-Related: [0088 Selfmon as a workload](../0088-selfmon/README.md) · [0090 Journal status with bounded reads](../0090-journal-status/README.md) · [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
+Related: [0088 Selfmon as a workload](../0088-selfmon/README.md) · [0090 Journal status with bounded reads](../0090-journal-status/README.md) · [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [0110 Semantic instrumentation](../0110-semantic-instrumentation/README.md)
 
 Previous: [0092 Scriptable pond analysis](../0092-analysis-cli/README.md) · [Planning history](../README.md#the-remote-rewrite) · Next: [0094 Rollup storage redesign](../0094-rollup-storage/README.md)
 

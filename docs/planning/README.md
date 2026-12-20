@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate proposals addressed alert evidence and [Selfmon maintenance costs](#revisiting-selfmon). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon) and [the cost of recording diagnostic evidence](#semantic-instrumentation). |
 
 ## Reading the dates and outcomes
 
@@ -192,6 +192,14 @@ November's work made it cheaper to find series that needed packing. December's m
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Partial |
+
+## Semantic instrumentation
+
+Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Proposed |
 
 ## Current references
 

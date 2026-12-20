@@ -1,0 +1,47 @@
+# 0110 - Semantic instrumentation and agent-assisted observability
+
+**Proposed** · First record: 2026-12-20 (UTC)
+
+Can an agent explain why Watertown did unnecessary work from the records
+alone, at a cost low enough to leave recording on? The [plan](semantic-instrumentation-plan.md)
+sets the order of evaluation: **performance impact first, instrumentation
+style and legibility second, browser and diagnostic tools third**. Sprintr
+is also intended for the OpenTelemetry Arrow dataflow engine (DFE). Its
+workers need a cheap way to record statements even when nobody runs a
+Parquet writer or opens a browser.
+
+## Evidence at proposal time
+
+- [Watertown's recording draft](https://github.com/jmacd/watertown/pull/245)
+  adds opt-in OTAP Parquet capture and a [cold/append example](../../../scripts/record-rollup.sh).
+  A local append produced 2,749 records in **4,376 Parquet files**. The
+  [measurements](semantic-instrumentation-plan.md#what-we-know) describe the
+  workload and file layout. They establish no production latency result.
+- [jmacd/sprintr#3](https://github.com/jmacd/sprintr/pull/3) shipped an
+  explorer for closed recordings. Watertown [pins that merge](https://github.com/jmacd/watertown/commit/722c131a1b9667b9ee015273f3bd79c9c89b74a3).
+  [Borrowed operations](https://github.com/jmacd/sprintr/commit/6123a0e0840c86d8f651387474b5efe927ba8528)
+  and [scoped associations](https://github.com/jmacd/sprintr/commit/008f2cdcfd8f843f6dd6e5e9ce8ba1533ef09568)
+  are subsequent SDK work, outside that pin.
+- [Selfmon](../0088-selfmon/README.md) already measures a growing pond.
+  The [storage investigation](../0093-selfmon-findings/README.md) and
+  [incremental packing](../0109-selfmon-incremental-packing/README.md)
+  supply workloads and independent work counters. [Scriptable analysis](../0092-analysis-cli/README.md)
+  considered machine-readable pond queries. This effort concerns recording
+  and explaining the work of the program itself.
+
+## Outcome
+
+**Next evidence:** compare the direct OTAP statement path with recording off,
+then account for sealing, delivery and the cost to the running application.
+Record the revisions, workload, budgets, measurements and decision here.
+Producer qualification, adoption in the DFE, Watershop collection, Selfmon
+ingestion and independent agent evaluation all remain open. No rollout is
+authorized by this proposal.
+
+## Original documents
+
+| Document | Earliest revision | Merged into main |
+|---|---|---|
+| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) | Pending |
+
+Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)
