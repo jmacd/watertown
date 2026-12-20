@@ -36,10 +36,8 @@ without exporting a record. For slow operations, price a duration summary,
 detail after the threshold and a buffered history from the start separately.
 
 **Future direction (2026-12-20).** [Compile a query into a live diagnostic](semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic).
-A SQL or OPL query could select the Sprintr events needed to maintain a
-view. A z-page could show observed starts with no matching end yet, while
-sampling completed spans by latency bucket. Deferring starts until close
-forgoes that live view.
+A SQL or OPL query could select the Sprintr events needed to show active
+work and independently sample completed spans by latency bucket.
 
 **Continuous recording proposal (2026-12-20).** Use the [DFE as an
 embedded SDK](semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).

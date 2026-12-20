@@ -638,23 +638,10 @@ Show the required capture and estimated memory cost before activation.
 Reject requests that need unavailable fields or exceed policy limits.
 Measure the producer cost against the same decisions written by hand.
 
-A z-page is one possible result. For example, an operator could ask:
-
-> Show spans whose start we've seen but whose end we haven't seen yet.
-> As operations finish, keep a sample of spans in memory for each operation
-> name and latency bucket. Let me follow the same links in both views.
-
-**Start emission and history sampling are independent decisions.** A policy
-can emit starts as spans open. The view lists each observed start as pending
-until it receives the matching end or cancellation, even if the completed
-span is then sampled out. A policy that defers the start until close gives
-up that live view for the span. Show when coverage began and any gaps.
-
-A pending span describes the events observed, not the state of its worker.
-As in a [closed recording][span-pairs], a missing end alone cannot establish
-a deadlock. If the view also receives the wait and acquisition events in
-[Sprintr's lock example][lock-example], a person or agent can follow B to
-the contested lock and its observed holder A.
+For example, a z-page could show active work alongside completed spans
+sampled by latency bucket. A start event with no matching end yet signifies
+active work. The query needs only those events, not an in-memory index of
+all active contexts.
 
 ### A diagnostic contract for agents and people
 
@@ -722,8 +709,6 @@ criteria.
 [dfe-sampler]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#logging-suppression-and-sampling
 [opl]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/query-engine-languages/docs/opl-user-guide/src/introduction.md
 [dfe-query]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/query-engine/README.md#pipeline-definition
-[span-pairs]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/README.md#L408-L416
-[lock-example]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/recording.rs#L161-L199
 [first-use]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L425-L439
 [wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
 [append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581
