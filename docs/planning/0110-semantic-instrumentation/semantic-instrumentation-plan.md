@@ -95,6 +95,72 @@ the caller, including URL formatting, schema serialization, timestamp
 formatting and filter rendering. Report producer and sink costs separately
 and together. Charge queued work and final flush to the run that produced it.
 
+### Who owns an entity?
+
+**A worker must be able to create, use and drop a local entity without
+synchronizing with another worker.** This includes entities created on
+every request, not just repeated mentions of a warmed handle. Pay for
+shared ownership only when the application asks for it. The scope of a
+recorded name (global, scoped or anonymous) and the ownership of the Rust
+handle are independent.
+
+The [Sprintr design][ownership] describes local handles and explicit
+export. The [pinned implementation][handles] still calls a process-wide
+`AtomicU64::try_update` for both anonymous and named handles. Relaxed
+ordering still writes the same cache line. Payloads and identity chains
+use `Arc`; cloning and dropping them updates atomic reference counts.
+Follow those costs through [pending definitions][pending], parent identities,
+[bindings and snapshots][bindings], spans and future wrappers. A zero
+allocation count does not detect an atomic increment.
+
+| Use | Rust contract to demonstrate | Cost to account for |
+|---|---|---|
+| Work on one worker | Borrow `&T`; use owned storage or `Rc` for local aliases. An `Rc`-backed handle and a snapshot retaining it are `!Send` and `!Sync`. | Creation, nested identity, binding, local clone, use and drop have no shared counter, lock or atomic reference counting. |
+| Hand off sole ownership | Move a `Send` value into the receiving task. A move transfers ownership; it does not create another owner. | No shared ownership bookkeeping just to move the value. Measure queue or executor handoff separately. |
+| Refer to an entity elsewhere | Explicitly publish or export an immutable `Send + Sync` reference. A worker that needs only the address takes that value. | Charge publication once. A reference need not keep the original payload alive or acquire the right to close an operation. |
+| Keep several owners | Use an explicit conversion to a shareable representation; use `Arc` when several owners need the same backing storage. | Measure promotion, fan-out, contention and last drop separately. Borrow the shared value for repeated log statements. |
+
+`Send` permits ownership transfer. `Sync` permits sending `&T`. Neither
+trait requests synchronization. A local handle cannot change its auto
+traits at runtime. Wrapping `Rc<T>` in `Arc` does not make it shareable.
+Prefer the [existing local error / transferable reference split][errors]
+as a model. Specify which values cross the boundary before choosing API
+names. Preserve the existing transferable `Context` and `SpanRef` contracts;
+keep local-only captures in a distinct type or borrow scope. `with!`,
+`.scope()` and `.instrument()` must not silently promote local handles.
+
+**Identity across the handoff.** Investigate assigning a disjoint ID
+namespace at worker registration, then using checked worker-local counters.
+Account for registration separately, including schema initialization.
+Check the [schema registry][registry] too: moving initialization to startup
+still leaves a `OnceLock` check if every constructor calls `runtime()`.
+Do not move coordination into a hidden refill or first-use path. Prove
+uniqueness across worker churn and native thread ID reuse; reject exhaustion
+before aliasing an ID. Preserve named-key conflict checks and per-output
+definition acceptance. Export an existing accepted origin when available;
+otherwise publish on the owning worker before handing out a reference.
+A rejected publication leaves the original usable and supplies no target.
+Sharing must not mint a second logical entity.
+
+**Required evidence in CI:**
+
+- Exercise create/drop without a logger, then local aliases, nested names,
+  context capture, repeated mentions and cleanup with a worker-local sink.
+  Compare one worker with many creating unrelated entities. Inspect optimized
+  code and count SDK synchronization operations, including ID assignment
+  and reference counts. Require zero on the local path. Report allocator,
+  registry initialization and sink costs separately, and include them in the
+  application measurement.
+- Compile positive `Send` and `Sync` assertions separately for the intended
+  public types. Compile-fail examples must reject sending a local alias,
+  borrowing it across threads and spawning a future retaining it over
+  `.await` on an executor requiring `Send`. The corresponding local future
+  must work, and a future carrying only transferable bindings must remain
+  `Send` when its underlying work is `Send`.
+- Race readers of the exported reference after dropping the local owner.
+  Verify exact definition resolution, retry after rejection, no duplicate
+  publication from aliases and one close for a transferred operation.
+
 ### Proposed acceptance criteria
 
 - Disabled instrumentation evaluates no diagnostic-only payloads, allocates
@@ -304,6 +370,12 @@ criteria.
 [draft]: https://github.com/jmacd/watertown/pull/245
 [footer]: https://github.com/jmacd/watertown/pull/242
 [goals]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#performance-goals
+[ownership]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#references
+[handles]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/entity.rs
+[registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/runtime.rs#L41-L54
+[pending]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/stream.rs#L68-L143
+[bindings]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/context.rs
+[errors]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/exception.rs#L21-L85
 [encoder]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap.rs
 [reference]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap.rs#L135-L149
 [builder]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/src/lib.rs

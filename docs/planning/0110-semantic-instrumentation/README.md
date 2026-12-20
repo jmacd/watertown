@@ -10,6 +10,11 @@ is also intended for the OpenTelemetry Arrow dataflow engine (DFE). Its
 workers need a cheap way to record statements even when nobody runs a
 Parquet writer or opens a browser.
 
+**Ownership requirement (2026-12-20).** [Local entity creation and use](semantic-instrumentation-plan.md#who-owns-an-entity)
+must incur no synchronization. Measure moving a value, publishing a
+reference and sharing ownership separately. The pinned SDK still uses a
+global ID counter and atomic reference counts; this criterion remains open.
+
 ## Evidence at proposal time
 
 - [Watertown's recording draft](https://github.com/jmacd/watertown/pull/245)
@@ -42,6 +47,6 @@ authorized by this proposal.
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
-| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) | Pending |
+| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | Pending in [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) |
 
 Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)
