@@ -1,0 +1,94 @@
+"""Measure the record-rollup.sh query on independent copies of one pond."""
+
+import csv
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+MODES = ("off", "capture", "batch", "parquet")
+TABLES = ("logs", "log_attrs", "resource_attrs", "scope_attrs")
+
+
+def recording_stats(root):
+    partitions = []
+    file_count = size = 0
+    for table in TABLES:
+        files = list((root / table).glob("_part_id=*/*.parquet"))
+        partitions.append({path.parent.name for path in files})
+        file_count += len(files)
+        size += sum(path.stat().st_size for path in files)
+    if not partitions[0] or any(parts != partitions[0] for parts in partitions):
+        raise RuntimeError("missing or mismatched OTAP partitions")
+    count = subprocess.check_output(
+        ["duckdb", "-batch", "-csv", "-noheader", "-c",
+         "SELECT count(*) FROM read_parquet('logs/_part_id=*/*.parquet')"],
+        cwd=root,
+    )
+    return int(count), len(partitions[0]), file_count, size
+
+
+def measure(command, snapshot, expected, mode):
+    with tempfile.TemporaryDirectory(dir=snapshot.parent) as tmp:
+        pond = shutil.copytree(snapshot, Path(tmp) / "pond")
+        output = Path(tmp) / "recording"
+        env = dict(os.environ, POND=str(pond))
+        if mode == "parquet":
+            env["POND_SPRINTR_DIR"] = str(output)
+        elif mode != "off":
+            env["POND_SPRINTR_BENCH"] = mode
+
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.perf_counter_ns()
+        result = subprocess.run(command, env=env, capture_output=True)
+        wall_ms = (time.perf_counter_ns() - start) / 1e6
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu_ms = (after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime) * 1000
+        sys.stderr.buffer.write(result.stderr)
+        result.check_returncode()
+        if result.stdout != expected:
+            raise RuntimeError(f"{mode}: CSV differs from the unrecorded query")
+
+        rows = batches = files = size = 0
+        if mode == "parquet":
+            rows, batches, files, size = recording_stats(output)
+        elif mode != "off":
+            counters = re.findall(rb"^sprintr_(rows|batches)=(\d+)$", result.stderr, re.M)
+            if [key for key, _ in counters] != [b"rows", b"batches"]:
+                raise RuntimeError("missing counters; build pond with --features sprintr-bench")
+            rows, batches = (int(value) for _, value in counters)
+        if mode != "off" and not rows:
+            raise RuntimeError(f"{mode}: no recorded events")
+        if mode in ("batch", "parquet") and not batches:
+            raise RuntimeError(f"{mode}: no sealed batches")
+        return f"{wall_ms:.3f}", f"{cpu_ms:.3f}", rows, batches, files, size
+
+
+def main(phase, command):
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        snapshot = shutil.copytree(os.environ["POND"], Path(tmp) / "snapshot")
+        # Advance only the original pond's cache for the next input append.
+        expected = subprocess.check_output(command)
+        count = {"cold": 2, "append": 4}[phase]
+        header, row = csv.reader(expected.decode().splitlines())
+        if header != ["buckets", "samples"] or list(map(int, row)) != [count, count]:
+            raise RuntimeError(f"{phase}: unexpected rollup result {expected!r}")
+        Path(f"{phase}.csv").write_bytes(expected)
+        with Path(f"{phase}-measurements.csv").open("x", newline="") as stream:
+            out = csv.writer(stream, lineterminator="\n")
+            out.writerow(("phase", "round", "mode", "wall_ms", "cpu_ms",
+                          "rows", "batches", "parquet_files", "parquet_bytes"))
+            for index in range(len(MODES)):
+                for mode in MODES[index:] + MODES[:index]:
+                    stats = measure(command, snapshot, expected, mode)
+                    out.writerow((phase, index + 1, mode, *stats))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2:])

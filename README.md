@@ -122,6 +122,27 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
   --symbols target/debug/pond
 ```
 
+To measure the same cold and append queries on a performance host:
+
+```bash
+cargo build --release --locked -p cmd --bin pond --features sprintr-bench
+PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
+  bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
+```
+
+Each phase rotates four modes through four rounds on fresh copies of the
+same pond, including its cache. `off` runs the instrumented binary with
+recording disabled. `capture` counts staged events. `batch` also builds
+and seals OTAP batches in memory. `parquet` publishes a normal recording.
+Only the benchmark build recognizes `POND_SPRINTR_BENCH=capture` or `batch`;
+neither mode accepts a recording destination.
+
+The script checks every CSV against the unrecorded answer and writes
+`cold-measurements.csv` and `append-measurements.csv`. Times include
+process startup and final flush, excluding snapshot copies, result checks
+and cleanup. The benchmark discards temporary recordings. Omit `--benchmark`
+to keep the recordings for inspection.
+
 For caller names, keep the exact `pond` binary and its debug information with
 the capture. On macOS and glibc Linux, `pond` saves the originating process's
 module map before publishing the recording. `--symbols FILE` matches the

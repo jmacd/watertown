@@ -2,7 +2,13 @@
 # Two real pond cat processes, using one pond and its persistent rollup cache.
 set -euo pipefail
 
-if [[ $# != 1 ]]; then echo "usage: $0 NEW_DIRECTORY" >&2; exit 2; fi
+measure=
+if [[ ${1:-} == --benchmark ]]; then
+    measure="$(dirname "$(realpath "$0")")/measure-rollup.py"
+    unset POND_SPRINTR_BENCH POND_SPRINTR_LOG
+    shift
+fi
+if [[ $# != 1 ]]; then echo "usage: $0 [--benchmark] NEW_DIRECTORY" >&2; exit 2; fi
 mkdir -- "$1"
 cd -- "$1"
 export POND="$PWD/pond"
@@ -31,6 +37,10 @@ for phase in cold append; do
         FROM range($minute, $minute + 2) t(i) ORDER BY i
     ) TO '$phase.parquet' (FORMAT parquet)"
     pond copy "host+series://$PWD/$phase.parquet" /metrics/cpu.series
-    POND_SPRINTR_DIR="$PWD/$phase" pond cat /reduced/data/res=1m.series \
-        --format=csv --sql "$query" | tee "$phase.csv"
+    command=(pond cat /reduced/data/res=1m.series --format=csv --sql "$query")
+    if [[ -n $measure ]]; then
+        python3 "$measure" "$phase" "${command[@]}"
+    else
+        POND_SPRINTR_DIR="$PWD/$phase" "${command[@]}" | tee "$phase.csv"
+    fi
 done
