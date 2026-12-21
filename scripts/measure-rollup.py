@@ -1,6 +1,7 @@
 """Measure rollup queries and materialization ticks on independent pond copies."""
 
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -12,8 +13,7 @@ import tempfile
 import time
 
 
-PIPELINES = ("pipeline", "threaded")
-WRITERS = ("parquet", *PIPELINES)
+WRITERS = ("threaded", "legible")
 MODES = ("off", "capture", "copy", "queue", "batch", *WRITERS)
 TABLES = ("logs", "log_attrs", "resource_attrs", "scope_attrs")
 LOCK = ("calls", "contended", "wait_ns", "max_wait_ns", "held_ns")
@@ -56,7 +56,34 @@ def pipeline_stats(root):
     return rows, batches
 
 
+def legible_stats(root, depth):
+    path = root / "sprintr.jsonl"
+    if any((root / table).exists() for table in TABLES):
+        raise RuntimeError("legible recording created OTAP tables")
+    stack_bytes = rows = 0
+    with path.open("rb") as stream:
+        for line in stream:
+            event = json.loads(line)
+            if "otel" in event or not line.endswith(b"\n"):
+                raise RuntimeError("expected a complete native Sprintr line")
+            if not rows:
+                owner = event["attrs"]["watertown.process"]["$ref"]
+                if not owner.startswith("log.process:") or owner not in event["defs"]:
+                    raise RuntimeError("missing execution identity on the startup record")
+            stack = event["attrs"]["log.stack"]
+            if bool(stack) != bool(depth) or len(stack) > depth:
+                raise RuntimeError(f"unexpected legible stack for depth {depth}")
+            stack_bytes += len(json.dumps(stack, separators=(",", ":")))
+            rows += 1
+    subprocess.run(["sprintr", "replay", path], check=True, stdout=subprocess.DEVNULL)
+    return rows, 0, 1, path.stat().st_size, stack_bytes
+
+
 def recording_stats(root, mode, depth):
+    if len(list(root.glob("modules-*.json"))) != int(depth > 0):
+        raise RuntimeError(f"{mode}: inconsistent module maps for depth {depth}")
+    if mode == "legible":
+        return legible_stats(root, depth)
     partitions = []
     file_count = size = 0
     for table in TABLES:
@@ -66,17 +93,9 @@ def recording_stats(root, mode, depth):
         size += sum(path.stat().st_size for path in files)
     if not partitions[0] or any(parts != partitions[0] for parts in partitions):
         raise RuntimeError("missing or mismatched OTAP partitions")
-    if mode in PIPELINES:
-        if file_count != len(TABLES):
-            raise RuntimeError(f"expected one file per OTAP table, got {file_count} files")
-        rows, batches = pipeline_stats(root)
-    else:
-        rows = int(subprocess.check_output(
-            ["duckdb", "-batch", "-csv", "-noheader", "-c",
-             "SELECT count(*) FROM read_parquet('logs/_part_id=*/*.parquet')"],
-            cwd=root,
-        ))
-        batches = len(partitions[0])
+    if file_count != len(TABLES):
+        raise RuntimeError(f"expected one file per OTAP table, got {file_count} files")
+    rows, batches = pipeline_stats(root)
     stacks = subprocess.check_output(
         ["duckdb", "-batch", "-csv", "-noheader", "-c", """
             SELECT count(ser), sum(octet_length(ser))
@@ -86,8 +105,8 @@ def recording_stats(root, mode, depth):
         cwd=root, text=True,
     )
     stack_rows, stack_bytes = map(int, stacks.split(","))
-    if stack_rows != rows or len(list(root.glob("modules-*.json"))) != int(depth > 0):
-        raise RuntimeError(f"{mode}: inconsistent stack rows or module maps for depth {depth}")
+    if stack_rows != rows:
+        raise RuntimeError(f"{mode}: inconsistent stack rows for depth {depth}")
     return rows, batches, file_count, size, stack_bytes
 
 
@@ -149,7 +168,8 @@ def measure(command, snapshot, expected, mode, depth, phase, profile=False):
             env["POND_SPRINTR_STACK_DEPTH"] = str(depth)
         if mode in WRITERS:
             env["POND_SPRINTR_DIR"] = str(output)
-            if mode in PIPELINES:
+            # Exercise both the default and the explicit threaded spelling.
+            if mode == "legible" or profile:
                 env["POND_SPRINTR_WRITER"] = mode
         elif mode != "off":
             env["POND_SPRINTR_BENCH"] = mode
@@ -177,10 +197,10 @@ def measure(command, snapshot, expected, mode, depth, phase, profile=False):
             rows, stack_bytes, batches = (int(value) for _, value in counters)
         if mode != "off" and not rows:
             raise RuntimeError(f"{mode}: no recorded events")
-        if mode in ("batch", *WRITERS) and not batches:
+        if mode in ("batch", "threaded") and not batches:
             raise RuntimeError(f"{mode}: no sealed batches")
-        # Even at depth zero, each log contains the one-byte CBOR empty array.
-        if (depth == 0 and stack_bytes != rows) or (depth and stack_bytes <= rows):
+        empty_bytes = rows * (2 if mode == "legible" else 1)
+        if (depth == 0 and stack_bytes != empty_bytes) or (depth and stack_bytes <= empty_bytes):
             raise RuntimeError(f"{mode}: unexpected stack payload for depth {depth}")
         if profile:
             return rows, *profile_stats(result.stderr, mode, rows)
@@ -192,7 +212,7 @@ def main(phase, command):
         snapshot = shutil.copytree(os.environ["POND"], Path(tmp) / "snapshot")
         if phase in SCHEDULED:
             expected = series("/metrics/cpu.series", os.environ["POND"])
-            modes = ("off", "copy", "queue", *PIPELINES)
+            modes = ("off", "copy", "queue", *WRITERS)
         else:
             # Advance only the original pond's cache for the next input append.
             expected = subprocess.check_output(command)
@@ -205,25 +225,25 @@ def main(phase, command):
         with Path(f"{phase}-measurements.csv").open("x", newline="") as stream:
             out = csv.writer(stream, lineterminator="\n")
             out.writerow(("phase", "round", "mode", "stack_depth", "wall_ms", "cpu_ms",
-                          "rows", "batches", "parquet_files", "parquet_bytes", "stack_bytes"))
+                          "rows", "batches", "data_files", "data_bytes", "stack_bytes"))
             for index in range(len(modes)):
                 # Keep each pair adjacent, alternating which depth runs first.
                 depths = (0, 10) if index % 2 == 0 else (10, 0)
-                pipeline_rows = set()
+                recording_rows = set()
                 for mode in modes[index:] + modes[:index]:
                     for depth in (None,) if mode == "off" else depths:
                         stats = measure(command, snapshot, expected, mode, depth, phase)
-                        if mode in PIPELINES:
-                            pipeline_rows.add(stats[2])
+                        if mode in WRITERS:
+                            recording_rows.add(stats[2])
                         out.writerow((phase, index + 1, mode, depth, *stats))
-                if len(pipeline_rows) != 1:
-                    raise RuntimeError(f"{phase}: pipeline event counts differ: {pipeline_rows}")
+                if len(recording_rows) != 1:
+                    raise RuntimeError(f"{phase}: recording event counts differ: {recording_rows}")
 
         # Keep profiling clocks and try_lock out of the timed comparison.
         with Path(f"{phase}-profiles.csv").open("x", newline="") as stream:
             out = csv.writer(stream, lineterminator="\n")
             out.writerow(("phase", "round", "mode", "stack_depth", "rows", *LOCK, *QUEUE))
-            probes = ("copy", "queue", *PIPELINES)
+            probes = ("copy", "queue", "threaded")
             for index in range(len(probes)):
                 for mode in probes[index:] + probes[:index]:
                     for depth in (0, 10):

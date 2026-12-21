@@ -29,6 +29,7 @@ jobs:
           unzip duckdb.zip duckdb
           chmod +x duckdb
       - run: cargo build --locked --release -p cmd --bin pond --features sprintr-bench
+      - run: cargo build --locked --release --manifest-path sprintr/Cargo.toml --target-dir target -p sprintr-cli
       - name: Compare rollup queries and scheduled materialization ticks
         env:
           TOKIO_WORKER_THREADS: "4"

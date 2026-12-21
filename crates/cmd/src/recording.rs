@@ -5,15 +5,12 @@
 use anyhow::{Context as _, Result};
 use datafusion_common_runtime::{JoinSetTracer, set_join_set_tracer};
 use futures::future::BoxFuture;
-use sprintr_otap::{
-    BatchSink, Logger,
-    recording::{create_tables, pipeline_logger, write_partition},
-};
-use sprintr_prototype::{
-    Context, Instrument,
-    otap::{ProcessRecording, Sink},
-    span,
-};
+use sprintr_otap::recording::{create_tables, start_pipeline};
+#[cfg(feature = "sprintr-bench")]
+use sprintr_otap::{BatchSink, Logger};
+#[cfg(feature = "sprintr-bench")]
+use sprintr_prototype::otap::Sink;
+use sprintr_prototype::{Context, Instrument, ProcessRecording, is_writing, span};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::Any, fs, path::Path};
@@ -33,13 +30,13 @@ struct Outputs {
 impl log::Log for Outputs {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
         self.stderr.enabled(m)
-            || (!sprintr_prototype::otap::is_writing()
+            || (!is_writing()
                 && self.capture.filter.enabled(m)
                 && *self.capture.active.read().expect("capture gate poisoned"))
     }
     fn log(&self, r: &log::Record<'_>) {
         self.stderr.log(r);
-        if sprintr_prototype::otap::is_writing() || !self.capture.filter.matches(r) {
+        if is_writing() || !self.capture.filter.matches(r) {
             return;
         }
         let active = self.capture.active.read().expect("capture gate poisoned");
@@ -151,6 +148,7 @@ fn configure_stack() -> Result<usize> {
     Ok(depth)
 }
 
+#[cfg(feature = "sprintr-bench")]
 fn batch_sink(
     publish: impl FnMut(&sprintr_otap::Logs) -> std::io::Result<()> + Send + 'static,
 ) -> Result<impl Sink + Send> {
@@ -199,8 +197,31 @@ fn run(
             Err(command.context(format!("recording also failed: {recording}")))
         }
         (result, Ok(())) => result,
-        (Ok(()), Err(e)) => Err(e).context("could not publish OTAP recording"),
+        (Ok(()), Err(e)) => Err(e).context("could not publish Sprintr recording"),
     }
+}
+
+fn start_legible(directory: &Path) -> Result<ProcessRecording> {
+    sprintr_prototype::attributes! {
+        /// Execution identity used by qualified Sprintr references
+        log_guid: str = "log.guid";
+        /// Process producing this recording
+        origin_process: entity(process) = "watertown.process";
+    }
+    sprintr_prototype::entities! {
+        /// A process execution
+        #[named(global, id = log_guid)]
+        process = "log.process";
+    }
+
+    // The JSON reader discovers the owner of qualified links from startup.
+    let guid = utilities::recording::execution_guid();
+    let owner = process.named(format!("{guid:032x}"), serde_json::json!({}))?;
+    let file = fs::File::create_new(directory.join("sprintr.jsonl"))?;
+    let writer = std::io::BufWriter::new(file);
+    Ok(origin_process
+        .context(&owner)?
+        .in_scope(|| sprintr_prototype::start_legible(writer, RECORD_BYTES))?)
 }
 
 pub(super) fn record(
@@ -220,33 +241,26 @@ pub(super) fn record(
     let staging = tempfile::Builder::new()
         .prefix(".pond-recording-")
         .tempdir_in(parent)?;
-    create_tables(staging.path())?;
     let start = || {
-        let directory = staging.path().to_owned();
-        match std::env::var("POND_SPRINTR_WRITER") {
-            Ok(mode) if mode == "pipeline" || mode == "threaded" => {
-                let logger = pipeline_logger(
-                    &directory,
-                    utilities::recording::execution_guid(),
-                    SCOPE.into(),
-                    BATCH_ROWS,
-                    BATCH_BYTES,
-                    RECORD_BYTES,
-                )?;
-                if mode == "threaded" {
-                    Ok(logger.start_threaded()?)
-                } else {
-                    Ok(logger.start_process()?)
-                }
+        let directory = staging.path();
+        if let Some(mode) = std::env::var_os("POND_SPRINTR_WRITER") {
+            if mode == "legible" {
+                return start_legible(directory);
             }
-            Err(std::env::VarError::NotPresent) => {
-                let sink = batch_sink(move |batch| write_partition(&directory, batch))?;
-                Ok(Logger::new(sink, RECORD_BYTES).start_process()?)
-            }
-            _ => {
-                anyhow::bail!("set POND_SPRINTR_WRITER to pipeline or threaded, or leave it unset")
-            }
+            anyhow::ensure!(
+                mode == "threaded",
+                "POND_SPRINTR_WRITER must be threaded or legible"
+            );
         }
+        create_tables(directory)?;
+        Ok(start_pipeline(
+            directory,
+            utilities::recording::execution_guid(),
+            SCOPE.into(),
+            BATCH_ROWS,
+            BATCH_BYTES,
+            RECORD_BYTES,
+        )?)
     };
     run(start, log_capture, work, |depth| {
         // Return PCs are meaningful only in this execution's address space.
