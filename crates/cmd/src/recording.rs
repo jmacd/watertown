@@ -254,6 +254,7 @@ pub(super) fn record(
 
 #[cfg(feature = "sprintr-bench")]
 pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    use sprintr_otap::recording::benchmark::{copy_sink, queue_sink};
     use sprintr_prototype::otap::LogRow;
     use std::hint::black_box;
     use std::io::{self, Write};
@@ -261,46 +262,68 @@ pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()
 
     struct Counter<S> {
         rows: usize,
-        batches: Option<S>,
+        stack_bytes: usize,
+        sink: Option<S>,
     }
 
     impl<S: Sink> Sink for Counter<S> {
         fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
-            if let Some(sink) = &mut self.batches {
+            let stack_bytes = row.stack.len();
+            if let Some(sink) = &mut self.sink {
                 sink.accept(row)?;
             } else {
                 _ = black_box(&row);
             }
             self.rows += 1;
+            self.stack_bytes += stack_bytes;
             Ok(())
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if let Some(sink) = &mut self.batches {
+            if let Some(sink) = &mut self.sink {
                 sink.flush()?;
             }
             if self.rows != 0 {
-                writeln!(io::stderr().lock(), "sprintr_rows={}", self.rows)?;
+                writeln!(
+                    io::stderr().lock(),
+                    "sprintr_rows={}\nsprintr_stack_bytes={}",
+                    self.rows,
+                    self.stack_bytes
+                )?;
                 self.rows = 0;
+                self.stack_bytes = 0;
             }
             Ok(())
         }
     }
 
+    fn counted(sink: Option<impl Sink + Send + 'static>) -> Result<ProcessRecording> {
+        let counter = Counter {
+            rows: 0,
+            stack_bytes: 0,
+            sink,
+        };
+        Ok(Logger::new(counter, RECORD_BYTES).start_process()?)
+    }
+
     let sealed = Arc::new(AtomicUsize::new(0));
-    let batches = match mode.to_str() {
-        Some("capture") => None,
-        Some("batch") => {
-            let sealed = Arc::clone(&sealed);
-            Some(batch_sink(move |logs| {
-                _ = black_box(logs);
-                _ = sealed.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })?)
-        }
-        _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture or batch"),
+    let start = || {
+        let sink = match mode.to_str() {
+            Some("capture") => None,
+            Some("copy") => return counted(Some(copy_sink())),
+            Some("queue") => return counted(Some(queue_sink(BATCH_BYTES)?)),
+            Some("batch") => {
+                let sealed = Arc::clone(&sealed);
+                Some(batch_sink(move |logs| {
+                    _ = black_box(logs);
+                    _ = sealed.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })?)
+            }
+            _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture, copy, queue or batch"),
+        };
+        counted(sink)
     };
-    let start = || Ok(Logger::new(Counter { rows: 0, batches }, RECORD_BYTES).start_process()?);
     run(start, None, work, |_| {
         writeln!(
             io::stderr().lock(),

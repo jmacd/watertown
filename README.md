@@ -143,15 +143,25 @@ PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
   bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
 ```
 
-Each phase rotates five modes through five rounds on fresh copies of the
-same pond, including its cache. `off` runs the instrumented binary with
-recording disabled. `capture` counts staged events. `batch` also builds
-and seals OTAP batches in memory. `parquet` publishes a synchronous recording.
-`pipeline` publishes through the mixed-thread writer. For this small fixture,
-the script requires four pipeline files and checks that each record joins
-to a unique execution, thread and sequence across batches.
-Only the benchmark build recognizes `POND_SPRINTR_BENCH=capture` or `batch`;
-neither mode accepts a recording destination.
+Each phase rotates seven modes through seven rounds on fresh copies of the
+same pond and cache. `off` measures the same binary with recording disabled.
+Each enabled mode runs twice per round, with stack depths 0 and 10, alternating
+which depth runs first. Use a host with native stack support.
+
+| Mode | Work included after staging the event |
+|---|---|
+| `capture` | Count only |
+| `copy` | Copy into a reusable event buffer |
+| `queue` | Copy, enqueue, drain on a worker and recycle buffers |
+| `batch` | Build and seal synchronous OTAP batches in memory |
+| `parquet` | Publish a synchronous recording |
+| `pipeline` | Copy, enqueue, batch across threads and publish through DFE |
+
+Only the benchmark build recognizes `POND_SPRINTR_BENCH` for the first four
+discard modes. None accepts a recording destination. For this small fixture,
+the script requires four pipeline files and checks each record's unique
+execution, thread and sequence address. `stack_bytes` counts the encoded
+stack arrays before compression, including one byte per empty array.
 
 The script checks every CSV against the unrecorded answer and writes
 `cold-measurements.csv` and `append-measurements.csv`. Times include

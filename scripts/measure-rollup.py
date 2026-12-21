@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-MODES = ("off", "capture", "batch", "parquet", "pipeline")
+MODES = ("off", "capture", "copy", "queue", "batch", "parquet", "pipeline")
 TABLES = ("logs", "log_attrs", "resource_attrs", "scope_attrs")
 
 
@@ -45,7 +45,7 @@ def pipeline_stats(root):
     return rows, batches
 
 
-def recording_stats(root, mode):
+def recording_stats(root, mode, depth):
     partitions = []
     file_count = size = 0
     for table in TABLES:
@@ -66,14 +66,27 @@ def recording_stats(root, mode):
             cwd=root,
         ))
         batches = len(partitions[0])
-    return rows, batches, file_count, size
+    stacks = subprocess.check_output(
+        ["duckdb", "-batch", "-csv", "-noheader", "-c", """
+            SELECT count(ser), sum(octet_length(ser))
+            FROM read_parquet('log_attrs/_part_id=*/*.parquet')
+            WHERE key = 'log.stack'
+        """],
+        cwd=root, text=True,
+    )
+    stack_rows, stack_bytes = map(int, stacks.split(","))
+    if stack_rows != rows or len(list(root.glob("modules-*.json"))) != int(depth > 0):
+        raise RuntimeError(f"{mode}: inconsistent stack rows or module maps for depth {depth}")
+    return rows, batches, file_count, size, stack_bytes
 
 
-def measure(command, snapshot, expected, mode):
+def measure(command, snapshot, expected, mode, depth):
     with tempfile.TemporaryDirectory(dir=snapshot.parent) as tmp:
         pond = shutil.copytree(snapshot, Path(tmp) / "pond")
         output = Path(tmp) / "recording"
         env = dict(os.environ, POND=str(pond))
+        if depth is not None:
+            env["POND_SPRINTR_STACK_DEPTH"] = str(depth)
         if mode in ("parquet", "pipeline"):
             env["POND_SPRINTR_DIR"] = str(output)
             if mode == "pipeline":
@@ -92,19 +105,22 @@ def measure(command, snapshot, expected, mode):
         if result.stdout != expected:
             raise RuntimeError(f"{mode}: CSV differs from the unrecorded query")
 
-        rows = batches = files = size = 0
+        rows = batches = files = size = stack_bytes = 0
         if mode in ("parquet", "pipeline"):
-            rows, batches, files, size = recording_stats(output, mode)
+            rows, batches, files, size, stack_bytes = recording_stats(output, mode, depth)
         elif mode != "off":
-            counters = re.findall(rb"^sprintr_(rows|batches)=(\d+)$", result.stderr, re.M)
-            if [key for key, _ in counters] != [b"rows", b"batches"]:
+            counters = re.findall(rb"^sprintr_(rows|stack_bytes|batches)=(\d+)$", result.stderr, re.M)
+            if [key for key, _ in counters] != [b"rows", b"stack_bytes", b"batches"]:
                 raise RuntimeError("missing counters; build pond with --features sprintr-bench")
-            rows, batches = (int(value) for _, value in counters)
+            rows, stack_bytes, batches = (int(value) for _, value in counters)
         if mode != "off" and not rows:
             raise RuntimeError(f"{mode}: no recorded events")
         if mode in ("batch", "parquet", "pipeline") and not batches:
             raise RuntimeError(f"{mode}: no sealed batches")
-        return f"{wall_ms:.3f}", f"{cpu_ms:.3f}", rows, batches, files, size
+        # Even at depth zero, each log contains the one-byte CBOR empty array.
+        if (depth == 0 and stack_bytes != rows) or (depth and stack_bytes <= rows):
+            raise RuntimeError(f"{mode}: unexpected stack payload for depth {depth}")
+        return f"{wall_ms:.3f}", f"{cpu_ms:.3f}", rows, batches, files, size, stack_bytes
 
 
 def main(phase, command):
@@ -119,12 +135,15 @@ def main(phase, command):
         Path(f"{phase}.csv").write_bytes(expected)
         with Path(f"{phase}-measurements.csv").open("x", newline="") as stream:
             out = csv.writer(stream, lineterminator="\n")
-            out.writerow(("phase", "round", "mode", "wall_ms", "cpu_ms",
-                          "rows", "batches", "parquet_files", "parquet_bytes"))
+            out.writerow(("phase", "round", "mode", "stack_depth", "wall_ms", "cpu_ms",
+                          "rows", "batches", "parquet_files", "parquet_bytes", "stack_bytes"))
             for index in range(len(MODES)):
+                # Keep each pair adjacent, alternating which depth runs first.
+                depths = (0, 10) if index % 2 == 0 else (10, 0)
                 for mode in MODES[index:] + MODES[:index]:
-                    stats = measure(command, snapshot, expected, mode)
-                    out.writerow((phase, index + 1, mode, *stats))
+                    for depth in (None,) if mode == "off" else depths:
+                        stats = measure(command, snapshot, expected, mode, depth)
+                        out.writerow((phase, index + 1, mode, depth, *stats))
 
 
 if __name__ == "__main__":
