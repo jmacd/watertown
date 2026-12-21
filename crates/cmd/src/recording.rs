@@ -7,9 +7,14 @@ use datafusion_common_runtime::{JoinSetTracer, set_join_set_tracer};
 use futures::future::BoxFuture;
 use sprintr_otap::{
     BatchSink, Logger,
-    recording::{create_tables, write_partition},
+    recording::{create_tables, start_pipeline, write_partition},
 };
-use sprintr_prototype::{Context, Instrument, otap::Sink, span};
+use sprintr_prototype::{
+    Context, Instrument,
+    otap::{ProcessRecording, Sink},
+    span,
+};
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::Any, fs, path::Path};
 
@@ -129,26 +134,31 @@ fn record_tokio_id() {
     }
 }
 
+const SCOPE: &str = "watertown";
+const BATCH_ROWS: NonZeroU16 = NonZeroU16::new(1024).expect("nonzero row budget");
+const BATCH_BYTES: NonZeroUsize = NonZeroUsize::new(8 << 20).expect("nonzero batch budget");
+const RECORD_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).expect("nonzero record budget");
+
 fn batch_sink(
     publish: impl FnMut(&sprintr_otap::Logs) -> std::io::Result<()> + Send + 'static,
 ) -> Result<impl Sink + Send> {
     Ok(BatchSink::new(
         utilities::recording::execution_guid(),
-        "watertown".into(),
-        1024u16.try_into()?,
-        (8usize << 20).try_into()?,
+        SCOPE.into(),
+        BATCH_ROWS,
+        BATCH_BYTES,
         publish,
     )?)
 }
 
 fn run(
-    sink: impl Sink + Send + 'static,
+    start: impl FnOnce() -> Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
     work: impl FnOnce() -> Result<()>,
     publish: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<()> {
     set_join_set_tracer(&DataFusionTasks)?;
-    let recorder = Logger::new(sink, (256usize << 10).try_into()?).start_process()?;
+    let recorder = start()?;
     if let Some(logs) = &log_capture {
         *logs.active.write().expect("capture gate poisoned") = true;
     }
@@ -193,9 +203,25 @@ pub(super) fn record(
         .prefix(".pond-recording-")
         .tempdir_in(parent)?;
     create_tables(staging.path())?;
-    let directory = staging.path().to_owned();
-    let sink = batch_sink(move |batch| write_partition(&directory, batch))?;
-    run(sink, log_capture, work, || {
+    let start = || {
+        let directory = staging.path().to_owned();
+        match std::env::var("POND_SPRINTR_WRITER") {
+            Ok(mode) if mode == "pipeline" => Ok(start_pipeline(
+                &directory,
+                utilities::recording::execution_guid(),
+                SCOPE.into(),
+                BATCH_ROWS,
+                BATCH_BYTES,
+                RECORD_BYTES,
+            )?),
+            Err(std::env::VarError::NotPresent) => {
+                let sink = batch_sink(move |batch| write_partition(&directory, batch))?;
+                Ok(Logger::new(sink, RECORD_BYTES).start_process()?)
+            }
+            _ => anyhow::bail!("set POND_SPRINTR_WRITER=pipeline or leave it unset"),
+        }
+    };
+    run(start, log_capture, work, || {
         // Return PCs are meaningful only in this execution's address space.
         if sprintr_prototype::DEFAULT_STACK_DEPTH != 0 {
             let guid = utilities::recording::execution_guid();
@@ -261,7 +287,8 @@ pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()
         }
         _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture or batch"),
     };
-    run(Counter { rows: 0, batches }, None, work, || {
+    let start = || Ok(Logger::new(Counter { rows: 0, batches }, RECORD_BYTES).start_process()?);
+    run(start, None, work, || {
         writeln!(
             io::stderr().lock(),
             "sprintr_batches={}",
