@@ -7,7 +7,7 @@ use datafusion_common_runtime::{JoinSetTracer, set_join_set_tracer};
 use futures::future::BoxFuture;
 use sprintr_otap::{
     BatchSink, Logger,
-    recording::{create_tables, start_pipeline, write_partition},
+    recording::{create_tables, pipeline_logger, write_partition},
 };
 use sprintr_prototype::{
     Context, Instrument,
@@ -224,19 +224,28 @@ pub(super) fn record(
     let start = || {
         let directory = staging.path().to_owned();
         match std::env::var("POND_SPRINTR_WRITER") {
-            Ok(mode) if mode == "pipeline" => Ok(start_pipeline(
-                &directory,
-                utilities::recording::execution_guid(),
-                SCOPE.into(),
-                BATCH_ROWS,
-                BATCH_BYTES,
-                RECORD_BYTES,
-            )?),
+            Ok(mode) if mode == "pipeline" || mode == "threaded" => {
+                let logger = pipeline_logger(
+                    &directory,
+                    utilities::recording::execution_guid(),
+                    SCOPE.into(),
+                    BATCH_ROWS,
+                    BATCH_BYTES,
+                    RECORD_BYTES,
+                )?;
+                if mode == "threaded" {
+                    Ok(logger.start_threaded()?)
+                } else {
+                    Ok(logger.start_process()?)
+                }
+            }
             Err(std::env::VarError::NotPresent) => {
                 let sink = batch_sink(move |batch| write_partition(&directory, batch))?;
                 Ok(Logger::new(sink, RECORD_BYTES).start_process()?)
             }
-            _ => anyhow::bail!("set POND_SPRINTR_WRITER=pipeline or leave it unset"),
+            _ => {
+                anyhow::bail!("set POND_SPRINTR_WRITER to pipeline or threaded, or leave it unset")
+            }
         }
     };
     run(start, log_capture, work, |depth| {

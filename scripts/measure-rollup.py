@@ -12,7 +12,9 @@ import tempfile
 import time
 
 
-MODES = ("off", "capture", "copy", "queue", "batch", "parquet", "pipeline")
+PIPELINES = ("pipeline", "threaded")
+WRITERS = ("parquet", *PIPELINES)
+MODES = ("off", "capture", "copy", "queue", "batch", *WRITERS)
 TABLES = ("logs", "log_attrs", "resource_attrs", "scope_attrs")
 LOCK = ("calls", "contended", "wait_ns", "max_wait_ns", "held_ns")
 QUEUE = ("attempts", "rejected", "reused", "payload_bytes", "peak_pending_bytes",
@@ -29,8 +31,11 @@ def pipeline_stats(root):
               WHERE key = 'log.guid'),
         s AS (SELECT parent_id, "int" AS tid FROM read_parquet('scope_attrs/_part_id=*/*.parquet')
               WHERE key = 'log.thread'),
-        a AS (SELECT parent_id, "int" AS seq FROM read_parquet('log_attrs/_part_id=*/*.parquet')
-              WHERE key = 'log.record')
+        attrs AS (SELECT parent_id, key, "int" AS val FROM read_parquet('log_attrs/_part_id=*/*.parquet')),
+        a AS (SELECT parent_id, val AS seq FROM attrs WHERE key = 'log.record'),
+        st AS (SELECT parent_id, val AS stmt FROM attrs WHERE key = 'log.statement'),
+        defs AS (SELECT key FROM attrs WHERE starts_with(key, 'defs.log.statement:')
+                 GROUP BY key HAVING count(*) = 1)
         SELECT (SELECT count(*) FROM logs), (SELECT count(*) FROM r), (SELECT count(*) FROM s),
                count(DISTINCT r.parent_id), count(DISTINCT s.parent_id),
                count(*), count(DISTINCT l.id), count(DISTINCT (guid, tid, seq))
@@ -38,6 +43,8 @@ def pipeline_stats(root):
         JOIN r ON l.resource.id = r.parent_id
         JOIN s ON l.scope.id = s.parent_id
         JOIN a ON l.id = a.parent_id
+        JOIN st ON l.id = st.parent_id
+        JOIN defs ON defs.key = concat('defs.log.statement:', st.stmt)
         WHERE guid IS NOT NULL AND tid > 0 AND seq >= 0
     """
     counts = subprocess.check_output(
@@ -45,7 +52,7 @@ def pipeline_stats(root):
     )
     rows, batches, scopes, used_batches, used_scopes, joined, ids, addresses = map(int, counts.split(","))
     if (batches, scopes) != (used_batches, used_scopes) or not rows == joined == ids == addresses:
-        raise RuntimeError(f"invalid cross-batch resource, scope or record joins: {counts}")
+        raise RuntimeError(f"invalid resource, scope, record or statement joins: {counts}")
     return rows, batches
 
 
@@ -59,7 +66,7 @@ def recording_stats(root, mode, depth):
         size += sum(path.stat().st_size for path in files)
     if not partitions[0] or any(parts != partitions[0] for parts in partitions):
         raise RuntimeError("missing or mismatched OTAP partitions")
-    if mode == "pipeline":
+    if mode in PIPELINES:
         if file_count != len(TABLES):
             raise RuntimeError(f"expected one file per OTAP table, got {file_count} files")
         rows, batches = pipeline_stats(root)
@@ -92,11 +99,16 @@ def profile_stats(stderr, mode, rows):
             raise RuntimeError(f"{mode}: expected one {label} profile, got {matches}")
         return tuple(map(int, matches[0]))
 
-    lock = read("lock", LOCK)
-    # Startup announces the logger through a scoped writer, before installation.
-    calls, contended, wait, max_wait, _ = lock
-    if not 0 < calls < rows or contended > calls or max_wait > wait:
-        raise RuntimeError(f"{mode}: inconsistent lock profile {lock} for {rows} events")
+    if mode == "threaded":
+        if b"sprintr_lock " in stderr:
+            raise RuntimeError("threaded producers unexpectedly used the serialized process writer")
+        lock = (None,) * len(LOCK)
+    else:
+        lock = read("lock", LOCK)
+        # Startup announces the logger through a scoped writer, before installation.
+        calls, contended, wait, max_wait, _ = lock
+        if not 0 < calls < rows or contended > calls or max_wait > wait:
+            raise RuntimeError(f"{mode}: inconsistent lock profile {lock} for {rows} events")
     if mode == "copy":
         return lock + (None,) * len(QUEUE)
     queue = read("queue", QUEUE)
@@ -135,10 +147,10 @@ def measure(command, snapshot, expected, mode, depth, phase, profile=False):
             env["POND_SPRINTR_PROFILE"] = "1"
         if depth is not None:
             env["POND_SPRINTR_STACK_DEPTH"] = str(depth)
-        if mode in ("parquet", "pipeline"):
+        if mode in WRITERS:
             env["POND_SPRINTR_DIR"] = str(output)
-            if mode == "pipeline":
-                env["POND_SPRINTR_WRITER"] = "pipeline"
+            if mode in PIPELINES:
+                env["POND_SPRINTR_WRITER"] = mode
         elif mode != "off":
             env["POND_SPRINTR_BENCH"] = mode
 
@@ -156,7 +168,7 @@ def measure(command, snapshot, expected, mode, depth, phase, profile=False):
             raise RuntimeError(f"{mode}: CSV differs from the unrecorded query")
 
         rows = batches = files = size = stack_bytes = 0
-        if mode in ("parquet", "pipeline"):
+        if mode in WRITERS:
             rows, batches, files, size, stack_bytes = recording_stats(output, mode, depth)
         elif mode != "off":
             counters = re.findall(rb"^sprintr_(rows|stack_bytes|batches)=(\d+)$", result.stderr, re.M)
@@ -165,7 +177,7 @@ def measure(command, snapshot, expected, mode, depth, phase, profile=False):
             rows, stack_bytes, batches = (int(value) for _, value in counters)
         if mode != "off" and not rows:
             raise RuntimeError(f"{mode}: no recorded events")
-        if mode in ("batch", "parquet", "pipeline") and not batches:
+        if mode in ("batch", *WRITERS) and not batches:
             raise RuntimeError(f"{mode}: no sealed batches")
         # Even at depth zero, each log contains the one-byte CBOR empty array.
         if (depth == 0 and stack_bytes != rows) or (depth and stack_bytes <= rows):
@@ -180,7 +192,7 @@ def main(phase, command):
         snapshot = shutil.copytree(os.environ["POND"], Path(tmp) / "snapshot")
         if phase in SCHEDULED:
             expected = series("/metrics/cpu.series", os.environ["POND"])
-            modes = ("off", "copy", "queue", "pipeline")
+            modes = ("off", "copy", "queue", *PIPELINES)
         else:
             # Advance only the original pond's cache for the next input append.
             expected = subprocess.check_output(command)
@@ -197,16 +209,21 @@ def main(phase, command):
             for index in range(len(modes)):
                 # Keep each pair adjacent, alternating which depth runs first.
                 depths = (0, 10) if index % 2 == 0 else (10, 0)
+                pipeline_rows = set()
                 for mode in modes[index:] + modes[:index]:
                     for depth in (None,) if mode == "off" else depths:
                         stats = measure(command, snapshot, expected, mode, depth, phase)
+                        if mode in PIPELINES:
+                            pipeline_rows.add(stats[2])
                         out.writerow((phase, index + 1, mode, depth, *stats))
+                if len(pipeline_rows) != 1:
+                    raise RuntimeError(f"{phase}: pipeline event counts differ: {pipeline_rows}")
 
         # Keep profiling clocks and try_lock out of the timed comparison.
         with Path(f"{phase}-profiles.csv").open("x", newline="") as stream:
             out = csv.writer(stream, lineterminator="\n")
             out.writerow(("phase", "round", "mode", "stack_depth", "rows", *LOCK, *QUEUE))
-            probes = ("copy", "queue", "pipeline")
+            probes = ("copy", "queue", *PIPELINES)
             for index in range(len(probes)):
                 for mode in probes[index:] + probes[:index]:
                     for depth in (0, 10):
