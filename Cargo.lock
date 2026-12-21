@@ -4579,6 +4579,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5193,6 +5202,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nonempty"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5558,7 +5579,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "otel-arrow-dfe-channel"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -5566,7 +5587,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-component-inventory-syntax"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -5574,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-config"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "byte-unit",
  "hashbrown 0.17.1",
@@ -5593,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-core-nodes"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -5615,7 +5636,7 @@ dependencies = [
  "libc",
  "linkme",
  "memchr",
- "nix",
+ "nix 0.32.0",
  "object_store",
  "otel-arrow-dfe-channel",
  "otel-arrow-dfe-config",
@@ -5656,7 +5677,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-engine"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -5670,7 +5691,7 @@ dependencies = [
  "http",
  "linkme",
  "memory-stats",
- "nix",
+ "nix 0.32.0",
  "otel-arrow-dfe-channel",
  "otel-arrow-dfe-component-inventory-syntax",
  "otel-arrow-dfe-config",
@@ -5693,7 +5714,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-engine-macros"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "otel-arrow-dfe-component-inventory-syntax",
  "proc-macro2",
@@ -5703,15 +5724,15 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-expohisto"
-version = "0.68.0"
+version = "0.70.0"
 
 [[package]]
 name = "otel-arrow-dfe-filelog-checkpoint"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "crc",
  "indexmap",
- "nix",
+ "nix 0.32.0",
  "rustix",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -5719,7 +5740,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-otap"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5776,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -5788,8 +5809,8 @@ dependencies = [
  "ciborium",
  "datafusion",
  "hex",
- "itertools 0.15.0",
- "nix",
+ "itertools 0.16.0",
+ "nix 0.32.0",
  "num_enum",
  "otel-arrow-dfe-config",
  "otel-arrow-dfe-pdata-otlp-macros",
@@ -5816,7 +5837,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-codec"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "bytes",
  "linkme",
@@ -5830,7 +5851,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-otlp-macros"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "otel-arrow-dfe-pdata-otlp-model",
  "proc-macro2",
@@ -5840,7 +5861,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-pdata-otlp-model"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "tonic-prost-build",
 ]
@@ -5851,7 +5872,7 @@ version = "0.54.1"
 
 [[package]]
 name = "otel-arrow-dfe-state"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "chrono",
  "flume",
@@ -5866,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-telemetry"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -5895,7 +5916,7 @@ dependencies = [
 
 [[package]]
 name = "otel-arrow-dfe-telemetry-macros"
-version = "0.68.0"
+version = "0.70.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7062,9 +7083,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -7560,10 +7581,13 @@ name = "sprintr-otap"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "flume",
+ "object_store",
  "otel-arrow-dfe-core-nodes",
  "otel-arrow-dfe-pdata",
  "parquet",
  "sprintr-prototype",
+ "tokio",
 ]
 
 [[package]]
@@ -9201,7 +9225,7 @@ dependencies = [
  "getrandom 0.4.3",
  "indexmap",
  "memchr",
- "nix",
+ "nix 0.31.3",
  "typed-path",
  "windows-sys 0.61.2",
  "zopfli",
