@@ -57,18 +57,33 @@ and prints its output path; the README does not maintain a second quickstart.
 See [build/package instructions](docs/README.md#obtaining-a-compatible-binary)
 and [releases](https://github.com/jmacd/watertown/releases).
 
-### Record a native OTAP trace
+### Record a Sprintr log
 
 Build `pond` with `--features sprintr` and set `POND_SPRINTR_DIR` to a **new**
 directory for one invocation. Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
-Set `POND_SPRINTR_WRITER=pipeline` alongside `POND_SPRINTR_DIR` to send
-events from all threads to one OTAP builder and the DFE Parquet writer
-manager. This opt-in path appends batches to open files until rotation or
-shutdown. A full channel or failed drain fails the recording and prevents
-publication. Leave the writer unset for the original synchronous path.
+`POND_SPRINTR_WRITER` chooses the form of a recording:
+
+| Writer | Output |
+|---|---|
+| `threaded` (default) | Per-thread encoders feed one OTAP batcher and the DFE Parquet writer. Use `sprintr-serve` to browse the tables. |
+| `legible` | `sprintr.jsonl` contains Sprintr's original human-readable JSON Lines. Use `sprintr replay` to render the messages. |
+
+Both writers publish the directory only after the recording closes
+successfully. The legible form uses Sprintr's own schema, independent of
+OpenTelemetry. Each line is a JSON object you can embed as a field in
+another log. Keep the objects in stream order so readers see definitions
+before later references.
+
+```bash
+POND_SPRINTR_DIR="$PWD/target/legible-0001" POND_SPRINTR_WRITER=legible \
+  target/debug/pond cat -d "$PWD/testsuite/examples/csv-query" \
+  'host+csv:///readings.csv' --format=csv
+cargo run --locked --manifest-path sprintr/Cargo.toml -p sprintr-cli -- \
+  replay target/legible-0001/sprintr.jsonl
+```
 
 `POND_SPRINTR_STACK_DEPTH` controls native caller capture for either writer.
 The default is ten frames on macOS and glibc Linux. Set it to `0` to skip
@@ -139,12 +154,15 @@ To measure the same cold and append queries on a performance host:
 
 ```bash
 cargo build --release --locked -p cmd --bin pond --features sprintr-bench
+cargo build --release --locked --manifest-path sprintr/Cargo.toml --target-dir target -p sprintr-cli
 PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
   bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
 ```
 
-Each phase rotates seven modes through seven rounds on fresh copies of the
-same pond and cache. `off` measures the same binary with recording disabled.
+Each rollup phase rotates seven modes through seven rounds on fresh copies
+of the same pond and cache. The unchanged and one-row `pond run` phases use
+five modes, omitting `capture` and `batch`. `off` measures the same binary
+with recording disabled.
 Each enabled mode runs twice per round, with stack depths 0 and 10, alternating
 which depth runs first. Use a host with native stack support.
 
@@ -154,14 +172,15 @@ which depth runs first. Use a host with native stack support.
 | `copy` | Copy into a reusable event buffer |
 | `queue` | Copy, enqueue, drain on a worker and recycle buffers |
 | `batch` | Build and seal synchronous OTAP batches in memory |
-| `parquet` | Publish a synchronous recording |
-| `pipeline` | Copy, enqueue, batch across threads and publish through DFE |
+| `threaded` | Copy, enqueue, batch across threads and publish through DFE |
+| `legible` | Encode Sprintr JSON Lines per thread and publish one file |
 
 Only the benchmark build recognizes `POND_SPRINTR_BENCH` for the first four
 discard modes. None accepts a recording destination. For this small fixture,
-the script requires four pipeline files and checks each record's unique
-execution, thread and sequence address. `stack_bytes` counts the encoded
-stack arrays before compression, including one byte per empty array.
+the script requires four Parquet files, checks each record's unique
+execution, thread and sequence address, and replays the legible stream.
+`stack_bytes` counts encoded stack arrays before compression, including
+one byte per empty CBOR array or two bytes per empty JSON array.
 
 The script checks every CSV against the unrecorded answer and writes
 `cold-measurements.csv` and `append-measurements.csv`. Times include

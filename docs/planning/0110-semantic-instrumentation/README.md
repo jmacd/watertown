@@ -2,10 +2,14 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
+Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
+threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
+or embedding in another log.
+
 The [mixed-thread pipeline](#mixed-thread-parquet-recording) recorded the
 same 2,749 append events in four Parquet files instead of a median 3,816.
 On the same host the append took 157 ms with recording off, 181 ms with
-the pipeline and 794 ms with synchronous Parquet. The pipeline is opt-in.
+the pipeline and 794 ms with synchronous Parquet.
 The [stack comparison](#caller-stacks-and-event-handoff) keeps caller
 capture as a separately priced option. Ten frames added a median 15.8 ms
 to the pipeline append in the follow-up run.
@@ -363,6 +367,22 @@ versions matched. Both pipelines retained the same event counts, four
 files and exactly one catalog definition for each recorded statement.
 No profiled queue rejected an event. The small application runs show
 no consistent wall-time advantage at either depth.
+
+### Two recording forms
+
+**Decision (2026-12-21 UTC).** [Watertown `14c0e2e2`](https://github.com/jmacd/watertown/commit/14c0e2e24778588959a91884a05d245e7299f459)
+uses [Sprintr `2527cfb`](https://github.com/jmacd/sprintr/commit/2527cfb9199cdaadee325489f5e871e24823072b)
+for both forms. `POND_SPRINTR_DIR` requests a recording. With the writer
+unset or set to `threaded`, producers send events to one OTAP batcher and
+DFE Parquet exporter. This replaces the synchronous and serialized Parquet
+choices measured above.
+
+`POND_SPRINTR_WRITER=legible` writes `sprintr.jsonl` using the original
+Sprintr schema. Each thread encodes independently, sharing the destination
+only to append complete lines. Startup identifies the execution so readers
+can follow published references. An enclosing log can carry each object
+as a field and recover the stream in order. The [SDK replay](https://github.com/jmacd/sprintr/actions/runs/50918288180)
+uses this form without OTAP. Both writers keep command results on stdout.
 
 **Next evidence:** measure sustained traffic and a slow consumer, including
 buffer reuse, backlog, rejection and final drain. Record application

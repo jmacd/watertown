@@ -211,6 +211,8 @@ The [contention comparison](0110-semantic-instrumentation/README.md#producer-con
 
 With [independent producers](0110-semantic-instrumentation/README.md#independent-producers), threads log an entity once and share its accepted reference. Four-worker burst throughput through one queue rose 3.4 times. Small rollup and materialization timings were similar with either encoder.
 
+`pond` retains [two recording forms](0110-semantic-instrumentation/README.md#two-recording-forms): threaded OTAP Parquet by default when recording is requested, and legible Sprintr JSON Lines for replay or embedding in another log.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
