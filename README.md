@@ -70,6 +70,13 @@ manager. This opt-in path appends batches to open files until rotation or
 shutdown. A full channel or failed drain fails the recording and prevents
 publication. Leave the writer unset for the original synchronous path.
 
+`POND_SPRINTR_STACK_DEPTH` controls native caller capture for either writer.
+The default is ten frames on macOS and glibc Linux. Set it to `0` to skip
+unwinding and module-map publication while retaining statement source
+locations, spans and entity links. The maximum is 64; platforms without
+native unwinding support only `0`. Omit `--symbols` when browsing a
+recording made without caller capture.
+
 For a small waterfall, sum the three temperatures in the checked-in CSV.
 From the Watertown root, with `pond` built as above:
 
@@ -153,7 +160,7 @@ and cleanup. The benchmark discards temporary recordings. Omit `--benchmark`
 to keep the recordings for inspection.
 
 For caller names, keep the exact `pond` binary and its debug information with
-the capture. On macOS and glibc Linux, `pond` saves the originating process's
+the capture. When native stacks are enabled, `pond` saves the originating process's
 module map before publishing the recording. `--symbols FILE` matches the
 Mach-O UUID or ELF build ID before translating addresses. Repeat it for
 libraries, or supply the matching dSYM's DWARF file. For a macOS development

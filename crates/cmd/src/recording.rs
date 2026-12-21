@@ -139,6 +139,18 @@ const BATCH_ROWS: NonZeroU16 = NonZeroU16::new(1024).expect("nonzero row budget"
 const BATCH_BYTES: NonZeroUsize = NonZeroUsize::new(8 << 20).expect("nonzero batch budget");
 const RECORD_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).expect("nonzero record budget");
 
+fn configure_stack() -> Result<usize> {
+    let depth = match std::env::var("POND_SPRINTR_STACK_DEPTH") {
+        Ok(value) => value
+            .parse::<usize>()
+            .context("POND_SPRINTR_STACK_DEPTH must be a nonnegative integer")?,
+        Err(std::env::VarError::NotPresent) => sprintr_prototype::DEFAULT_STACK_DEPTH,
+        Err(error) => return Err(error).context("invalid POND_SPRINTR_STACK_DEPTH"),
+    };
+    sprintr_prototype::set_stack_limit(depth).context("invalid POND_SPRINTR_STACK_DEPTH")?;
+    Ok(depth)
+}
+
 fn batch_sink(
     publish: impl FnMut(&sprintr_otap::Logs) -> std::io::Result<()> + Send + 'static,
 ) -> Result<impl Sink + Send> {
@@ -155,8 +167,9 @@ fn run(
     start: impl FnOnce() -> Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
     work: impl FnOnce() -> Result<()>,
-    publish: impl FnOnce() -> std::io::Result<()>,
+    publish: impl FnOnce(usize) -> std::io::Result<()>,
 ) -> Result<()> {
+    let depth = configure_stack()?;
     set_join_set_tracer(&DataFusionTasks)?;
     let recorder = start()?;
     if let Some(logs) = &log_capture {
@@ -174,7 +187,7 @@ fn run(
         if let Some(message) = failure {
             return Err(std::io::Error::other(message));
         }
-        publish()
+        publish(depth)
     });
     match (command, publish) {
         (Err(command), Err(recording)) => {
@@ -221,9 +234,9 @@ pub(super) fn record(
             _ => anyhow::bail!("set POND_SPRINTR_WRITER=pipeline or leave it unset"),
         }
     };
-    run(start, log_capture, work, || {
+    run(start, log_capture, work, |depth| {
         // Return PCs are meaningful only in this execution's address space.
-        if sprintr_prototype::DEFAULT_STACK_DEPTH != 0 {
+        if depth != 0 {
             let guid = utilities::recording::execution_guid();
             let file =
                 fs::File::create_new(staging.path().join(format!("modules-{guid:032x}.json")))?;
@@ -288,7 +301,7 @@ pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()
         _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture or batch"),
     };
     let start = || Ok(Logger::new(Counter { rows: 0, batches }, RECORD_BYTES).start_process()?);
-    run(start, None, work, || {
+    run(start, None, work, |_| {
         writeln!(
             io::stderr().lock(),
             "sprintr_batches={}",
