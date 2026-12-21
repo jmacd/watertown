@@ -67,8 +67,9 @@ repeated calls at warmed sites.
 | Comparison | What it isolates | Evidence |
 |---|---|---|
 | Instrumentation compiled out vs compiled in but disabled | Cost paid by every installation | CPU, wall time, allocations, binary size, evaluations of otherwise unused arguments |
-| Enabled, append to reusable OTAP builders with no rollover during the measured loop | Cost paid at the call site | ns/call, p50/p95/p99 latency, allocations and allocated bytes per accepted event, bytes appended |
-| Same stream through seal and a consuming in-memory sink | Batching and contention, independent of storage | events/s, CPU/event, lock wait and hold time, records/batch, peak and retained memory per worker |
+| Enabled, append directly to OTAP builders without rollover | Synchronous baseline | ns/call, p50/p95/p99 latency, allocations and allocated bytes per accepted event, bytes appended |
+| Send one event through the channel to a draining consumer | Cost paid by the emitting worker | ns/call, tail latency, copies, allocations, queue wait and rejected events |
+| Combine the same events into OTAP batches in memory | Batching independent of storage | events/s, CPU/event, records/batch, queue depth and retained bytes |
 | Same stream through closed Parquet publication | Compression, file creation, backpressure and shutdown | worker stalls, queue high-water mark, files, physical bytes/event, flush and final drain time |
 | Matched application runs with collection off and on | Effect on useful work | completed work/s, CPU, p95/p99 latency, wall time, RSS, logical and physical I/O, failures and missed schedules |
 
@@ -134,8 +135,8 @@ Emit the templates, ordered slots, fixed OTAP keys and definition
 dependencies alongside the code. From these descriptors produce two views:
 
 - **Recording.** Resolve cross-crate names and collisions once. Give each
-  worker direct access to the prepared sites. An enabled call supplies
-  changing values and actual entity references to the OTAP builders. Keep
+  worker direct access to the prepared sites. An enabled call captures
+  changing values and actual entity references for the consumer. Keep
   catalog walks, name lookups and Weaver out of the call. Compare a compact
   [append plan with specialized code][append-plan] for the same statements;
   measure startup, binary size and worker memory as well as warmed calls.
@@ -410,9 +411,10 @@ One future source of these decisions is a [query for a live diagnostic](#compile
   not cause one seal per switch. For example, emit 8,192 small records from
   eight workers, 1,024 each, alternating workers after every record. With
   1,024-row batches, sufficient byte capacity and no timed flush, expect
-  eight full batches, just as for consecutive emission. Verify every
-  thread and sequence after decoding. Also exercise partial tails and a
-  long-lived, low-rate producer that must flush on time.
+  eight full batches, each containing all eight threads. With one partition
+  and no file rotation, expect **four Parquet files total**. Verify every
+  thread and sequence after decoding. Also exercise a partial final batch,
+  an idle stream and file rotation.
 - Set application budgets **before** comparing candidate implementations.
   Derive the producer budget from the allowed CPU share and the peak event
   rate per worker. For example, 1% of one core at 100,000 events/s leaves
@@ -435,7 +437,7 @@ One future source of these decisions is a [query for a live diagnostic](#compile
 engine. Measure the cost on its workers while they process a fixed input
 stream, including burst load and a stalled consumer. Compare input and
 output counts, throughput, queue delay, CPU per item and tail latency.
-Keep reusable OTAP builders and sealed-batch handoff independent of the
+Keep event capture and channel handoff independent of the
 Watertown, DataFusion, browser and Parquet dependencies. Measure direct
 delivery to an in-memory consumer before adding an exporter. Prevent the
 engine from recursively recording its own telemetry delivery. A Watertown
@@ -449,64 +451,52 @@ capture separately from temporary deep diagnostics with stacks and verbose
 events. A profile that meets the budget only with expensive fields disabled
 must say which questions it can still answer.
 
-### Continuous recording: use the DFE as an embedded SDK
+### Continuous recording: batch once in the telemetry pipeline
 
-Treat the engine as a way to build a high-throughput SDK as well as a
-collector. Follow its [share-nothing execution model][dfe-workers] and
-[Internal Telemetry System (ITS)][dfe-its]. The closest precedent is the
-[metrics path][dfe-metrics]: mutate local state, hand off a snapshot, then
-aggregate and export elsewhere. **Cross the worker boundary once per
-sealed batch, not once per log statement.**
+Follow the DFE's [internal log path][dfe-its]. Producers send individual
+events through a [bounded `flume` channel][dfe-channel]. One consumer
+builds OTAP batches from all threads and feeds one [DFE Parquet
+exporter][dfe-parquet].
 
 ```text
-worker A: local definitions + OTAP builders ──┐
-worker B: local definitions + OTAP builders ──┴─> bounded batch channel
-                                                     │
-                                           recording worker
-                                                     ├─ DFE: native Arrow pipeline input
-                                                     └─ Watertown: closed Parquet recording
+Sprintr events from all threads -> flume -> OTAP batcher -> Parquet exporter
 ```
 
-**What to reuse.** Sprintr already uses DFE's Arrow builders. At the
-[pinned DFE revision][dfe-channel], the cross-thread log channel carries
-`ObservedEvent` values. The [internal receiver][dfe-receiver] batches
-individual logs as OTLP. Keep that path as a comparison. For Sprintr,
-use the same channel pattern with an owned `Logs` batch and adapt it to
-[`OtapArrowRecords`][dfe-logs] at the DFE boundary. The [pipeline payload][dfe-payload]
-already supports Arrow; the missing piece is native batch input to the
-observability pipeline. Watertown can use the same producer
-with a Parquet consumer without running a collector or converting through
-OTLP. Keep the engine adapter out of the SDK's dependency graph.
+**Capture on the emitting thread.** Carry the original timestamp, thread,
+sequence, statement, typed arguments, definitions and active context.
+Sprintr's [`LogRow`][log-row] borrows caller and logger storage. The queued
+event must own what it needs after the call returns. Measure that cost,
+including reuse of prepared references. Keep local handles local. Thread
+scratch space is useful for encoding; producers need no batch or flush timer.
 
-**Worker ownership.** Give each emitting worker its own mutable encoder,
-definition bookkeeping and reusable builders. Keep local handles local;
-only the sealed payload needs to be `Send` for transport. In Watertown,
-use the worker doing the current poll, not a permanent assignment of a
-future to a core. Carry logical context across migration. Seal on row,
-byte or age limits and worker exit, never because another worker logged.
-Arrange a flush for idle workers too. Compare against the current process
-writer using the alternating-worker fixture above. Count channel sends,
-buffer copies and retained bytes, including idle builders and queued data.
-Force B's reference to arrive before A's definition. Resolve by the exact
-recorded address once A arrives, never by queue order or display name.
+**Batch on receipt.** The pinned DFE [internal receiver][dfe-receiver]
+batches log events as OTLP. For Sprintr, append directly to the OTAP
+builders and pass [`Logs` as native Arrow records][dfe-logs]. Give each
+emitting thread its own scope in the batch so `log.thread` identifies the
+producer even after a task migrates. Seal on row, byte or age limits and
+at shutdown. A change of thread costs a scope selection, not a flush.
 
-**Handoff and failure.** The current [sink callback][builder] borrows
-`&Logs`. Evaluate an ownership-taking handoff that returns the batch on
-failed admission. Limit both queued batches and retained bytes. Follow
-the [reporter's deferred-send pattern][dfe-reporter] under pressure: keep
-an unaccepted batch for retry within the memory limit, and report rejected
-new work independently of the congested channel. Never silently discard a
-definition while continuing to publish references to it. Exercise a stopped
-consumer, full channel, failed export and a worker exiting with a partial
-batch. Keep compression and disk I/O off the emitting worker.
+**Append across batches.** Today's [recording callback][parquet] creates
+a partition and closes four files on every batch. The [DFE exporter][dfe-export]
+keeps a partition ID generator and a [writer per table and partition][dfe-writers]
+across batches. Use `_part_id` partitioning for the reader. Append to the
+four open writers until rotation or shutdown. OTAP batch size and Parquet
+file size serve different purposes.
 
-**Shutdown.** Stop producers, collect each worker's last batch and wait for
-an ordered flush acknowledgement while the recording worker is still
-running. As with the [ITS drain][dfe-drain], use a deadline. Distinguish
-queue admission from delivery and, for Watertown, from closing all four
-files and publishing the recording. A timeout or failed flush must leave
-visible evidence of an incomplete run. Report recorder failures outside
-its own input channel to avoid feeding the recorder back into itself.
+**Check the second batch first.** The [pinned ID generator][dfe-ids]
+offsets top-level `id` and `parent_id` columns but leaves `resource.id` and
+`scope.id` inside each log unchanged. The [reader rejects orphaned
+attributes][reader]. Before adopting the exporter, require a round trip
+with two batches reusing local IDs in one partition. Reverse the thread
+order in the second batch and verify each record's GUID and thread.
+Both sides of each join must be remapped together.
+
+**Admission and shutdown.** Limit queued events and bytes. A full or
+disconnected channel must report rejection and leave first-use definitions
+available for retry. Stop producers, [drain with a deadline][dfe-drain],
+seal the tail and close the exporter before publishing the recording.
+Queue admission alone does not establish persistence. Report failed writes,
+timeouts and incomplete runs independently of the recording channel.
 
 ### Verify the data at each boundary
 
@@ -712,14 +702,15 @@ criteria.
 [first-use]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L425-L439
 [wire-registry]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-otap/examples/scalar.rs#L91-L144
 [append-plan]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/ARCHITECTURE.md#L566-L581
-[dfe-workers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#architecture
+[log-row]: https://github.com/jmacd/sprintr/blob/9fd5b7d6ce66d1cc70a570fdf81cd7173f26741f/crates/sprintr-prototype/src/otap.rs#L215-L230
 [dfe-its]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/docs/self_tracing_architecture.md#internal-telemetry-receiver-itr
-[dfe-metrics]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/README.md#architectural-highlights
 [dfe-channel]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/state/src/store.rs#L111-L145
 [dfe-receiver]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/receivers/internal_telemetry_receiver/README.md#L75-L86
 [dfe-logs]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/pdata/src/otap.rs#L220-L225
-[dfe-payload]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/engine/README.md#otappdata
-[dfe-reporter]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/telemetry/src/reporter.rs#L122-L166
+[dfe-parquet]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/exporters/parquet_exporter/README.md#configuration
+[dfe-export]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/exporters/parquet_exporter/mod.rs#L228-L231
+[dfe-writers]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/exporters/parquet_exporter/writer.rs#L215-L251
+[dfe-ids]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/exporters/parquet_exporter/idgen.rs#L103-L147
 [dfe-drain]: https://github.com/open-telemetry/otel-arrow/blob/92c9008f740ad1c89a7a342d1706d157c0923186/rust/otap-dataflow/crates/core-nodes/src/receivers/internal_telemetry_receiver/logs.rs#L390-L444
 [runner]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run.sh
 [deployment]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L388-L392

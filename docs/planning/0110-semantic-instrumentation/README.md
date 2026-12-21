@@ -45,12 +45,14 @@ detail after the threshold and a buffered history from the start separately.
 A SQL or OPL query could select the Sprintr events needed to show active
 work and independently sample completed spans by latency bucket.
 
-**Continuous recording proposal (2026-12-20).** Use the [DFE as an
-embedded SDK](semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
-Each worker builds OTAP locally and sends sealed batches to a separate
-consumer. The existing internal telemetry log receiver takes individual
-OTLP events; a native OTAP handoff remains proposed. Measure the existing
-producer first so the comparison includes the cost of crossing the channel.
+**Continuous recording proposal (revised 2026-12-21 UTC).** [Batch once in
+the telemetry pipeline](semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline).
+Send individual events through `flume` instead of [batching on each
+worker](https://github.com/jmacd/watertown/blob/d7e45b0e775aff57cbf2d282f962386e94891d9b/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
+One consumer combines threads into OTAP batches. One DFE Parquet exporter
+appends successive batches to four open files per partition until rotation
+or shutdown. Correct resource and thread attribution across batches remains
+a prerequisite.
 
 ## Evidence at proposal time
 
