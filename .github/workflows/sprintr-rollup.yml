@@ -29,7 +29,7 @@ jobs:
           unzip duckdb.zip duckdb
           chmod +x duckdb
       - run: cargo build --locked --release -p cmd --bin pond --features sprintr-bench
-      - name: Compare cold and append queries
+      - name: Compare rollup queries and scheduled materialization ticks
         env:
           TOKIO_WORKER_THREADS: "4"
           RUST_LOG: warn
@@ -48,5 +48,5 @@ jobs:
             df -T target
           } | tee -a "$GITHUB_STEP_SUMMARY"
           bash scripts/record-rollup.sh --benchmark target/rollup
-          cat target/rollup/{cold,append}{,-measurements}.csv | tee -a "$GITHUB_STEP_SUMMARY"
+          cat target/rollup/{cold,append,unchanged,tick}{,-measurements,-profiles}.csv | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

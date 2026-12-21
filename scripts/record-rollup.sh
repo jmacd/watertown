@@ -5,7 +5,7 @@ set -euo pipefail
 measure=
 if [[ ${1:-} == --benchmark ]]; then
     measure="$(dirname "$(realpath "$0")")/measure-rollup.py"
-    unset POND_SPRINTR_BENCH POND_SPRINTR_LOG POND_SPRINTR_WRITER POND_SPRINTR_STACK_DEPTH
+    unset POND_SPRINTR_BENCH POND_SPRINTR_LOG POND_SPRINTR_WRITER POND_SPRINTR_STACK_DEPTH POND_SPRINTR_PROFILE
     shift
 fi
 if [[ $# != 1 ]]; then echo "usage: $0 [--benchmark] NEW_DIRECTORY" >&2; exit 2; fi
@@ -44,3 +44,19 @@ for phase in cold append; do
         POND_SPRINTR_DIR="$PWD/$phase" "${command[@]}" | tee "$phase.csv"
     fi
 done
+
+if [[ -n $measure ]]; then
+    cat > materialize.yaml <<'YAML'
+source: series:///metrics/cpu.series
+target: /metrics/saved.series
+time_column: timestamp
+YAML
+    pond mknod materialize-series /materialize --config-path "$PWD/materialize.yaml"
+    pond run /materialize
+    python3 "$measure" unchanged pond run /materialize
+    duckdb -batch -c "COPY (
+        SELECT TIMESTAMP '2024-01-01 00:04:00' AS timestamp, 4::BIGINT AS value
+    ) TO 'tick.parquet' (FORMAT parquet)"
+    pond copy "host+series://$PWD/tick.parquet" /metrics/cpu.series
+    python3 "$measure" tick pond run /materialize
+fi

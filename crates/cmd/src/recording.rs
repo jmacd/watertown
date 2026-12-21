@@ -170,6 +170,11 @@ fn run(
     publish: impl FnOnce(usize) -> std::io::Result<()>,
 ) -> Result<()> {
     let depth = configure_stack()?;
+    #[cfg(feature = "sprintr-bench")]
+    if let Some(value) = std::env::var_os("POND_SPRINTR_PROFILE") {
+        anyhow::ensure!(value == "1", "set POND_SPRINTR_PROFILE=1 or leave it unset");
+        sprintr_prototype::otap::profile::enable();
+    }
     set_join_set_tracer(&DataFusionTasks)?;
     let recorder = start()?;
     if let Some(logs) = &log_capture {
