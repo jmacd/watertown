@@ -20,6 +20,8 @@ writer limits sustained bursts. On a small scheduled append the pipeline
 recorded 3,998 events with 1.64 ms of total producer lock wait.
 [Independent producers](#independent-producers) raised four-worker burst
 throughput 3.4 times, with little change to the rollup and scheduled runs.
+The [queue pressure probe](#queue-pressure) also reached the row limit
+with four producers and a running consumer in a local development build.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -409,9 +411,33 @@ tradeoff was size: JSON Lines used 4.4 to 6.9 times the Parquet space at
 depth ten. The legible form is useful for direct inspection and embedding;
 the threaded form remains the default for columnar analysis.
 
-**Next evidence:** measure sustained traffic and a slow consumer, including
-buffer reuse, backlog, rejection and final drain. Record application
-budgets before qualification.
+### Queue pressure
+
+The [pressure probe](https://github.com/jmacd/sprintr/blob/79f7372febc54e52b7eb552ba7aefe9826ac4f84/crates/sprintr-otap/benches/pressure.rs)
+offers 65,536 events with a 128-byte string, a counter and no caller
+stack. One consumer recycles the owned buffers without building Arrow
+batches. In the two stalled cases the consumer waits until all producers
+finish. The local development build gave these results on 2026-12-21 UTC:
+
+| Consumer | Producers | Accepted events | Rejected events | Peak pending bytes |
+|---|---:|---:|---:|---:|
+| Running | 1 | 65,536 | 0 | 5,662 |
+| Running | 4 | 64,116 | 1,420 | 610,900 |
+| Stalled, 4,096 rows | 1 | 4,095 | 61,441 | 612,651 |
+| Stalled, 4,096 rows | 4 | 4,095 | 61,441 | 615,552 |
+| Stalled, 64 KiB | 1 | 423 | 65,113 | 65,523 |
+| Stalled, 64 KiB | 4 | 403 | 65,133 | 65,444 |
+
+Startup takes one additional slot. The consumer drained every admitted
+record and released all reserved bytes. Every run with rejections reported
+`WouldBlock` at `finish()`, which would prevent `pond` from publishing a
+partial recording. The running case depends on scheduling: a prior
+four-producer run rejected 768 events. Use these counts to understand
+overload behavior, not to estimate release throughput.
+
+**Next evidence:** compare the release build with the same input and
+measure backlog with an OTAP consumer. Record application budgets before
+qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
