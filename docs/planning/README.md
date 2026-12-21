@@ -205,6 +205,8 @@ The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-
 
 The [first rollup comparison](0110-semantic-instrumentation/README.md#watertown-rollup-baseline) identified the cost of closing thousands of small files. In the [matched pipeline comparison](0110-semantic-instrumentation/README.md#mixed-thread-parquet-recording), the append took a median 157 ms off, 181 ms with the pipeline and 794 ms with synchronous recording. The pipeline published four files for 2,749 events.
 
+The [caller stack comparison](0110-semantic-instrumentation/README.md#caller-stacks-and-event-handoff) measured the added cost of ten frames separately. The pipeline kept the same event and file counts at both depths. Native caller capture remains configurable independently of the writer.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |

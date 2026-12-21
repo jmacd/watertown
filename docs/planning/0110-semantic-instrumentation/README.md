@@ -6,6 +6,9 @@ The [mixed-thread pipeline](#mixed-thread-parquet-recording) recorded the
 same 2,749 append events in four Parquet files instead of a median 3,816.
 On the same host the append took 157 ms with recording off, 181 ms with
 the pipeline and 794 ms with synchronous Parquet. The pipeline is opt-in.
+The [stack comparison](#caller-stacks-and-event-handoff) keeps caller
+capture as a separately priced option. Ten frames added a median 15.8 ms
+to the pipeline append in the follow-up run.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -188,9 +191,53 @@ log. The [SDK readback](https://github.com/jmacd/sprintr/actions/runs/5074663964
 also checked the exact originating thread and sequence when two producers
 reversed order between batches.
 
-**Next evidence:** the pipeline still added a median 23.8 ms wall time per
-append in paired runs. Price stack capture, event copying and queue admission
-on representative scheduled work. Record application budgets before qualification.
+### Caller stacks and event handoff
+
+**Decision (2026-12-21 UTC):** keep native caller stacks available at the
+platform default. Compare recording alternatives at the same stack depth
+and report the extra cost of stacks separately. `POND_SPRINTR_STACK_DEPTH=0`
+keeps statement source locations, entity links and spans while skipping
+native unwinding and module maps.
+
+In the [SDK run](https://github.com/jmacd/sprintr/actions/runs/50848898412),
+raising the limit from zero to ten added 1.71 to 1.78 microseconds per
+single-event call across fixed text, scalars, record and entity references
+and prepared context. A span start, member and end together added 5.61
+microseconds. These are differences of median batch means for SDK staging
+alone. The four previously allocation-free cases stayed allocation-free.
+
+The [Watertown comparison](https://github.com/jmacd/watertown/actions/runs/50849395778)
+used [Watertown `4e366e25`](https://github.com/jmacd/watertown/commit/4e366e2561bcbce107f00abf8756dc9ba098d3d5),
+[Sprintr `22d1492`](https://github.com/jmacd/sprintr/commit/22d149244d94f07484a6dca56ee6cc6372fddbd7)
+and DFE `d9fd366`. The release build ran on four AMD EPYC 7763 vCPUs with
+four Tokio workers, Rust 1.100.1 and ext4. Each of seven rounds paired
+depths 0 and 10 on fresh copies of the same pond, alternating which ran
+first. All 182 queries matched the expected CSV. Every enabled mode saw
+2,314 events cold and 2,749 on append.
+
+Append wall time in milliseconds. Recording off took a median 180.3 ms.
+The last column is the median of the seven **within-round differences**,
+which can differ from subtracting the two medians.
+
+| Mode | Depth 0 | Depth 10 | Paired extra ms |
+|---|---:|---:|---:|
+| Capture only | 188.9 | 195.9 | 6.9 |
+| Copy into a reusable buffer | 187.8 | 196.1 | 10.0 |
+| Copy, send, drain and recycle | 198.6 | 209.8 | 15.0 |
+| Synchronous OTAP in memory | 257.9 | 288.2 | 33.2 |
+| Synchronous Parquet | 925.8 | 1,238.6 | 322.6 |
+| Pipeline through Parquet | 202.1 | 216.6 | 15.8 |
+
+The queue added a median 13.1 ms over copying at depth zero and 12.9 ms
+at depth ten. This includes a worker, buffer recycling and shutdown.
+Copying alone was hard to distinguish from run-to-run variation. The
+pipeline kept three batches and four files at both depths. Its median
+Parquet size rose from 435,508 to 471,885 bytes. The synchronous writer
+also changed how often it sealed: 728 versus 1,057 median batches. Its
+timing difference includes that extra file work as well as unwinding.
+
+**Next evidence:** measure queue traffic and producer contention on
+representative scheduled work. Record application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
