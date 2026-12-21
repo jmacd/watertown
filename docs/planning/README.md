@@ -207,6 +207,8 @@ The [first rollup comparison](0110-semantic-instrumentation/README.md#watertown-
 
 The [caller stack comparison](0110-semantic-instrumentation/README.md#caller-stacks-and-event-handoff) measured the added cost of ten frames separately. The pipeline kept the same event and file counts at both depths. Native caller capture remains configurable independently of the writer.
 
+The [contention comparison](0110-semantic-instrumentation/README.md#producer-contention) found that four workers copying through the shared writer took 720 ns/event versus 173 ns/event with independent writers. A scheduled one-row append recorded 3,998 events with 1.64 ms of summed lock wait and no rejected events.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |

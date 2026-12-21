@@ -9,6 +9,9 @@ the pipeline and 794 ms with synchronous Parquet. The pipeline is opt-in.
 The [stack comparison](#caller-stacks-and-event-handoff) keeps caller
 capture as a separately priced option. Ten frames added a median 15.8 ms
 to the pipeline append in the follow-up run.
+The [contention comparison](#producer-contention) found that the shared
+writer limits sustained bursts. On a small scheduled append the pipeline
+recorded 3,998 events with 1.64 ms of total producer lock wait.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -236,8 +239,79 @@ Parquet size rose from 435,508 to 471,885 bytes. The synchronous writer
 also changed how often it sealed: 728 versus 1,057 median batches. Its
 timing difference includes that extra file work as well as unwinding.
 
-**Next evidence:** measure queue traffic and producer contention on
-representative scheduled work. Record application budgets before qualification.
+### Producer contention
+
+The [2026-12-21 SDK run](https://github.com/jmacd/sprintr/actions/runs/50859646517)
+at [Sprintr `8675039`](https://github.com/jmacd/sprintr/commit/8675039870acef0f0e23b63308c499679ba75b9e)
+split **4,000 total** scalar `context!` statements across warmed workers
+at depth zero. Each round used a fresh process per mode. The clock ran
+from releasing the workers until the last emission, excluding startup and
+drain. The off loop kept the same inputs and skipped the statement.
+Both copy modes staged the same fields; scoped loggers had independent
+scratch and definition state. The queue consumer recycled buffers without
+building Arrow batches.
+
+Median elapsed nanoseconds per event over 12 rounds, with mode order
+rotated. These are inverse aggregate throughput, not individual latencies.
+
+| Workers | Off | Scoped copy | Process copy | Process queue |
+|---:|---:|---:|---:|---:|
+| 1 | 6 | 272 | 289 | 844 |
+| 2 | 5 | 136 | 419 | 1,931 |
+| 4 | 15 | 173 | 720 | 1,845 |
+
+The shared writer lost throughput even with copying alone. With four
+workers the scoped copy ranged from 114 to 240 ns/event, the process
+copy from 650 to 764 and the queue from 1,684 to 2,112. A separate
+four-worker queue profile saw 770 contended acquisitions out of 4,004,
+21.36 ms of summed wait and 6.70 ms holding the lock. All 4,005 events
+including startup and warmup were admitted. Native unwinding happens
+before locking; encoding the addresses, copying and sending happen inside.
+
+The [Watertown run](https://github.com/jmacd/watertown/actions/runs/50860184444)
+at [`4a4faa4c`](https://github.com/jmacd/watertown/commit/4a4faa4cb9ff664acfa63dc14e878b959145e5d0)
+used the same Sprintr revision, DFE `d9fd366`, release Rust 1.100.1,
+four Intel Xeon 6975P-C vCPUs, four Tokio workers and ext4. Alongside the
+two rollup reads, `pond run /materialize` processed an unchanged source
+and a one-row append. Every replay started from a copy of its phase's pond.
+The saved series matched the source and retained its four-row version;
+only the append produced a second, one-row version. Each pipeline recording
+had four files with unique joined record addresses.
+
+Median wall milliseconds including shutdown. The last column gives the
+median within-round increase with ten frames over off, with the observed
+range. The 238 timed runs excluded profiling.
+
+| Work | Rounds | Events | Off | Pipeline 0 | Pipeline 10 | Paired extra ms (range) |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold rollup | 7 | 2,314 | 128.0 | 139.5 | 144.6 | 17.6 (15.3-24.5) |
+| Append rollup | 7 | 2,749 | 160.0 | 175.7 | 182.7 | 23.3 (19.3-36.7) |
+| Unchanged tick | 4 | 1,596 | 162.1 | 171.1 | 173.2 | 10.7 (5.8-16.7) |
+| One-row tick | 4 | 3,998 | 340.3 | 355.0 | 365.6 | 27.7 (22.5-32.3) |
+
+Another 72 runs profiled copy, queue and pipeline at both depths, three
+times each per phase. The following are ten-frame pipeline medians in
+milliseconds. Wait sums across threads. Hold includes admission, which
+includes `try_send`; startup uses the sink before the process lock is
+installed. Drain measures shutdown through the final Parquet flush.
+
+| Work | Wait | Hold | Admission | Send | Drain | Reused buffers | Peak pending bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cold rollup | 1.09 | 5.61 | 3.17 | 1.69 | 1.82 | 2,250 | 77,624 |
+| Append rollup | 1.54 | 7.12 | 4.14 | 2.06 | 2.32 | 2,585 | 132,295 |
+| Unchanged tick | 0.57 | 3.66 | 2.09 | 1.20 | 1.83 | 1,550 | 15,662 |
+| One-row tick | 1.64 | 9.02 | 5.18 | 2.96 | 2.32 | 3,942 | 19,610 |
+
+No profiled queue rejected an event. The median ten-frame queue cost
+over copying on the rollup append was 2.4 ms here versus 12.9 ms on the
+earlier host. These small workloads spent little time waiting for the
+writer compared with the sustained burst. The two hosts give different
+estimates of the handoff cost.
+
+**Next evidence:** compare worker-local staging into a shared channel
+against the process writer under the same burst. Keep batching in one
+consumer and verify first-use definitions, byte limits and shutdown.
+Record application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
