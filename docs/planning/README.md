@@ -211,7 +211,7 @@ The [contention comparison](0110-semantic-instrumentation/README.md#producer-con
 
 With [independent producers](0110-semantic-instrumentation/README.md#independent-producers), threads log an entity once and share its accepted reference. Four-worker burst throughput through one queue rose 3.4 times. Small rollup and materialization timings were similar with either encoder.
 
-`pond` retains [two recording forms](0110-semantic-instrumentation/README.md#two-recording-forms): threaded OTAP Parquet by default when recording is requested, and legible Sprintr JSON Lines for replay or embedding in another log.
+`pond` retains [two recording forms](0110-semantic-instrumentation/README.md#two-recording-forms): threaded OTAP Parquet by default when recording is requested, and legible Sprintr JSON Lines for replay or embedding in another log. Both captured 2,749 append events. At ten frames the JSON file used 3,253,440 bytes versus 471,732 bytes across the four Parquet files.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

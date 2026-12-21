@@ -4,7 +4,9 @@
 
 Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
 threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
-or embedding in another log.
+or embedding in another log. With ten caller frames the 2,749-event append
+took a median 186 ms threaded and 181 ms legible. The JSON file used
+6.9 times the space of the four Parquet files combined.
 
 The [mixed-thread pipeline](#mixed-thread-parquet-recording) recorded the
 same 2,749 append events in four Parquet files instead of a median 3,816.
@@ -383,6 +385,29 @@ only to append complete lines. Startup identifies the execution so readers
 can follow published references. An enclosing log can carry each object
 as a field and recover the stream in order. The [SDK replay](https://github.com/jmacd/sprintr/actions/runs/50918288180)
 uses this form without OTAP. Both writers keep command results on stdout.
+
+The [matched comparison](https://github.com/jmacd/watertown/actions/runs/50918982565)
+used the revisions above, release Rust 1.100.1, four Intel Xeon 6975P-C
+vCPUs, four Tokio workers and ext4. Both forms recorded the same event
+counts at depths zero and ten. All 48 legible streams replayed. The 272
+timed commands and 72 separate profiles preserved query results and
+materialized versions.
+
+Median wall milliseconds with ten frames, including shutdown. The paired
+column is legible minus threaded within each round, with the observed
+range. Data bytes exclude the module map.
+
+| Work | Rounds | Off | Threaded | Legible | Paired ms (range) | Parquet bytes | JSON bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cold rollup | 7 | 130.7 | 146.1 | 143.9 | -1.7 (-4.0 to -0.2) | 402,152 | 2,502,766 |
+| Append rollup | 7 | 163.1 | 186.3 | 181.1 | -4.4 (-9.7 to +0.4) | 471,732 | 3,253,440 |
+| Unchanged tick | 5 | 165.3 | 173.0 | 172.9 | -0.2 (-5.3 to +3.0) | 254,683 | 1,113,980 |
+| One-row tick | 5 | 342.4 | 364.0 | 372.9 | +8.8 (-9.5 to +19.0) | 620,139 | 3,090,382 |
+
+Wall time favored different writers on different workloads. The clearest
+tradeoff was size: JSON Lines used 4.4 to 6.9 times the Parquet space at
+depth ten. The legible form is useful for direct inspection and embedding;
+the threaded form remains the default for columnar analysis.
 
 **Next evidence:** measure sustained traffic and a slow consumer, including
 buffer reuse, backlog, rejection and final drain. Record application
