@@ -64,6 +64,12 @@ directory for one invocation. Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
+Set `POND_SPRINTR_WRITER=pipeline` alongside `POND_SPRINTR_DIR` to send
+events from all threads to one OTAP builder and the DFE Parquet writer
+manager. This opt-in path appends batches to open files until rotation or
+shutdown. A full channel or failed drain fails the recording and prevents
+publication. Leave the writer unset for the original synchronous path.
+
 For a small waterfall, sum the three temperatures in the checked-in CSV.
 From the Watertown root, with `pond` built as above:
 
@@ -130,10 +136,13 @@ PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
   bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
 ```
 
-Each phase rotates four modes through four rounds on fresh copies of the
+Each phase rotates five modes through five rounds on fresh copies of the
 same pond, including its cache. `off` runs the instrumented binary with
 recording disabled. `capture` counts staged events. `batch` also builds
-and seals OTAP batches in memory. `parquet` publishes a normal recording.
+and seals OTAP batches in memory. `parquet` publishes a synchronous recording.
+`pipeline` publishes through the mixed-thread writer. For this small fixture,
+the script requires four pipeline files and checks that each record joins
+to a unique execution, thread and sequence across batches.
 Only the benchmark build recognizes `POND_SPRINTR_BENCH=capture` or `batch`;
 neither mode accepts a recording destination.
 

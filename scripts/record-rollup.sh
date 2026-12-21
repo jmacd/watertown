@@ -5,7 +5,7 @@ set -euo pipefail
 measure=
 if [[ ${1:-} == --benchmark ]]; then
     measure="$(dirname "$(realpath "$0")")/measure-rollup.py"
-    unset POND_SPRINTR_BENCH POND_SPRINTR_LOG
+    unset POND_SPRINTR_BENCH POND_SPRINTR_LOG POND_SPRINTR_WRITER
     shift
 fi
 if [[ $# != 1 ]]; then echo "usage: $0 [--benchmark] NEW_DIRECTORY" >&2; exit 2; fi

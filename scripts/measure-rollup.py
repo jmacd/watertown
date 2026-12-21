@@ -12,11 +12,40 @@ import tempfile
 import time
 
 
-MODES = ("off", "capture", "batch", "parquet")
+MODES = ("off", "capture", "batch", "parquet", "pipeline")
 TABLES = ("logs", "log_attrs", "resource_attrs", "scope_attrs")
 
 
-def recording_stats(root):
+def pipeline_stats(root):
+    # A single partition suffices for this fixture. Each sealed batch adds
+    # one resource row and one scope row per emitting thread in that batch.
+    sql = """
+        WITH logs AS (SELECT * FROM read_parquet('logs/_part_id=*/*.parquet')),
+        r AS (SELECT parent_id, str AS guid FROM read_parquet('resource_attrs/_part_id=*/*.parquet')
+              WHERE key = 'log.guid'),
+        s AS (SELECT parent_id, "int" AS tid FROM read_parquet('scope_attrs/_part_id=*/*.parquet')
+              WHERE key = 'log.thread'),
+        a AS (SELECT parent_id, "int" AS seq FROM read_parquet('log_attrs/_part_id=*/*.parquet')
+              WHERE key = 'log.record')
+        SELECT (SELECT count(*) FROM logs), (SELECT count(*) FROM r), (SELECT count(*) FROM s),
+               count(DISTINCT r.parent_id), count(DISTINCT s.parent_id),
+               count(*), count(DISTINCT l.id), count(DISTINCT (guid, tid, seq))
+        FROM logs l
+        JOIN r ON l.resource.id = r.parent_id
+        JOIN s ON l.scope.id = s.parent_id
+        JOIN a ON l.id = a.parent_id
+        WHERE guid IS NOT NULL AND tid > 0 AND seq >= 0
+    """
+    counts = subprocess.check_output(
+        ["duckdb", "-batch", "-csv", "-noheader", "-c", sql], cwd=root, text=True,
+    )
+    rows, batches, scopes, used_batches, used_scopes, joined, ids, addresses = map(int, counts.split(","))
+    if (batches, scopes) != (used_batches, used_scopes) or not rows == joined == ids == addresses:
+        raise RuntimeError(f"invalid cross-batch resource, scope or record joins: {counts}")
+    return rows, batches
+
+
+def recording_stats(root, mode):
     partitions = []
     file_count = size = 0
     for table in TABLES:
@@ -26,12 +55,18 @@ def recording_stats(root):
         size += sum(path.stat().st_size for path in files)
     if not partitions[0] or any(parts != partitions[0] for parts in partitions):
         raise RuntimeError("missing or mismatched OTAP partitions")
-    count = subprocess.check_output(
-        ["duckdb", "-batch", "-csv", "-noheader", "-c",
-         "SELECT count(*) FROM read_parquet('logs/_part_id=*/*.parquet')"],
-        cwd=root,
-    )
-    return int(count), len(partitions[0]), file_count, size
+    if mode == "pipeline":
+        if file_count != len(TABLES):
+            raise RuntimeError(f"expected one file per OTAP table, got {file_count} files")
+        rows, batches = pipeline_stats(root)
+    else:
+        rows = int(subprocess.check_output(
+            ["duckdb", "-batch", "-csv", "-noheader", "-c",
+             "SELECT count(*) FROM read_parquet('logs/_part_id=*/*.parquet')"],
+            cwd=root,
+        ))
+        batches = len(partitions[0])
+    return rows, batches, file_count, size
 
 
 def measure(command, snapshot, expected, mode):
@@ -39,8 +74,10 @@ def measure(command, snapshot, expected, mode):
         pond = shutil.copytree(snapshot, Path(tmp) / "pond")
         output = Path(tmp) / "recording"
         env = dict(os.environ, POND=str(pond))
-        if mode == "parquet":
+        if mode in ("parquet", "pipeline"):
             env["POND_SPRINTR_DIR"] = str(output)
+            if mode == "pipeline":
+                env["POND_SPRINTR_WRITER"] = "pipeline"
         elif mode != "off":
             env["POND_SPRINTR_BENCH"] = mode
 
@@ -56,8 +93,8 @@ def measure(command, snapshot, expected, mode):
             raise RuntimeError(f"{mode}: CSV differs from the unrecorded query")
 
         rows = batches = files = size = 0
-        if mode == "parquet":
-            rows, batches, files, size = recording_stats(output)
+        if mode in ("parquet", "pipeline"):
+            rows, batches, files, size = recording_stats(output, mode)
         elif mode != "off":
             counters = re.findall(rb"^sprintr_(rows|batches)=(\d+)$", result.stderr, re.M)
             if [key for key, _ in counters] != [b"rows", b"batches"]:
@@ -65,7 +102,7 @@ def measure(command, snapshot, expected, mode):
             rows, batches = (int(value) for _, value in counters)
         if mode != "off" and not rows:
             raise RuntimeError(f"{mode}: no recorded events")
-        if mode in ("batch", "parquet") and not batches:
+        if mode in ("batch", "parquet", "pipeline") and not batches:
             raise RuntimeError(f"{mode}: no sealed batches")
         return f"{wall_ms:.3f}", f"{cpu_ms:.3f}", rows, batches, files, size
 
