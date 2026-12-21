@@ -199,11 +199,11 @@ Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a re
 
 Watertown would start with statements. The [compiled entity model](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-the-entity-model-with-the-callsites) would support an interactive map and optional change controls for monitored events. [Context-specific sampling](0110-semantic-instrumentation/semantic-instrumentation-plan.md#choose-detail-in-context) would let operators follow selected work and defer retention decisions until an operation finishes.
 
-The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline) would send events from all threads through one channel, batch once and append to open files through DFE's Parquet exporter. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
+The [opt-in recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline) sends events from all threads through one channel, batches once and appends to open files through DFE's Parquet writer manager. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
 
 The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-otap-baseline) found no warmed SDK allocations for scalar statements or prepared context. [Preparing entity references at publication](0110-semantic-instrumentation/README.md#published-entity-references) reduced repeated use from eight SDK allocations per call to zero. Bare record references still allocate four times per call.
 
-In the [Watertown rollup comparison](0110-semantic-instrumentation/README.md#watertown-rollup-baseline), the same append took a median 184 ms with recording off, 282 ms through sealed OTAP batches and 1,269 ms through Parquet publication. The current writer produced over 4,000 files per append.
+The [first rollup comparison](0110-semantic-instrumentation/README.md#watertown-rollup-baseline) identified the cost of closing thousands of small files. In the [matched pipeline comparison](0110-semantic-instrumentation/README.md#mixed-thread-parquet-recording), the append took a median 157 ms off, 181 ms with the pipeline and 794 ms with synchronous recording. The pipeline published four files for 2,749 events.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

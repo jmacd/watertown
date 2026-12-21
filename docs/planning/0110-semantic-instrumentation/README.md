@@ -2,10 +2,10 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-The [first application baseline](#watertown-rollup-baseline) found that
-publishing thousands of small Parquet files dominated recording cost. The
-append query took 184 ms with recording off, 282 ms through in-memory OTAP
-batches and 1,269 ms through Parquet. All modes returned the same answer.
+The [mixed-thread pipeline](#mixed-thread-parquet-recording) recorded the
+same 2,749 append events in four Parquet files instead of a median 3,816.
+On the same host the append took 157 ms with recording off, 181 ms with
+the pipeline and 794 ms with synchronous Parquet. The pipeline is opt-in.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -50,10 +50,10 @@ work and independently sample completed spans by latency bucket.
 the telemetry pipeline](semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline).
 Send individual events through `flume` instead of [batching on each
 worker](https://github.com/jmacd/watertown/blob/d7e45b0e775aff57cbf2d282f962386e94891d9b/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-use-the-dfe-as-an-embedded-sdk).
-One consumer combines threads into OTAP batches. One DFE Parquet exporter
-appends successive batches to four open files per partition until rotation
-or shutdown. Correct resource and thread attribution across batches remains
-a prerequisite.
+One consumer combines threads into OTAP batches. The DFE Parquet writer
+manager appends successive batches to four open files per partition until
+rotation or shutdown. The [first implementation](#mixed-thread-parquet-recording)
+uses the ID fix on the fork.
 
 ## Evidence at proposal time
 
@@ -63,7 +63,7 @@ a prerequisite.
   [measurements](semantic-instrumentation-plan.md#what-we-know) describe the
   workload and file layout. They establish no production latency result.
 - [jmacd/sprintr#3](https://github.com/jmacd/sprintr/pull/3) shipped an
-  explorer for closed recordings. Watertown [pins that merge](https://github.com/jmacd/watertown/commit/722c131a1b9667b9ee015273f3bd79c9c89b74a3).
+  explorer for closed recordings. Watertown [initially pinned that merge](https://github.com/jmacd/watertown/commit/722c131a1b9667b9ee015273f3bd79c9c89b74a3).
   [Borrowed operations](https://github.com/jmacd/sprintr/commit/6123a0e0840c86d8f651387474b5efe927ba8528)
   and [scoped associations](https://github.com/jmacd/sprintr/commit/008f2cdcfd8f843f6dd6e5e9ce8ba1533ef09568)
   are subsequent SDK work, outside that pin.
@@ -120,7 +120,7 @@ The measured revision also [starts fresh columns on rollover](https://github.com
 Otherwise a batch with no span IDs could leave leading nulls in the
 next batch's first span columns. This changes Arrow allocation behavior;
 the two hosted timings do not isolate the effect of preparing references.
-Watertown still pins `9fd5b7d6`.
+Watertown still pinned `9fd5b7d6` at this point.
 
 ### Watertown rollup baseline
 
@@ -154,10 +154,43 @@ between modes, so the difference includes the effect of synchronous writes
 on the application. Four hosted rounds locate the main cost; they do not
 establish a production latency budget.
 
-**Next evidence:** repeat the comparison with [one telemetry pipeline](semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline).
-Verify cross-batch attribution and four files for one unrotated partition.
-The [DFE fix on the fork](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615)
-is outside the measured pin. Record application budgets before qualification.
+### Mixed-thread Parquet recording
+
+On 2026-12-21 (UTC), [Watertown `1830f775`](https://github.com/jmacd/watertown/commit/1830f7756595b7bcf8b3e777433a041e90bceb5c)
+compared both writers in one release binary. [Sprintr `44422ef`](https://github.com/jmacd/sprintr/commit/44422ef3e15c863a63f06dba3fd4212b5420b868)
+pins the [DFE fork at `d9fd366`](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615).
+With `POND_SPRINTR_WRITER=pipeline`, the process logger stages each event
+and sends it through a bounded `flume` channel. One consumer builds native
+OTAP batches and writes them through DFE's `WriterManager`. The process
+lock still covers capture and queue admission. Arrow construction and file
+I/O run on the consumer. The default writer is still synchronous.
+
+The [five-round comparison](https://github.com/jmacd/watertown/actions/runs/50747304648)
+used four Intel Xeon 6975P-C vCPUs, four Tokio workers, ext4 and the same
+compiler and capture limits as the first run. Compare modes within this
+run: the earlier baseline used a different CPU and SDK. Median milliseconds
+per command, including drain and close:
+
+| Mode | Cold wall | Cold CPU | Append wall | Append CPU |
+|---|---:|---:|---:|---:|
+| Recording off | 128 | 156 | 157 | 190 |
+| Capture only | 138 | 168 | 172 | 213 |
+| Synchronous OTAP in memory | 190 | 227 | 234 | 280 |
+| Synchronous Parquet | 641 | 699 | 794 | 858 |
+| Pipeline through Parquet | 144 | 190 | 181 | 240 |
+
+All 50 queries returned identical CSVs within their phase. Every recording
+had 2,314 events cold or 2,749 after the append. Each pipeline run sealed
+three batches into one partition with four files. The median append wrote
+471,752 Parquet bytes, versus 10,946,119 synchronously. Joining the four
+tables recovered a unique execution, thread and sequence address for every
+log. The [SDK readback](https://github.com/jmacd/sprintr/actions/runs/50746639643)
+also checked the exact originating thread and sequence when two producers
+reversed order between batches.
+
+**Next evidence:** the pipeline still added a median 23.8 ms wall time per
+append in paired runs. Price stack capture, event copying and queue admission
+on representative scheduled work. Record application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
