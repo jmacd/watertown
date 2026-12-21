@@ -12,6 +12,8 @@ to the pipeline append in the follow-up run.
 The [contention comparison](#producer-contention) found that the shared
 writer limits sustained bursts. On a small scheduled append the pipeline
 recorded 3,998 events with 1.64 ms of total producer lock wait.
+[Independent producers](#independent-producers) raised four-worker burst
+throughput 3.4 times, with little change to the rollup and scheduled runs.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -308,10 +310,63 @@ earlier host. These small workloads spent little time waiting for the
 writer compared with the sustained burst. The two hosts give different
 estimates of the handoff cost.
 
-**Next evidence:** compare worker-local staging into a shared channel
-against the process writer under the same burst. Keep batching in one
-consumer and verify first-use definitions, byte limits and shutdown.
-Record application budgets before qualification.
+### Independent producers
+
+**Ownership (2026-12-21 UTC).** With `POND_SPRINTR_WRITER=threaded` each
+thread stages individual events in its own scratch space and keeps its
+own first-use state. To share an entity, log the definition, wait for
+admission and pass the immutable reference. It names the original
+execution, thread, sequence and definition key. A rejected publication
+returns no reference. The consumer coalesces repeated catalog entries in
+queue order and keeps each entity publication at its own record address.
+
+Producers reserve bytes atomically and send through one `flume` queue.
+A shared read guard allows concurrent writers while shutdown waits for
+in-flight admissions. Thread-local state holds no sender or batch. One
+consumer still builds OTAP batches and closes the four Parquet files.
+`pipeline` retains the serialized encoder for comparison; leaving the
+writer unset retains synchronous recording.
+
+The [SDK comparison](https://github.com/jmacd/sprintr/actions/runs/50872249677)
+at [Sprintr `5897b1c`](https://github.com/jmacd/sprintr/commit/5897b1c7ea85f4d3cdcefda0a590ba8ce90237b3)
+repeated the 4,000-event depth-zero burst for 15 rounds per worker count.
+Median elapsed ns/event through the same draining queue, excluding drain:
+
+| Workers | Serialized | Thread-local | Faster thread-local rounds |
+|---|---:|---:|---:|
+| 1 | 465 | 472 | 7/15 |
+| 2 | 1,019 | 272 | 15/15 |
+| 4 | 1,003 | 292 | 15/15 |
+
+At four workers the ranges were 869-1,103 and 254-340 ns/event.
+The separate threaded profile admitted every event but reused only 2,066
+buffers in 4,005 admissions versus 3,991 when serialized. The faster
+producers left more work queued: peak pending payload grew from 1,503 to
+24,330 bytes and final drain from 17 to 157 microseconds in that sample.
+
+The [Watertown run](https://github.com/jmacd/watertown/actions/runs/50872638927)
+at [`97a4b27d`](https://github.com/jmacd/watertown/commit/97a4b27d0e29e53c35d30b1c3bff222e79a5996e)
+used the same Sprintr revision, DFE `d9fd366`, release Rust 1.100.1,
+four AMD EPYC 7763 vCPUs, four Tokio workers and ext4. Median ten-frame
+wall milliseconds including drain, with thread-local minus serialized
+within each round:
+
+| Work | Rounds | Serialized | Thread-local | Paired difference (range) |
+|---|---:|---:|---:|---:|
+| Cold rollup | 8 | 178.2 | 178.1 | -0.5 (-10.3 to +4.1) |
+| Append rollup | 8 | 219.8 | 219.1 | -2.0 (-14.3 to +19.6) |
+| Unchanged tick | 5 | 208.2 | 206.5 | -0.6 (-9.3 to +0.9) |
+| One-row tick | 5 | 427.8 | 422.8 | -3.5 (-27.6 to +3.8) |
+
+Across 330 timed and 128 profiled commands the answers and materialized
+versions matched. Both pipelines retained the same event counts, four
+files and exactly one catalog definition for each recorded statement.
+No profiled queue rejected an event. The small application runs show
+no consistent wall-time advantage at either depth.
+
+**Next evidence:** measure sustained traffic and a slow consumer, including
+buffer reuse, backlog, rejection and final drain. Record application
+budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.

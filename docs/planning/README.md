@@ -209,6 +209,8 @@ The [caller stack comparison](0110-semantic-instrumentation/README.md#caller-sta
 
 The [contention comparison](0110-semantic-instrumentation/README.md#producer-contention) found that four workers copying through the shared writer took 720 ns/event versus 173 ns/event with independent writers. A scheduled one-row append recorded 3,998 events with 1.64 ms of summed lock wait and no rejected events.
 
+With [independent producers](0110-semantic-instrumentation/README.md#independent-producers), threads log an entity once and share its accepted reference. Four-worker burst throughput through one queue rose 3.4 times. Small rollup and materialization timings were similar with either encoder.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
