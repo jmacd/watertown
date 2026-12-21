@@ -3,8 +3,10 @@
 **Partial** · First record: 2026-12-20 (UTC)
 
 The [first producer baseline](#direct-otap-baseline) found zero SDK
-allocations for warmed scalar statements and prepared context, but repeated
-references missed the allocation target. Application impact remains open.
+allocations for warmed scalar statements and prepared context. Preparing
+[entity references at publication](#published-entity-references) brought
+their repeated use to zero as well. Bare record references and application
+impact remain open.
 
 Can an agent explain why Watertown did unnecessary work from the records
 alone, at a cost low enough to leave recording on? The [plan](semantic-instrumentation-plan.md)
@@ -94,11 +96,28 @@ the allocation columns measure that path in a separate binary.
 | Enter prepared context and log | 343 | 156 | 559 | 2,018 | 0 | 0 |
 | Fresh span: start, member and end | 939 | 3,593 | 5,041 | 9,578 | 45.14 | 3,805 |
 
-**Decision:** keep the zero-allocation criterion open for both kinds of
+**Baseline decision:** keep the zero-allocation criterion open for both kinds of
 reference. The prepared context case excludes binding creation; it does
 not establish the cost of creating a new entity. Treat the timings as
 exploratory. The hosted run excludes batch sealing, the process writer,
 contention and disk I/O.
+
+### Published entity references
+
+On 2026-12-21 (UTC), the [hosted comparison](https://github.com/jmacd/sprintr/actions/runs/50697933764)
+measured **zero SDK allocations and zero allocated bytes** across 256
+repeated entity mentions at both stack limits, down from eight allocations
+and 390 bytes per call. [Sprintr `dd34796`](https://github.com/jmacd/sprintr/commit/dd34796b354f0b50ee19f244e997bb7cc9cc9041)
+prepares the qualified reference at publication or span export. Arguments
+and context bindings borrow the same immutable map. Publication and retained
+handle storage are outside the repeated-call measurement. A bare record
+address still costs four allocations and 165 bytes per call.
+
+The measured revision also [starts fresh columns on rollover](https://github.com/jmacd/sprintr/commit/61a98a64a6fab0f3dee7fe387f08438d675c6229).
+Otherwise a batch with no span IDs could leave leading nulls in the
+next batch's first span columns. This changes Arrow allocation behavior;
+the two hosted timings do not isolate the effect of preparing references.
+Watertown still pins `9fd5b7d6`.
 
 **Next evidence:** compare the same Watertown rollup with recording off
 and on. Separate sealing and delivery from statement cost and verify
