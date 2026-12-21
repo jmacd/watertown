@@ -201,7 +201,9 @@ Watertown would start with statements. The [compiled entity model](0110-semantic
 
 The [continuous recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline) would send events from all threads through one channel, batch once and append to open files through DFE's Parquet exporter. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
 
-The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-otap-baseline) found no warmed SDK allocations for scalar statements or prepared context. [Preparing entity references at publication](0110-semantic-instrumentation/README.md#published-entity-references) reduced repeated use from eight SDK allocations per call to zero. Bare record references still allocate four times per call. Watertown's end-to-end cost remains open.
+The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-otap-baseline) found no warmed SDK allocations for scalar statements or prepared context. [Preparing entity references at publication](0110-semantic-instrumentation/README.md#published-entity-references) reduced repeated use from eight SDK allocations per call to zero. Bare record references still allocate four times per call.
+
+In the [Watertown rollup comparison](0110-semantic-instrumentation/README.md#watertown-rollup-baseline), the same append took a median 184 ms with recording off, 282 ms through sealed OTAP batches and 1,269 ms through Parquet publication. The current writer produced over 4,000 files per append.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

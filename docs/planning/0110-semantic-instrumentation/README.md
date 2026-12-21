@@ -2,11 +2,12 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-The [first producer baseline](#direct-otap-baseline) found zero SDK
-allocations for warmed scalar statements and prepared context. Preparing
-[entity references at publication](#published-entity-references) brought
-their repeated use to zero as well. Bare record references and application
-impact remain open.
+The [first application baseline](#watertown-rollup-baseline) found that
+publishing thousands of small Parquet files dominated recording cost. The
+append query took 184 ms with recording off, 282 ms through in-memory OTAP
+batches and 1,269 ms through Parquet. All modes returned the same answer.
+The [SDK measurements](#direct-otap-baseline) separately cover statements
+and [published entity references](#published-entity-references).
 
 Can an agent explain why Watertown did unnecessary work from the records
 alone, at a cost low enough to leave recording on? The [plan](semantic-instrumentation-plan.md)
@@ -121,9 +122,42 @@ next batch's first span columns. This changes Arrow allocation behavior;
 the two hosted timings do not isolate the effect of preparing references.
 Watertown still pins `9fd5b7d6`.
 
-**Next evidence:** compare the same Watertown rollup with recording off
-and on. Separate sealing and delivery from statement cost and verify
-identical query results. Record the application budgets before qualification.
+### Watertown rollup baseline
+
+On 2026-12-21 (UTC), the [hosted run](https://github.com/jmacd/watertown/actions/runs/50735253163)
+used [Watertown `60045166`](https://github.com/jmacd/watertown/commit/60045166e3a1c88440edbc9849abc641b16a4f48),
+Sprintr `9fd5b7d6` and DFE `92c9008f`. The release build used Rust 1.100.1
+on Ubuntu 24.04, four AMD EPYC 7763 vCPUs, four Tokio workers and ext4.
+Stack depth was 10, the log bridge was off and the batch limits were
+1,024 records and 8 MiB. This measures the original process writer.
+
+The [rollup fixture](../../../scripts/record-rollup.sh) ran four rounds per
+phase, rotating the mode order. Each `pond cat` started from a fresh copy
+of the same pond and cache for that phase. Cold means an empty rollup cache,
+not a cold OS page cache. All 32 queries matched the unrecorded CSV exactly:
+two buckets and two samples cold, four and four after the append. Every
+enabled mode recorded 2,314 events cold and 2,749 after the append.
+
+Median milliseconds per process, including startup and final flush:
+
+| Mode | Cold wall | Cold CPU | Append wall | Append CPU |
+|---|---:|---:|---:|---:|
+| Recording off, same binary | 147 | 171 | 184 | 215 |
+| Capture into a counting sink | 162 | 192 | 202 | 241 |
+| Capture, build and seal OTAP in memory | 230 | 272 | 282 | 334 |
+| Publish a closed Parquet recording | 1,013 | 1,081 | 1,269 | 1,353 |
+
+The median within-round cost of adding Parquet publication to in-memory
+batching was **986 ms on append**. The exporter wrote 4,160 to 4,268 files
+for those 2,749 events. Thread scheduling changed the number of batches
+between modes, so the difference includes the effect of synchronous writes
+on the application. Four hosted rounds locate the main cost; they do not
+establish a production latency budget.
+
+**Next evidence:** repeat the comparison with [one telemetry pipeline](semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline).
+Verify cross-batch attribution and four files for one unrotated partition.
+The [DFE fix on the fork](https://github.com/jmacd/otel-arrow/commit/d9fd366f2eb5d8d812eddb65bb710b36c1b19615)
+is outside the measured pin. Record application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.
