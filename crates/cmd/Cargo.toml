@@ -29,6 +29,7 @@ required-features = ["documentation"]
 
 [features]
 sprintr = ["dep:sprintr-otap", "dep:sprintr-prototype", "dep:env_filter", "utilities/sprintr", "provider/sprintr"]
+sprintr-bench = ["sprintr"]
 documentation = ["dep:schemars", "dep:jsonschema", "provider/documentation", "sitegen/documentation", "exec-factory/documentation", "gitpond/documentation", "hydrovu/documentation"]
 
 # Debian package built by `cargo deb -p cmd` on the watertown repo

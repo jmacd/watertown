@@ -45,6 +45,15 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
+    #[cfg(feature = "sprintr-bench")]
+    if let Some(mode) = std::env::var_os("POND_SPRINTR_BENCH") {
+        anyhow::ensure!(
+            std::env::var_os("POND_SPRINTR_DIR").is_none(),
+            "POND_SPRINTR_BENCH cannot replace a requested recording"
+        );
+        return recording::benchmark(&mode, || dispatch(cli, original_args));
+    }
+
     if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
         #[cfg(feature = "sprintr")]
         return recording::record(std::path::Path::new(&dir), log_capture, || {

@@ -9,7 +9,7 @@ use sprintr_otap::{
     BatchSink, Logger,
     recording::{create_tables, write_partition},
 };
-use sprintr_prototype::{Context, Instrument, span};
+use sprintr_prototype::{Context, Instrument, otap::Sink, span};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::Any, fs, path::Path};
 
@@ -129,6 +129,52 @@ fn record_tokio_id() {
     }
 }
 
+fn batch_sink(
+    publish: impl FnMut(&sprintr_otap::Logs) -> std::io::Result<()> + Send + 'static,
+) -> Result<impl Sink + Send> {
+    Ok(BatchSink::new(
+        utilities::recording::execution_guid(),
+        "watertown".into(),
+        1024u16.try_into()?,
+        (8usize << 20).try_into()?,
+        publish,
+    )?)
+}
+
+fn run(
+    sink: impl Sink + Send + 'static,
+    log_capture: Option<Arc<LogCapture>>,
+    work: impl FnOnce() -> Result<()>,
+    publish: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
+    set_join_set_tracer(&DataFusionTasks)?;
+    let recorder = Logger::new(sink, (256usize << 10).try_into()?).start_process()?;
+    if let Some(logs) = &log_capture {
+        *logs.active.write().expect("capture gate poisoned") = true;
+    }
+    let command = span!("pond").in_scope(work);
+    let failure = log_capture.and_then(|logs| {
+        *logs.active.write().expect("capture gate poisoned") = false;
+        logs.failure
+            .lock()
+            .expect("capture error mutex poisoned")
+            .take()
+    });
+    let publish = recorder.finish().and_then(|()| {
+        if let Some(message) = failure {
+            return Err(std::io::Error::other(message));
+        }
+        publish()
+    });
+    match (command, publish) {
+        (Err(command), Err(recording)) => {
+            Err(command.context(format!("recording also failed: {recording}")))
+        }
+        (result, Ok(())) => result,
+        (Ok(()), Err(e)) => Err(e).context("could not publish OTAP recording"),
+    }
+}
+
 pub(super) fn record(
     dest: &Path,
     log_capture: Option<Arc<LogCapture>>,
@@ -148,30 +194,8 @@ pub(super) fn record(
         .tempdir_in(parent)?;
     create_tables(staging.path())?;
     let directory = staging.path().to_owned();
-    let sink = BatchSink::new(
-        utilities::recording::execution_guid(),
-        "watertown".into(),
-        1024u16.try_into()?,
-        (8usize << 20).try_into()?,
-        move |batch| write_partition(&directory, batch),
-    )?;
-    set_join_set_tracer(&DataFusionTasks)?;
-    let recorder = Logger::new(sink, (256usize << 10).try_into()?).start_process()?;
-    if let Some(logs) = &log_capture {
-        *logs.active.write().expect("capture gate poisoned") = true;
-    }
-    let command = span!("pond").in_scope(work);
-    let failure = log_capture.and_then(|logs| {
-        *logs.active.write().expect("capture gate poisoned") = false;
-        logs.failure
-            .lock()
-            .expect("capture error mutex poisoned")
-            .take()
-    });
-    let publish = recorder.finish().and_then(|()| {
-        if let Some(message) = failure {
-            return Err(std::io::Error::other(message));
-        }
+    let sink = batch_sink(move |batch| write_partition(&directory, batch))?;
+    run(sink, log_capture, work, || {
         // Return PCs are meaningful only in this execution's address space.
         if sprintr_prototype::DEFAULT_STACK_DEPTH != 0 {
             let guid = utilities::recording::execution_guid();
@@ -186,12 +210,62 @@ pub(super) fn record(
         // directory with the completed recording on the same filesystem.
         fs::create_dir(dest)?;
         fs::rename(staging.path(), dest)
-    });
-    match (command, publish) {
-        (Err(command), Err(recording)) => {
-            Err(command.context(format!("recording also failed: {recording}")))
-        }
-        (result, Ok(())) => result,
-        (Ok(()), Err(e)) => Err(e).context("could not publish OTAP recording"),
+    })
+}
+
+#[cfg(feature = "sprintr-bench")]
+pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    use sprintr_prototype::otap::LogRow;
+    use std::hint::black_box;
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counter<S> {
+        rows: usize,
+        batches: Option<S>,
     }
+
+    impl<S: Sink> Sink for Counter<S> {
+        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
+            if let Some(sink) = &mut self.batches {
+                sink.accept(row)?;
+            } else {
+                _ = black_box(&row);
+            }
+            self.rows += 1;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(sink) = &mut self.batches {
+                sink.flush()?;
+            }
+            if self.rows != 0 {
+                writeln!(io::stderr().lock(), "sprintr_rows={}", self.rows)?;
+                self.rows = 0;
+            }
+            Ok(())
+        }
+    }
+
+    let sealed = Arc::new(AtomicUsize::new(0));
+    let batches = match mode.to_str() {
+        Some("capture") => None,
+        Some("batch") => {
+            let sealed = Arc::clone(&sealed);
+            Some(batch_sink(move |logs| {
+                _ = black_box(logs);
+                _ = sealed.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })?)
+        }
+        _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture or batch"),
+    };
+    run(Counter { rows: 0, batches }, None, work, || {
+        writeln!(
+            io::stderr().lock(),
+            "sprintr_batches={}",
+            sealed.load(Ordering::Relaxed)
+        )
+    })
 }
