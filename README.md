@@ -59,8 +59,9 @@ and [releases](https://github.com/jmacd/watertown/releases).
 
 ### Record a Sprintr log
 
-Build `pond` with `--features sprintr` and set `POND_SPRINTR_DIR` to a **new**
-directory for one invocation. Query output stays on stdout. The recording
+The release image and Debian package build `pond` with `--features sprintr`.
+Use the same flag for a local build. Set `POND_SPRINTR_DIR` to a **new**
+directory for one explicit recording. Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
@@ -80,6 +81,32 @@ successfully. The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
 another log. Keep the objects in stream order so readers see definitions
 before later references.
+
+**Automatic service recordings.** On Unix, a private directory at
+`/var/log/watertown-sprintr/$POND_INSTANCE` (mode `0700`) enables recording
+for pond-backed `run` and `maintain` only. The instance name must contain
+only ASCII letters, digits, underscores and hyphens. The service user needs
+write access. Mount that instance's directory at the same path in Podman
+so recordings survive container exit. `pond` never creates the opt-in
+directory. Without it or `POND_INSTANCE`, commands run as before.
+
+Each completed recording appears as `<execution-guid>/manifest.json`
+and `<execution-guid>/capture/` under that directory. Open `capture/` in
+`sprintr-serve`. The manifest lists the command outcome, resolved factory
+when known, version, timing, event count and file sizes and BLAKE3 digests.
+A failed command can still have a complete recording. Ignore hidden
+staging directories. Treat all recordings as private.
+
+Automatic capture uses threaded Parquet without native stacks or imported
+`log` messages. It omits argv, provider URLs, column descriptions, filter
+text, file paths and I/O error details. Explicit `POND_SPRINTR_DIR` takes
+precedence and keeps the full diagnostic settings described below.
+
+At 256 directories or 1 GiB of files per instance, `pond` warns and skips
+new automatic captures. It counts unfinished directories and never removes
+older recordings. These are start thresholds, not a hard disk quota:
+in-flight recordings can still grow. Setup and publication errors are
+reported separately; `pond` never retries the command to recover a log.
 
 ```bash
 POND_SPRINTR_DIR="$PWD/target/legible-0001" POND_SPRINTR_WRITER=legible \

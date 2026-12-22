@@ -215,7 +215,7 @@ With [independent producers](0110-semantic-instrumentation/README.md#independent
 
 The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressure) exposed rejections even with a running consumer. [Debug recordings](0110-semantic-instrumentation/README.md#blocking-debug-recordings) now wait for row and payload capacity. All six local pressure cases drained every event. Sampling and nonblocking drops remain separate future work.
 
-The proposed [Watershop recording and access plan](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) starts with two staging reads and a local comparison. Selfmon would ingest complete recordings from `/var/log`, index executions and push its own pond to Watershop MinIO only, with no Azure mirror. A private reader would pull that pond and export selected runs for Sprintr. Safe pruning with native-v2 acknowledgements is a rollout prerequisite.
+The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr on the development branch. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

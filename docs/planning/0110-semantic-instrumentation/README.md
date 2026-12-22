@@ -2,13 +2,9 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-**Watershop proposal (2026-12-22 UTC).** [Record and retrieve a pair of
-staging runs](semantic-instrumentation-plan.md#watershop-and-selfmon)
-before extending instrumentation. Both the image and Debian package still
-need a recording-capable build. Selfmon would ingest complete recordings
-and their index, then publish its pond to Watershop MinIO only. Operators
-would pull the pond and open selected runs in Sprintr. No Azure replication
-or separate recording archive is planned. This remains a proposal.
+**Watershop (2026-12-22 UTC).** The [release builds and automatic recorder](#watershop-recording-and-access)
+are on the development branch. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89)
+is separate. Selfmon ingestion and MinIO-only publication remain proposed.
 
 Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
 threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
@@ -482,10 +478,21 @@ commit the original files, manifest, index and receipt together and push
 to `s3://watershop-selfmon` only. The planned reader imports the published
 pond and exports selected runs for Sprintr.
 
-The first milestone is to compare two supervised reads of the same
-`water-staging` rollup using the existing local viewer. Before attaching
+**Producer implementation, 2026-12-22 UTC.** The [restricted profile](https://github.com/jmacd/watertown/commit/4c8ba2d40144108771e0b7c9118fca985cd9c070)
+and [automatic recorder](https://github.com/jmacd/watertown/commit/f2a031b506bbdd54593697e0938215ac28250b9e)
+use the existing instance name and a private directory as the opt-in.
+Pond-backed `run` and `maintain` publish closed recordings and manifests.
+Capture pauses at 256 directories or 1 GiB per instance. [Release builds](https://github.com/jmacd/watertown/commit/01ff83e07008a05a03f191a0cb87f109e17fa9cc)
+select Sprintr for the image and Debian package. These changes supersede
+the [per-invocation host wiring proposal](https://github.com/jmacd/watertown/blob/a63d8bc72ebb7fd3957f76eb13cd3f6949e59e30/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon).
+The [deployment issue](https://github.com/jmacd/caspar.water/issues/89)
+covers provisioning and mounting the directory after artifact verification.
+
+The first supervised comparison still uses explicit recording for two reads
+of the same `water-staging` rollup. Before attaching
 MinIO, reconcile control pruning's legacy sequence watermark with native-v2
-publication acknowledgements. Scheduled collection, the private execution
+publication acknowledgements ([jmacd/watertown#247](https://github.com/jmacd/watertown/issues/247)).
+Scheduled deployment, the private execution
 portal and the Selfmon backup remain proposed. Producer
 qualification, adoption in the DFE and independent agent evaluation also
 remain open. No rollout is authorized by this proposal.

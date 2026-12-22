@@ -600,12 +600,14 @@ opens the selected records. **MinIO is Selfmon's only destination.** No
 Azure push, mirror or fallback, and no separate Sprintr uploader or bucket.
 Everything below is proposed unless identified as existing.
 
-#### 1. Ship a capable binary, leave capture off
+#### 1. Ship a capable binary before enabling capture
 
-The [container build](../../../Dockerfile#L22) and [Debian package job](../../../.github/workflows/rust-ci.yml#L459-L464)
-currently omit the optional `sprintr` feature. Merging the recorder alone
-will not enable it on Watershop. Build both with `sprintr` (keep
-`sprintr-bench` out of releases), including the [tagged binary and package](../../../.github/workflows/slsa-provenance.yml#L39-L45).
+On the development branch the [container build](../../../Dockerfile#L22),
+[Debian package job](../../../.github/workflows/rust-ci.yml#L465-L472)
+and [tagged binary and package](../../../.github/workflows/slsa-provenance.yml#L39-L45)
+select `sprintr`, without `sprintr-bench`. The [package check](../../../scripts/check-sprintr-package.sh)
+exercises `maintain --dry-run` with and without a private directory, a
+failed `run` and an explicit legible recording in disposable containers.
 Retain matching build IDs and trusted symbol files separately from the logs.
 
 Exercise the **final image** and **installed Bookworm package** on each
@@ -616,7 +618,7 @@ verify the actual image digest and installed package version on Watershop.
 The [container wrapper][podman] refreshes a mutable tag per tick; the
 [native updater][deb-update] has a separate clock. Gate each runtime on
 its verified build. A [shared config upload][deployment] reaches production
-even on a staging apply. Enable only a named staging instance and step;
+even on a staging apply. Enable only a named staging instance first;
 production needs separate approval.
 
 #### 2. Prove capture and access on one host
@@ -629,30 +631,32 @@ systemd outcome intact. Capture only approved inputs: today's `pond cat`
 records argv verbatim. Use a synthetic input first and inspect the actual
 tables before collecting real data.
 
-The host runner creates a private **parent** for each invocation, for example:
+For the supervised `cat` comparison, set `POND_SPRINTR_DIR` for each
+invocation to a different, absent `capture/` path under a mounted private
+parent. For scheduled `run` and `maintain`, the [automatic recorder](../../../crates/cmd/src/recording/spool.rs)
+instead creates a unique directory per execution:
 
 ```text
-/var/log/watertown-sprintr/water-staging/incoming/<attempt-id>/
-  capture/                 # pond creates this new directory on close
+/var/log/watertown-sprintr/water-staging/<execution-guid>/
+  capture/
     logs/                  # preserve _part_id=... and every rotated file
     log_attrs/
     resource_attrs/
     scope_attrs/
-    modules-<guid>.json    # only with caller stacks
-  manifest.json            # proposed host publication record
+  manifest.json            # closed capture and command result
 ```
 
 Provision the spool for the service user with mode `0700` and a private
 umask. Keep it separate from pond data, the resettable Selfmon metrics
-directory, Caddy roots and file rotation. Set `POND_SPRINTR_DIR` **per
-child**, never once in an instance env file. The [recorder](../../../crates/cmd/src/recording.rs)
-requires an absent destination and stages a sibling before renaming it.
+directory, Caddy roots and file rotation. [jmacd/caspar.water#89](https://github.com/jmacd/caspar.water/issues/89)
+tracks this work. The existing `POND_INSTANCE` selects the directory.
+Leave `POND_SPRINTR_DIR` unset for automatic recording.
 
 | Launch path | Wiring |
 |---|---|
-| [Podman][podman] | Bind only this attempt's parent read-write at `/recording`, set `POND_SPRINTR_DIR=/recording/capture` inside the container, and check ownership after `--rm`. Mounting the leaf prevents its atomic publication. |
-| [Native runner][native] | Pass the host path ending in `/capture` to `/usr/bin/pond` for that invocation only. |
-| [Selfmon][selfmon] | It calls `/usr/bin/pond` directly. Opt in at a single named `step`, not by exporting into every probe, ingest and site build. |
+| [Podman][podman] | Bind only the selected instance's directory read-write at the same absolute path in the container. Verify host ownership and persistence after `--rm`. |
+| [Native runner][native] | `/usr/bin/pond` uses the provisioned host directory directly. |
+| [Selfmon][selfmon] | Defer provisioning its own directory until the collector can exclude itself. Probing `list`, `log` and `limits` does not trigger capture. |
 
 For the first supervised pair, wait for process exit, validate both
 directories and copy them over SSH to a private workstation directory.
@@ -669,29 +673,29 @@ useful delivery; it requires neither a portal nor object storage.
 
 #### 3. Make unattended recordings safe to collect
 
-Before enabling a timer, replace verbatim command arguments with allowlisted
-fields for scheduled capture. Review event payloads as well as the index:
+Automatic capture omits argv, imported `log` text, stacks, provider URLs,
+columns, file paths, filters and I/O error details. Before enabling a
+timer, review event payloads as well as the index:
 exclude credentials, SQL, URL parameters, expanded configuration, arbitrary
 bridge and error text, and sensitive paths. Treat stacks and module maps as
 private. Verify with recognizable synthetic secrets in both data and metadata.
 
-One [runner tick][runner] can invoke `pond` many times. Give the tick a
-stable ID (systemd invocation ID or a generated equivalent), and every
-launch a step name, ordinal and fresh attempt ID. Record intent before
-launch. Have `pond` report its actual `log.guid` and command outcome to
-the wrapper separately from stdout. A process exit code alone cannot tell
+The recorder writes the versioned manifest after closing Parquet and
+renames the hidden staging directory to its execution GUID. The manifest
+contains the instance, GUID, pond version, command, resolved factory when
+known, outcome, timing, recording policy, event count and file inventory
+with lengths and BLAKE3 digests. Only consume these published directories.
+
+One [runner tick][runner] can invoke `pond` many times. A later runner
+change should give the tick a stable ID (systemd invocation ID or a
+generated equivalent), and every launch a step name, ordinal and fresh
+attempt ID. Record intent before launch. Join the execution GUID and
+manifest to the host attempt. A process exit code alone cannot tell
 whether a mutation committed before recording failed. Preserve unknown
 outcomes as unknown. Never replay a mutation to recover a recording.
 
-After the child exits, publish a versioned manifest last and rename the
-whole attempt into `ready/` on the same filesystem. Include:
-
-- Host, environment, instance, tick, step, ordinal, attempt and execution
-  GUID; UTC start/end, elapsed time, command result and process exit/signal.
-- Image digest or package version, build ID, recording policy, schema
-  version and compiled catalog ID when available.
-- Capture status, event count and an inventory of relative paths, byte
-  lengths and checksums. Include every partition and optional module map.
+After exit, add the host, environment, image digest or package identity,
+exit status or signal and capture status to the host attempt record.
 
 Separate command success from capture completeness. A failed command can
 have a complete, useful recording. A crash, disk error, failed drain or
@@ -792,6 +796,8 @@ service outcome, not every process it launched.
 
 #### Operating limits and rollout gates
 
+The recorder warns and pauses new captures at 256 directories or 1 GiB
+per instance, including staging. It never evicts existing evidence.
 Before unattended capture, agree on a per-instance disk and inode budget,
 free-space reserve, retention window, maximum backlog age and allowable
 tick delay. Measure bytes and files per execution times actual executions
@@ -803,9 +809,10 @@ as whole units through pond retention, never by deleting individual MinIO
 objects. Report gaps, stale attempts, publication lag and oldest pending age.
 
 After the read-only pair, try one `water-staging` `run /etc/ingest` per
-selected tick. Then capture one existing native [materialize-perf][perf-step]
-invocation under explicit opt-in. Exclude collection, publication and browsing
-from capture. Keep Selfmon's pre-tick maintenance, full-history journal
+selected tick, including that tick's maintenance. Then capture one existing
+native [materialize-perf][perf-step] invocation under explicit opt-in.
+Exclude collection, publication and browsing from capture. Keep
+Selfmon's pre-tick maintenance, full-history journal
 count, feed transactions, retention and cadence intact. Compare five warm
 ticks and then matched 24-hour windows using the [independent counters][counters].
 Measure CPU, RSS, I/O, backlog, write-lock time, MinIO requests and bytes,
