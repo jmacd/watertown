@@ -23,6 +23,8 @@ pub(super) struct Freshness {
     pub window_seconds: u64,
     pub sample_count: usize,
     pub latest: Option<Sample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Sample>,
 }
 
 impl Freshness {
@@ -32,6 +34,7 @@ impl Freshness {
             window_seconds,
             sample_count: samples.len(),
             latest: samples.last().copied(),
+            points: Vec::new(),
         }
     }
 }
@@ -99,7 +102,7 @@ impl Evidence {
 
 // Keep real timestamps, including both sides of a brief excursion. Leave
 // empty time buckets empty; the evaluator always uses the original samples.
-fn display_points(samples: &[Sample]) -> Vec<Sample> {
+pub(super) fn display_points(samples: &[Sample]) -> Vec<Sample> {
     const MAX_POINTS: usize = 120;
     if samples.len() <= MAX_POINTS {
         return samples.to_vec();

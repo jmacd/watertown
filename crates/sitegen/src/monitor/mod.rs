@@ -1012,11 +1012,11 @@ async fn evaluate_average_range_check(
     let cutoff = start(window)?.timestamp_micros();
     let first = samples.partition_point(|s| s.timestamp.timestamp_micros() < cutoff);
     let mut status = classify_average_range(config, window.as_secs(), &samples[first..])?;
-    status.evidence.freshness = Some(Freshness::new(
-        &config.value_column,
-        lookback.as_secs(),
-        &samples,
-    ));
+    let mut freshness = Freshness::new(&config.value_column, lookback.as_secs(), &samples);
+    if lookback > window {
+        freshness.points = evidence::display_points(&samples);
+    }
+    status.evidence.freshness = Some(freshness);
     Ok(status)
 }
 
@@ -3505,6 +3505,10 @@ checks:
         assert_eq!(short["average"], 1.4);
         assert_eq!(short["sample_count"], 1);
         assert_eq!(
+            short["evidence"]["freshness"]["points"],
+            value["checks"][1]["evidence"]["series"][0]["points"]
+        );
+        assert_eq!(
             short["evidence"]["series"][0]["points"]
                 .as_array()
                 .unwrap()
@@ -3517,6 +3521,14 @@ checks:
         assert!(idle["latest_value"].is_null());
         assert!(idle.get("average").is_none());
         assert_eq!(idle["evidence"]["freshness"]["latest"]["value"], 1.8);
+        assert_eq!(
+            idle["evidence"]["freshness"]["points"][0],
+            idle["evidence"]["freshness"]["latest"]
+        );
+        assert_eq!(
+            idle["evidence"]["series"][0]["points"],
+            serde_json::json!([])
+        );
         assert_eq!(
             idle["evidence"]["freshness"]["latest"]["timestamp"],
             value["checks"][1]["evidence"]["series"][0]["points"][0]["timestamp"]

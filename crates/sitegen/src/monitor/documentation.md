@@ -50,9 +50,10 @@ Use these for display only. The decision and summaries use every eligible
 reading. Reports expose these measurements to anyone with access to the file.
 
 - `average-range` compares the **mean** with the inclusive range. For
-  short windows `evidence.freshness` also reports the latest reading in
-  the past hour. If the five-minute window is empty, a 20-minute-old
-  value is context only: the state is `unknown` and there is no mean.
+  windows shorter than an hour, `evidence.freshness` also reports the
+  latest reading and up to 120 display `points` from the past hour when
+  available. If the five-minute window is empty, a 20-minute-old value is
+  context only: the state is `unknown` and there is no mean.
 - `stale-or-all-below` reports its separate `stale_window` in `freshness`.
   Compare the check-window maximum with the threshold to see whether the
   sensor recovered at least once.
