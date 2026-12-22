@@ -150,6 +150,11 @@ async fn rate_while_monitor_reads_committed_snapshot_after_commit() -> Result<()
     assert_eq!(status["checks"][0]["aligned_interval_count"], 4);
     assert_eq!(status["checks"][0]["unaligned_interval_count"], 0);
     assert_eq!(status["checks"][0]["href"], "/data/chlorine-level.html");
+    let evidence = &status["checks"][0]["evidence"];
+    assert_eq!(evidence["condition"]["predicate"]["value"], "pumping");
+    assert_eq!(evidence["condition"]["alignment"]["tolerance"], "2m");
+    assert_eq!(evidence["condition"]["active_interval_count"], 4);
+    assert_eq!(evidence["series"][0]["points"][3]["value"], 5.0);
     assert!(!output_path.join("index.html").exists());
 
     // An idle producer can replace a missing report from the same committed
@@ -172,5 +177,6 @@ async fn rate_while_monitor_reads_committed_snapshot_after_commit() -> Result<()
         serde_json::from_slice(&std::fs::read(output_path.join("status.json"))?)?;
     assert_eq!(refreshed["transaction_sequence"], committed_sequence);
     assert_eq!(refreshed["checks"][0]["rule"], "rate-while");
+    assert_eq!(&refreshed["checks"][0]["evidence"], evidence);
     Ok(())
 }

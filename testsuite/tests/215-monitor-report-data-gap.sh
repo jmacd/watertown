@@ -17,7 +17,8 @@
 #      sensor that is not yet reporting): no version has the column at all.
 #
 # EXPECTED: The report publishes. Both gaps read as no data (state unknown,
-#   no samples) and the well-depth check is evaluated normally.
+#   no samples) and the well-depth check is evaluated normally. When
+#   pressure resumes, the read-only report includes the new alarm evidence.
 set -e
 source check.sh
 
@@ -153,6 +154,9 @@ check '[ "$(check_state system-pressure-range state)" = "unknown" ]' \
 check '[ "$(check_state system-pressure-range sample_count)" = "0" ]' \
   "pressure check has no samples in its window"
 
+check '[ "$(check_state system-pressure-range evidence.freshness.latest)" = "null" ]' \
+  "two-hour-old pressure readings are outside the one-hour context"
+
 check '[ "$(check_state tank-level-low state)" = "unknown" ]' \
   "tank-level check reads a never-reported metric as no data (unknown)"
 
@@ -167,5 +171,17 @@ check '[ "$(check_state well-depth-healthy state)" = "healthy" ]' \
 
 check '[ "$(check_state well-depth-healthy sample_count)" = "4" ]' \
   "well-depth check sees all four readings in its 3h window"
+
+check '[ "$(check_state well-depth-healthy "evidence.series[0].maximum.value > 41.5")" = "true" ]' \
+  "well-depth evidence includes the reading that reached the threshold"
+
+line 45 system_pressure_value=0.25 >> /var/log/station/station.json
+line 15 system_pressure_value=0.5 >> /var/log/station/station.json
+pond run /system/etc/10-station
+pond run --read-only /system/etc/00-monitor push
+check '[ "$(check_state system-pressure-range state)" = "alarm" ]' \
+  "two fresh low readings trigger the pressure alarm"
+check '[ "$(check_state system-pressure-range "evidence.series[0].points | map(.value) | @csv")" = "0.25,0.5" ]' \
+  "the status file contains the pressure samples used for the mean, in order"
 
 check_finish

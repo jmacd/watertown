@@ -31,6 +31,41 @@ example paths and check with sources and criteria meaningful for your pond.
 
 Nonempty checks require real sources and semantic validation. Missing or stale data follows each check's contract and must not be interpreted as a healthy zero. Rendered reports are snapshots, not proof of collector health or alert delivery.
 
+### Reading `status.json`
+
+Each check in a version 4 report includes a plain-language `reason` and
+structured `evidence`. Use `state` for the decision, not the wording of
+`reason`. `generated_at` dates the evaluation, not the last sensor reading.
+The check's `window_seconds` ends at evaluation time, excluding that instant.
+
+`evidence.series` has one entry per measurement column. Each entry gives
+the column name, sample count, and the latest, minimum and maximum readings
+as `{timestamp, value}` pairs. An empty series has null readings and an
+empty `points` array. For low-value checks, `below_threshold_count` counts
+all low readings, even if the latest value has recovered.
+
+`points` contains up to 120 actual readings in time order. When `downsampled`
+is true it retains the endpoints and the lows and highs of time buckets.
+Use these for display only. The decision and summaries use every eligible
+reading. Reports expose these measurements to anyone with access to the file.
+
+- `average-range` compares the **mean** with the inclusive range. For
+  short windows `evidence.freshness` also reports the latest reading in
+  the past hour. If the five-minute window is empty, a 20-minute-old
+  value is context only: the state is `unknown` and there is no mean.
+- `stale-or-all-below` reports its separate `stale_window` in `freshness`.
+  Compare the check-window maximum with the threshold to see whether the
+  sensor recovered at least once.
+- `stale-or-below-any-column` uses `freshness` for the primary signal.
+  Read individual `series` entries to identify the failing device; the
+  top-level minimum and latest value may come from different devices.
+- `graded-score` gives the inclusive upper limits in `evidence.score_bands`.
+  A missing score and a score above the concern band both alarm.
+- `rate-while` includes the condition predicate, alignment tolerance,
+  accumulation method, last condition time and active interval count in
+  `evidence.condition`. The series contains the original measurements;
+  the alarm threshold and unit apply to the computed rate.
+
 For a `rate-while` check, the monitor associates each measurement interval
 with the last condition at or before its start. An old condition or a gap
 longer than the alignment tolerance excludes that interval. Only intervals
