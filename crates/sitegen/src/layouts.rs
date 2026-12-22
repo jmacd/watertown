@@ -179,6 +179,7 @@ fn documentation_layout(ctx: &LayoutContext) -> Markup {
                 title { (ctx.title) " -- " (ctx.site_title) }
                 link rel="stylesheet" href=(format!("{}style.css", ctx.root_base_url));
                 link rel="stylesheet" href=(format!("{}theme.css", ctx.base_url));
+                (monitor_assets(ctx))
                 @if let Some(analytics) = ctx.analytics {
                     (analytics.markup())
                 }
@@ -213,6 +214,15 @@ fn documentation_layout(ctx: &LayoutContext) -> Markup {
     }
 }
 
+fn monitor_assets(ctx: &LayoutContext) -> Markup {
+    html! {
+        @if ctx.content.contains("class=\"monitor-status\"") {
+            link rel="stylesheet" href=(format!("{}monitor-status.css", ctx.root_base_url));
+            script src=(format!("{}monitor-status.js", ctx.root_base_url)) type="module" {}
+        }
+    }
+}
+
 /// Common `<head>` elements shared by all layouts.
 fn common_head(ctx: &LayoutContext) -> Markup {
     html! {
@@ -228,6 +238,7 @@ fn common_head(ctx: &LayoutContext) -> Markup {
         link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap";
         link rel="stylesheet" href=(format!("{}style.css", ctx.root_base_url));
         link rel="stylesheet" href=(format!("{}theme.css", ctx.base_url));
+        (monitor_assets(ctx))
         @if let Some(feed) = ctx.feed_url {
             link rel="alternate" type="application/rss+xml" title="RSS Feed" href=(feed);
         }
@@ -503,6 +514,25 @@ mod tests {
         for layout in ["documentation", "data"] {
             let active = apply_layout(layout, &ctx);
             assert!(active.contains("src=\"/watertown/stacked-area.js\""));
+        }
+        for layout in ["documentation", "page"] {
+            ctx.content = "<pre>&lt;div class=&quot;monitor-status&quot;&gt;</pre>";
+            assert!(!apply_layout(layout, &ctx).contains("monitor-status.js"));
+            ctx.content = r#"<div class="monitor-status"></div><div class="monitor-status"></div>"#;
+            let active = apply_layout(layout, &ctx);
+            assert_eq!(
+                active
+                    .matches("src=\"/watertown/monitor-status.js\"")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                active
+                    .matches("href=\"/watertown/monitor-status.css\"")
+                    .count(),
+                1
+            );
+            assert!(!active.contains("chart.js"));
         }
     }
 

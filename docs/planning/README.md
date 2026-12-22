@@ -180,14 +180,16 @@ The OTLP retrospective and debt ledger describe one investigation, its repairs a
 
 The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
 
+The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) adds status evidence and a Sitegen renderer on the development branch. Resume with Caspar staging after the Watertown PR merges. Stable alert links and five-minute ingestion remain open.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0107 | 2026-12-03 | [December 2026 cleanup](0107-cleanup-dec-2026/README.md) | Implemented with deferrals |
-| 0108 | 2026-12-15 | [Five-minute water monitoring](0108-five-minute-water-monitoring/README.md) | Proposed |
+| 0108 | 2026-12-15 | [Five-minute water monitoring](0108-five-minute-water-monitoring/README.md) | Partial |
 
 ## Revisiting Selfmon
 
-November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. An opt-in file packer now retains complete objects and leaves historical payload checks to a separate full audit. Container tests cover fixed-tail cost, recovery and corruption detection. Watershop qualification is pending.
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. Watershop enabled incremental file packing on December 19 after a successful baseline audit. Median maintenance fell from 317 to 209 seconds in the first warm comparison. Full verification is scheduled separately each day. Longer comparisons as history grows are pending.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

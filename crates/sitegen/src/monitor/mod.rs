@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tinyfs::{ResultExt, SeriesReadBounds};
 
+mod evidence;
+use evidence::{Evidence, Freshness, Series};
+
 static MONITOR_QUERY_ID: AtomicU64 = AtomicU64::new(0);
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -486,7 +489,7 @@ enum Tone {
     Alarm,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct Sample {
     timestamp: DateTime<Utc>,
     value: f64,
@@ -512,6 +515,7 @@ struct CheckStatus {
     description: String,
     href: String,
     state: CheckState,
+    reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tone: Option<Tone>,
     rule: &'static str,
@@ -547,6 +551,7 @@ struct CheckStatus {
     aligned_interval_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unaligned_interval_count: Option<usize>,
+    evidence: Evidence,
 }
 
 #[derive(Debug, Serialize)]
@@ -987,9 +992,32 @@ async fn evaluate_average_range_check(
     provider_context: &tinyfs::ProviderContext,
     period_end: DateTime<Utc>,
 ) -> tinyfs::Result<CheckStatus> {
-    let (window_seconds, samples) =
-        collect_scalar_window(config, root, provider_context, period_end).await?;
-    classify_average_range(config, window_seconds, &samples)
+    // Hourly producers can have a recent reading outside a short rule window.
+    // Read once, but never let those earlier readings enter the mean.
+    let window = validate_duration(&config.id, "window", &config.window)?;
+    let lookback = window.max(std::time::Duration::from_secs(3600));
+    let start = |duration| {
+        let delta = chrono::Duration::from_std(duration).map_err(|error| {
+            tinyfs::Error::Other(format!("monitor window is too large: {error}"))
+        })?;
+        period_end.checked_sub_signed(delta).ok_or_else(|| {
+            tinyfs::Error::Other(format!(
+                "monitor window '{}' exceeds the timestamp range",
+                config.window
+            ))
+        })
+    };
+    let samples =
+        collect_samples(config, root, provider_context, start(lookback)?, period_end).await?;
+    let cutoff = start(window)?.timestamp_micros();
+    let first = samples.partition_point(|s| s.timestamp.timestamp_micros() < cutoff);
+    let mut status = classify_average_range(config, window.as_secs(), &samples[first..])?;
+    let mut freshness = Freshness::new(&config.value_column, lookback.as_secs(), &samples);
+    if lookback > window {
+        freshness.points = evidence::display_points(&samples);
+    }
+    status.evidence.freshness = Some(freshness);
+    Ok(status)
 }
 
 async fn evaluate_stale_after_check(
@@ -1068,17 +1096,14 @@ async fn evaluate_stale_or_all_below_check(
                 config.window
             ))
         })?;
-    let eval_samples: Vec<Sample> = all_samples
-        .iter()
-        .filter(|sample| sample.timestamp >= eval_start)
-        .cloned()
-        .collect();
+    let first = all_samples.partition_point(|sample| sample.timestamp < eval_start);
 
     Ok(classify_stale_or_all_below(
         config,
         window.as_secs(),
+        stale_window.as_secs(),
         &all_samples,
-        &eval_samples,
+        &all_samples[first..],
     ))
 }
 
@@ -1118,11 +1143,11 @@ async fn evaluate_stale_or_below_any_column_check(
             config,
             window.as_secs(),
             &[],
-            &[],
+            vec![Vec::new(); config.threshold_columns.len()],
         ));
     };
 
-    let result: tinyfs::Result<(Vec<Sample>, Vec<Sample>)> = async {
+    let result: tinyfs::Result<(Vec<Sample>, Vec<Vec<Sample>>)> = async {
         let primary_samples = query_samples(
             &config.id,
             &provider_context.datafusion_session,
@@ -1134,12 +1159,9 @@ async fn evaluate_stale_or_below_any_column_check(
         )
         .await?;
 
-        // Pool samples from every threshold_columns entry: the check
-        // alarms if ANY of them has ANY low reading, so the columns don't
-        // need to be distinguished once gathered.
-        let mut threshold_samples = Vec::new();
+        let mut threshold_samples = Vec::with_capacity(config.threshold_columns.len());
         for column in &config.threshold_columns {
-            let mut samples = query_samples(
+            let samples = query_samples(
                 &config.id,
                 &provider_context.datafusion_session,
                 table.name(),
@@ -1149,9 +1171,8 @@ async fn evaluate_stale_or_below_any_column_check(
                 period_end,
             )
             .await?;
-            threshold_samples.append(&mut samples);
+            threshold_samples.push(samples);
         }
-        threshold_samples.sort_by_key(|sample| sample.timestamp);
 
         Ok((primary_samples, threshold_samples))
     }
@@ -1163,7 +1184,7 @@ async fn evaluate_stale_or_below_any_column_check(
         config,
         window.as_secs(),
         &primary_samples,
-        &threshold_samples,
+        threshold_samples,
     ))
 }
 
@@ -1700,12 +1721,15 @@ fn classify_all_observed_below(
     window_seconds: u64,
     samples: &[Sample],
 ) -> CheckStatus {
-    let state = if samples.is_empty() {
-        CheckState::Unknown
+    let (state, reason) = if samples.is_empty() {
+        (CheckState::Unknown, "No readings in the check window.")
     } else if samples.iter().all(|sample| sample.value < config.threshold) {
-        CheckState::Alarm
+        (CheckState::Alarm, "Every reading was below the threshold.")
     } else {
-        CheckState::Healthy
+        (
+            CheckState::Healthy,
+            "At least one reading reached the threshold.",
+        )
     };
     let minimum = samples.iter().map(|sample| sample.value).reduce(f64::min);
     let maximum = samples.iter().map(|sample| sample.value).reduce(f64::max);
@@ -1715,6 +1739,8 @@ fn classify_all_observed_below(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence::single(&config.value_column, samples, Some(config.threshold)),
         tone: None,
         rule: "all-observed-below",
         source: config.source.clone(),
@@ -1750,12 +1776,18 @@ fn classify_any_observed_below(
     window_seconds: u64,
     samples: &[Sample],
 ) -> CheckStatus {
-    let state = if samples.is_empty() {
-        CheckState::Unknown
+    let (state, reason) = if samples.is_empty() {
+        (CheckState::Unknown, "No readings in the check window.")
     } else if samples.iter().any(|sample| sample.value < config.threshold) {
-        CheckState::Alarm
+        (
+            CheckState::Alarm,
+            "At least one reading was below the threshold.",
+        )
     } else {
-        CheckState::Healthy
+        (
+            CheckState::Healthy,
+            "All readings met or exceeded the threshold.",
+        )
     };
     let minimum = samples.iter().map(|sample| sample.value).reduce(f64::min);
     let maximum = samples.iter().map(|sample| sample.value).reduce(f64::max);
@@ -1765,6 +1797,8 @@ fn classify_any_observed_below(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence::single(&config.value_column, samples, Some(config.threshold)),
         tone: None,
         rule: "any-observed-below",
         source: config.source.clone(),
@@ -1800,15 +1834,19 @@ fn classify_stale_or_below(
     window_seconds: u64,
     samples: &[Sample],
 ) -> CheckStatus {
-    // Combines staleness and a low-value threshold into one check: absence
-    // of samples in the window is itself an alarm (same reasoning as
-    // stale-after), and so is any observed value below the threshold.
-    let state =
-        if samples.is_empty() || samples.iter().any(|sample| sample.value < config.threshold) {
-            CheckState::Alarm
-        } else {
-            CheckState::Healthy
-        };
+    let (state, reason) = if samples.is_empty() {
+        (CheckState::Alarm, "No readings in the check window.")
+    } else if samples.iter().any(|sample| sample.value < config.threshold) {
+        (
+            CheckState::Alarm,
+            "At least one reading was below the threshold.",
+        )
+    } else {
+        (
+            CheckState::Healthy,
+            "All readings met or exceeded the threshold.",
+        )
+    };
     let minimum = samples.iter().map(|sample| sample.value).reduce(f64::min);
     let maximum = samples.iter().map(|sample| sample.value).reduce(f64::max);
     CheckStatus {
@@ -1817,6 +1855,8 @@ fn classify_stale_or_below(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence::single(&config.value_column, samples, Some(config.threshold)),
         tone: None,
         rule: "stale-or-below",
         source: config.source.clone(),
@@ -1850,6 +1890,7 @@ fn classify_stale_or_below(
 fn classify_stale_or_all_below(
     config: &StaleOrAllBelowCheckConfig,
     window_seconds: u64,
+    stale_window_seconds: u64,
     all_samples: &[Sample],
     eval_samples: &[Sample],
 ) -> CheckStatus {
@@ -1861,17 +1902,29 @@ fn classify_stale_or_all_below(
     // empties the eval window but not the wider stale_window is reported as
     // unknown rather than alarm or healthy, since neither failure mode has
     // actually been observed yet.
-    let state = if all_samples.is_empty() {
-        CheckState::Alarm
+    let (state, reason) = if all_samples.is_empty() {
+        (
+            CheckState::Alarm,
+            "No readings in the longer freshness window.",
+        )
     } else if eval_samples.is_empty() {
-        CheckState::Unknown
+        (
+            CheckState::Unknown,
+            "The last reading predates the check window.",
+        )
     } else if eval_samples
         .iter()
         .all(|sample| sample.value < config.threshold)
     {
-        CheckState::Alarm
+        (
+            CheckState::Alarm,
+            "Every reading in the check window was below the threshold.",
+        )
     } else {
-        CheckState::Healthy
+        (
+            CheckState::Healthy,
+            "At least one reading in the check window reached the threshold.",
+        )
     };
     let minimum = eval_samples
         .iter()
@@ -1887,6 +1940,15 @@ fn classify_stale_or_all_below(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence {
+            freshness: Some(Freshness::new(
+                &config.value_column,
+                stale_window_seconds,
+                all_samples,
+            )),
+            ..Evidence::single(&config.value_column, eval_samples, Some(config.threshold))
+        },
         tone: None,
         rule: "stale-or-all-below",
         source: config.source.clone(),
@@ -1921,23 +1983,46 @@ fn classify_stale_or_below_any_column(
     config: &StaleOrBelowAnyColumnCheckConfig,
     window_seconds: u64,
     primary_samples: &[Sample],
-    threshold_samples: &[Sample],
+    columns: Vec<Vec<Sample>>,
 ) -> CheckStatus {
-    // Staleness on the primary column takes priority: an empty primary
-    // sample set means the whole device has stopped reporting, regardless
-    // of what the (possibly also-empty) threshold columns show. Otherwise
-    // the check alarms if any pooled threshold-column sample is below
-    // threshold, mirroring stale-or-below's single-column polarity but
-    // spread across several columns.
-    let state = if primary_samples.is_empty()
-        || threshold_samples
-            .iter()
-            .any(|sample| sample.value < config.threshold)
-    {
-        CheckState::Alarm
+    let series: Vec<_> = config
+        .threshold_columns
+        .iter()
+        .zip(&columns)
+        .map(|(column, samples)| Series::new(column, samples, Some(config.threshold)))
+        .collect();
+    let low: Vec<_> = series
+        .iter()
+        .filter(|s| s.below_threshold_count.is_some_and(|n| n > 0))
+        .map(|s| s.column.as_str())
+        .collect();
+    let (state, reason) = if primary_samples.is_empty() {
+        (
+            CheckState::Alarm,
+            format!(
+                "No readings from {} in the check window.",
+                config.value_column
+            ),
+        )
+    } else if !low.is_empty() {
+        (
+            CheckState::Alarm,
+            format!("Readings below the threshold: {}", low.join(", ")),
+        )
+    } else if columns.iter().all(Vec::is_empty) {
+        (
+            CheckState::Healthy,
+            "Primary signal present; no threshold readings were reported.".to_owned(),
+        )
     } else {
-        CheckState::Healthy
+        (
+            CheckState::Healthy,
+            "Primary signal present; no reported reading was below the threshold.".to_owned(),
+        )
     };
+    // Preserve the pooled v4 summary, including configured order on timestamp ties.
+    let mut threshold_samples: Vec<_> = columns.into_iter().flatten().collect();
+    threshold_samples.sort_by_key(|sample| sample.timestamp);
     let minimum = threshold_samples
         .iter()
         .map(|sample| sample.value)
@@ -1960,6 +2045,16 @@ fn classify_stale_or_below_any_column(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason,
+        evidence: Evidence {
+            series,
+            freshness: Some(Freshness::new(
+                &config.value_column,
+                window_seconds,
+                primary_samples,
+            )),
+            ..Evidence::default()
+        },
         tone: None,
         rule: "stale-or-below-any-column",
         source: config.source.clone(),
@@ -1995,10 +2090,13 @@ fn classify_stale_after(
     // check: unlike the other scalar checks, "no data in the window" means
     // the source has stopped producing new data, not that nothing can be
     // concluded.
-    let state = if samples.is_empty() {
-        CheckState::Alarm
+    let (state, reason) = if samples.is_empty() {
+        (CheckState::Alarm, "No readings in the check window.")
     } else {
-        CheckState::Healthy
+        (
+            CheckState::Healthy,
+            "The source reported within the check window.",
+        )
     };
     let minimum = samples.iter().map(|sample| sample.value).reduce(f64::min);
     let maximum = samples.iter().map(|sample| sample.value).reduce(f64::max);
@@ -2008,6 +2106,8 @@ fn classify_stale_after(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence::single(&config.value_column, samples, None),
         tone: None,
         rule: "stale-after",
         source: config.source.clone(),
@@ -2046,12 +2146,18 @@ fn classify_graded_score(
     let latest_value = samples.last().map(|sample| sample.value);
     // A missing score is the worst band, not "unknown": a quiet leak-score
     // source should not be able to hide a real leak behind a neutral card.
-    let tone = match latest_value {
-        None => Tone::Alarm,
-        Some(value) if value <= config.good_max => Tone::Good,
-        Some(value) if value <= config.watch_max => Tone::Watch,
-        Some(value) if value <= config.concern_max => Tone::Concern,
-        Some(_) => Tone::Alarm,
+    let (tone, reason) = match latest_value {
+        None => (Tone::Alarm, "No score in the check window."),
+        Some(value) if value <= config.good_max => {
+            (Tone::Good, "Latest score is in the good band.")
+        }
+        Some(value) if value <= config.watch_max => {
+            (Tone::Watch, "Latest score is in the watch band.")
+        }
+        Some(value) if value <= config.concern_max => {
+            (Tone::Concern, "Latest score is in the concern band.")
+        }
+        Some(_) => (Tone::Alarm, "Latest score exceeds the concern band."),
     };
     let state = match tone {
         Tone::Good | Tone::Watch => CheckState::Healthy,
@@ -2065,6 +2171,15 @@ fn classify_graded_score(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence {
+            score_bands: Some(evidence::ScoreBands {
+                good_max: config.good_max,
+                watch_max: config.watch_max,
+                concern_max: config.concern_max,
+            }),
+            ..Evidence::single(&config.value_column, samples, None)
+        },
         tone: Some(tone),
         rule: "graded-score",
         source: config.source.clone(),
@@ -2117,12 +2232,15 @@ fn classify_average_range(
         }
         Some(average)
     };
-    let state = match average {
-        None => CheckState::Unknown,
-        Some(average) if average < config.lower_bound || average > config.upper_bound => {
-            CheckState::Alarm
+    let (state, reason) = match average {
+        None => (CheckState::Unknown, "No readings in the check window."),
+        Some(average) if average < config.lower_bound => {
+            (CheckState::Alarm, "Mean is below the lower limit.")
         }
-        Some(_) => CheckState::Healthy,
+        Some(average) if average > config.upper_bound => {
+            (CheckState::Alarm, "Mean is above the upper limit.")
+        }
+        Some(_) => (CheckState::Healthy, "Mean is within the operating range."),
     };
     let minimum = samples.iter().map(|sample| sample.value).reduce(f64::min);
     let maximum = samples.iter().map(|sample| sample.value).reduce(f64::max);
@@ -2132,6 +2250,8 @@ fn classify_average_range(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence::single(&config.value_column, samples, None),
         tone: None,
         rule: "average-range",
         source: config.source.clone(),
@@ -2190,6 +2310,7 @@ fn classify_rate_while(
     let mut accumulated_change = 0.0;
     let mut aligned_interval_count = 0;
     let mut unaligned_interval_count = 0;
+    let mut active_interval_count = 0;
     for interval in measurements.windows(2) {
         let start = interval[0].timestamp;
         let end = interval[1].timestamp;
@@ -2237,19 +2358,38 @@ fn classify_rate_while(
         })?;
         active_seconds += elapsed_micros as f64 / 1_000_000.0;
         accumulated_change += positive_delta;
+        active_interval_count += 1;
     }
 
     let rate = (active_seconds > 0.0).then(|| 3600.0 * accumulated_change / active_seconds);
-    let state = if active_seconds < minimum_active_time.as_secs_f64() {
-        CheckState::Unknown
+    let (state, reason) = if active_seconds < minimum_active_time.as_secs_f64() {
+        let reason = if measurements.len() < 2 {
+            "Too few measurements to calculate a rate."
+        } else if aligned_interval_count == 0 {
+            "No measurement intervals aligned with the condition."
+        } else {
+            "The condition was active for less than the required time."
+        };
+        (CheckState::Unknown, reason)
     } else {
         match config.alarm.operator {
-            AlarmOperator::Lt if rate.is_some_and(|rate| rate < config.alarm.value) => {
-                CheckState::Alarm
-            }
-            AlarmOperator::Lt => CheckState::Healthy,
+            AlarmOperator::Lt if rate.is_some_and(|rate| rate < config.alarm.value) => (
+                CheckState::Alarm,
+                "Rate during active intervals is below the threshold.",
+            ),
+            AlarmOperator::Lt => (
+                CheckState::Healthy,
+                "Rate during active intervals meets or exceeds the threshold.",
+            ),
         }
     };
+    let readings: Vec<_> = measurements
+        .iter()
+        .map(|m| Sample {
+            timestamp: m.timestamp,
+            value: m.value,
+        })
+        .collect();
     let minimum = measurements
         .iter()
         .map(|sample| sample.value)
@@ -2265,6 +2405,17 @@ fn classify_rate_while(
         description: config.description.clone(),
         href: config.href.clone(),
         state,
+        reason: reason.to_owned(),
+        evidence: Evidence {
+            condition: Some(evidence::Condition {
+                predicate: config.condition.predicate.clone(),
+                alignment: config.alignment.clone(),
+                accumulation: config.measurement.accumulation,
+                latest_at: conditions.last().map(|c| c.timestamp),
+                active_interval_count,
+            }),
+            ..Evidence::single(&config.measurement.column, &readings, None)
+        },
         tone: None,
         rule: "rate-while",
         source: config.measurement.source.clone(),
@@ -2595,15 +2746,17 @@ mod tests {
             classify_any_observed_below(&check, 10_800, &[]).state,
             CheckState::Unknown
         );
-        assert_eq!(
-            classify_any_observed_below(
-                &check,
-                10_800,
-                &[sample(1, 3.1), sample(2, 2.99), sample(3, 3.2)]
-            )
-            .state,
-            CheckState::Alarm
+        let status = classify_any_observed_below(
+            &check,
+            10_800,
+            &[sample(1, 3.1), sample(2, 2.99), sample(3, 3.2)],
         );
+        assert_eq!(status.state, CheckState::Alarm);
+        let json = serde_json::to_value(&status).unwrap();
+        let series = &json["evidence"]["series"][0];
+        assert_eq!(series["minimum"]["timestamp"], "1970-01-01T00:00:02Z");
+        assert_eq!(series["latest"]["value"], 3.2);
+        assert_eq!(series["below_threshold_count"], 1);
         assert_eq!(
             classify_any_observed_below(&check, 10_800, &[sample(1, 3.0), sample(2, 3.2)]).state,
             CheckState::Healthy
@@ -2625,6 +2778,10 @@ mod tests {
         let status = classify_stale_after(&check, 86_400, &[sample(1, 0.0)]);
         assert_eq!(status.state, CheckState::Healthy);
         assert_eq!(status.sample_count, 1);
+        let json = serde_json::to_value(&status).unwrap();
+        let series = &json["evidence"]["series"][0];
+        assert_eq!(series["latest"]["value"], 0.0);
+        assert_eq!(series["latest"]["timestamp"], "1970-01-01T00:00:01Z");
     }
 
     fn graded_score_config() -> GradedScoreCheckConfig {
@@ -2674,6 +2831,14 @@ mod tests {
         assert_eq!(status.tone, Some(Tone::Alarm));
         assert_eq!(status.state, CheckState::Alarm);
         assert_eq!(status.sample_count, 0);
+        let high = classify_graded_score(&check, 259_200, &[sample(1, 0.9)]);
+        assert_ne!(status.reason, high.reason);
+        let json = serde_json::to_value(&high).unwrap();
+        assert_eq!(
+            json["evidence"]["score_bands"]["concern_max"],
+            check.concern_max
+        );
+        assert_eq!(json["evidence"]["series"][0]["latest"]["value"], 0.9);
     }
 
     #[test]
@@ -2740,9 +2905,33 @@ mod tests {
     #[test]
     fn stale_or_below_alarms_on_one_low_sample() {
         let check = stale_or_below_config();
-        assert_eq!(
-            classify_stale_or_below(&check, 10_800, &[sample(1, 7.0), sample(2, 6.1)]).state,
-            CheckState::Alarm
+        let mut samples: Vec<_> = (0..900).map(|i| sample(i, 7.0)).collect();
+        samples[31].value = 7.9;
+        samples[32].value = 6.1;
+        let low = classify_stale_or_below(&check, 10_800, &samples);
+        assert_eq!(low.state, CheckState::Alarm);
+        assert_ne!(
+            low.reason,
+            classify_stale_or_below(&check, 10_800, &[]).reason
+        );
+        let json = serde_json::to_value(&low).unwrap();
+        let series = &json["evidence"]["series"][0];
+        assert_eq!(series["sample_count"], samples.len());
+        assert_eq!(series["below_threshold_count"], 1);
+        assert_eq!(series["downsampled"], true);
+        let points = series["points"].as_array().unwrap();
+        assert!(points.len() <= 120);
+        assert_eq!(points.first().unwrap()["timestamp"], "1970-01-01T00:00:00Z");
+        assert_eq!(points.last().unwrap(), &series["latest"]);
+        assert!(
+            points
+                .windows(2)
+                .any(|w| w[0]["value"] == 7.9 && w[1]["value"] == 6.1)
+        );
+        assert!(
+            points
+                .windows(2)
+                .all(|w| w[0]["timestamp"].as_str().unwrap() < w[1]["timestamp"].as_str().unwrap())
         );
     }
 
@@ -2757,7 +2946,7 @@ mod tests {
     #[test]
     fn stale_or_all_below_alarms_when_wholly_stale() {
         let check = stale_or_all_below_config();
-        let status = classify_stale_or_all_below(&check, 10_800, &[], &[]);
+        let status = classify_stale_or_all_below(&check, 10_800, 86_400, &[], &[]);
         assert_eq!(status.state, CheckState::Alarm);
         assert_eq!(status.rule, "stale-or-all-below");
         assert_eq!(status.sample_count, 0);
@@ -2770,16 +2959,24 @@ mod tests {
         // hours ago) but not within the shorter eval window: neither
         // failure mode has actually been observed yet.
         let all_samples = [sample(1, 41.0)];
-        let status = classify_stale_or_all_below(&check, 10_800, &all_samples, &[]);
+        let status = classify_stale_or_all_below(&check, 10_800, 86_400, &all_samples, &[]);
         assert_eq!(status.state, CheckState::Unknown);
         assert_eq!(status.latest_value, Some(41.0));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["evidence"]["freshness"]["window_seconds"], 86_400);
+        assert_eq!(
+            json["evidence"]["freshness"]["latest"]["timestamp"],
+            "1970-01-01T00:00:01Z"
+        );
+        assert_eq!(json["evidence"]["series"][0]["sample_count"], 0);
     }
 
     #[test]
     fn stale_or_all_below_alarms_when_all_eval_samples_below_threshold() {
         let check = stale_or_all_below_config();
         let all_samples = [sample(1, 39.0), sample(2, 39.5)];
-        let status = classify_stale_or_all_below(&check, 10_800, &all_samples, &all_samples);
+        let status =
+            classify_stale_or_all_below(&check, 10_800, 86_400, &all_samples, &all_samples);
         assert_eq!(status.state, CheckState::Alarm);
     }
 
@@ -2787,7 +2984,8 @@ mod tests {
     fn stale_or_all_below_is_healthy_with_one_eval_sample_at_or_above_threshold() {
         let check = stale_or_all_below_config();
         let all_samples = [sample(1, 39.0), sample(2, 40.5)];
-        let status = classify_stale_or_all_below(&check, 10_800, &all_samples, &all_samples);
+        let status =
+            classify_stale_or_all_below(&check, 10_800, 86_400, &all_samples, &all_samples);
         assert_eq!(status.state, CheckState::Healthy);
         assert_eq!(status.sample_count, 2);
     }
@@ -2823,10 +3021,12 @@ mod tests {
             &check,
             86_400,
             &[],
-            &[sample(1, 85.0), sample(2, 90.0)],
+            vec![vec![sample(1, 85.0)], vec![sample(2, 90.0)]],
         );
         assert_eq!(status.state, CheckState::Alarm);
         assert_eq!(status.rule, "stale-or-below-any-column");
+        assert!(status.reason.contains(&check.value_column));
+        assert!(status.evidence.freshness.unwrap().latest.is_none());
     }
 
     #[test]
@@ -2836,11 +3036,21 @@ mod tests {
             &check,
             86_400,
             &[sample(1, 13.0)],
-            &[sample(1, 85.0), sample(2, 15.0)],
+            vec![vec![sample(1, 15.0)], vec![sample(2, 85.0)]],
         );
         assert_eq!(status.state, CheckState::Alarm);
         assert_eq!(status.minimum, Some(15.0));
         assert_eq!(status.maximum, Some(85.0));
+        assert_eq!(status.latest_value, Some(85.0));
+        assert!(status.reason.contains("Vulink1"));
+        assert!(!status.reason.contains("Vulink2"));
+        let json = serde_json::to_value(&status).unwrap();
+        let series = &json["evidence"]["series"];
+        assert_eq!(series[0]["column"], check.threshold_columns[0]);
+        assert_eq!(series[0]["below_threshold_count"], 1);
+        assert_eq!(series[0]["latest"]["value"], 15.0);
+        assert_eq!(series[1]["below_threshold_count"], 0);
+        assert_eq!(series[1]["latest"]["value"], 85.0);
     }
 
     #[test]
@@ -2850,7 +3060,7 @@ mod tests {
             &check,
             86_400,
             &[sample(1, 13.0)],
-            &[sample(1, 85.0), sample(2, 90.0)],
+            vec![vec![sample(1, 85.0)], vec![sample(2, 90.0)]],
         );
         assert_eq!(status.state, CheckState::Healthy);
         assert_eq!(status.sample_count, 2);
@@ -2940,6 +3150,16 @@ mod tests {
         assert_eq!(status.state, CheckState::Unknown);
         assert_eq!(status.active_seconds, Some(60.0));
         assert_eq!(status.rate, Some(60.0));
+        let unaligned = classify_rate_while(
+            &rate_config(),
+            86_400,
+            &[rate_sample(0, 10.0, None), rate_sample(60, 11.0, Some(1.0))],
+            &[],
+        )
+        .expect("classify missing pump state");
+        assert_eq!(unaligned.state, CheckState::Unknown);
+        assert_ne!(status.reason, unaligned.reason);
+        assert!(unaligned.evidence.condition.unwrap().latest_at.is_none());
     }
 
     #[test]
@@ -3223,6 +3443,7 @@ checks:
                 ),
                 Field::new("tank_level_value", DataType::Float64, false),
                 Field::new("system_pressure_value", DataType::Float64, false),
+                Field::new("previous_pressure", DataType::Float64, true),
             ])),
             vec![
                 Arc::new(TimestampMicrosecondArray::from(vec![
@@ -3231,6 +3452,7 @@ checks:
                 ])),
                 Arc::new(Float64Array::from(vec![3.2, 2.9])),
                 Arc::new(Float64Array::from(vec![1.0, 1.4])),
+                Arc::new(Float64Array::from(vec![Some(1.8), None])),
             ],
         )
         .expect("batch");
@@ -3242,6 +3464,12 @@ checks:
         any_below.source = "series:///measurements".to_string();
         let mut average_range = average_range_config();
         average_range.source = "series:///measurements".to_string();
+        let mut short = average_range.clone();
+        short.id = "short-window".to_owned();
+        short.window = "5m".to_owned();
+        let mut idle = short.clone();
+        idle.id = "idle".to_owned();
+        idle.value_column = "previous_pressure".to_owned();
         let config = MonitorConfig {
             pond: "water-staging".to_string(),
             title: "Water status".to_string(),
@@ -3249,6 +3477,8 @@ checks:
             checks: vec![
                 CheckConfig::AnyObservedBelow(any_below),
                 CheckConfig::AverageRange(average_range),
+                CheckConfig::AverageRange(short),
+                CheckConfig::AverageRange(idle),
             ],
         };
         execute(
@@ -3271,6 +3501,38 @@ checks:
         assert_eq!(value["checks"][1]["average"], 1.2);
         assert_eq!(value["checks"][1]["lower_bound"], 1.2);
         assert_eq!(value["checks"][1]["upper_bound"], 2.2);
+        let short = &value["checks"][2];
+        assert_eq!(short["average"], 1.4);
+        assert_eq!(short["sample_count"], 1);
+        assert_eq!(
+            short["evidence"]["freshness"]["points"],
+            value["checks"][1]["evidence"]["series"][0]["points"]
+        );
+        assert_eq!(
+            short["evidence"]["series"][0]["points"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let idle = &value["checks"][3];
+        assert_eq!(idle["state"], "unknown");
+        assert_eq!(idle["sample_count"], 0);
+        assert!(idle["latest_value"].is_null());
+        assert!(idle.get("average").is_none());
+        assert_eq!(idle["evidence"]["freshness"]["latest"]["value"], 1.8);
+        assert_eq!(
+            idle["evidence"]["freshness"]["points"][0],
+            idle["evidence"]["freshness"]["latest"]
+        );
+        assert_eq!(
+            idle["evidence"]["series"][0]["points"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            idle["evidence"]["freshness"]["latest"]["timestamp"],
+            value["checks"][1]["evidence"]["series"][0]["points"][0]["timestamp"]
+        );
     }
 
     #[tokio::test]

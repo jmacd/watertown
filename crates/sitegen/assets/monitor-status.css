@@ -1,0 +1,77 @@
+/* SPDX-FileCopyrightText: 2026 Caspar Water Company */
+/* SPDX-License-Identifier: Apache-2.0 */
+
+.monitor-status {
+  margin: 1rem 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitor-status .monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1rem;
+}
+
+.monitor-status .monitor-card {
+  --indicator: var(--status-unknown);
+  --wash: var(--status-unknown-wash);
+  display: block;
+  min-width: 0;
+  padding: 1rem;
+  border-radius: var(--radius);
+  border-inline-start: .4rem solid var(--indicator);
+  background: var(--wash);
+  color: var(--fg);
+  text-decoration: none;
+  line-height: 1.45;
+}
+
+.monitor-status .monitor-card:is(:hover, :focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  text-decoration: none;
+}
+
+.monitor-status :is(.monitor-healthy, .monitor-good) {
+  --indicator: var(--status-green);
+  --wash: var(--status-green-wash);
+}
+
+.monitor-status .monitor-watch {
+  --indicator: var(--status-yellow);
+  --wash: var(--status-yellow-wash);
+}
+
+.monitor-status .monitor-concern {
+  --indicator: #c2410c;
+  --wash: #ffedd5;
+}
+
+.monitor-status .monitor-alarm {
+  --indicator: var(--status-red);
+  --wash: var(--status-red-wash);
+}
+
+.monitor-status :is(.monitor-heading, .monitor-reading, .monitor-axis) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: .2rem .75rem;
+}
+
+.monitor-status .monitor-heading { font-size: 1.1rem; }
+.monitor-status .monitor-state { font-size: .8rem; font-weight: 700; text-transform: uppercase; }
+.monitor-status .monitor-series { margin: .75rem 0; }
+.monitor-status .monitor-reading strong { font-size: 1.35rem; }
+.monitor-status .monitor-reason { margin: .4rem 0; }
+.monitor-status :is(.monitor-note, .monitor-detail, .monitor-axis, .monitor-meta, time) {
+  font-size: .875rem;
+  color: var(--fg-secondary);
+}
+.monitor-status .monitor-warning { color: #991b1b; font-weight: 600; }
+.monitor-status svg { display: block; width: 100%; height: 3.5rem; margin-top: .25rem; }
+.monitor-status svg circle { fill: var(--accent); }
+.monitor-status svg path { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.monitor-status svg line { stroke: var(--status-red); stroke-dasharray: 4 4; }

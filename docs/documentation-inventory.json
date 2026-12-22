@@ -208,6 +208,7 @@
         "shortcode:content_nav",
         "shortcode:figure",
         "shortcode:blog_grid",
+        "shortcode:monitor_status",
         "shortcode:pond_status_grid",
         "shortcode:source"
       ],
@@ -728,6 +729,7 @@
         "shortcode:explore",
         "shortcode:figure",
         "shortcode:log_viewer",
+        "shortcode:monitor_status",
         "shortcode:nav_list",
         "shortcode:overlay_chart",
         "shortcode:pond_status_grid",
