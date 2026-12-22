@@ -213,7 +213,7 @@ With [independent producers](0110-semantic-instrumentation/README.md#independent
 
 `pond` retains [two recording forms](0110-semantic-instrumentation/README.md#two-recording-forms): threaded OTAP Parquet by default when recording is requested, and legible Sprintr JSON Lines for replay or embedding in another log. Both captured 2,749 append events. At ten frames the JSON file used 3,253,440 bytes versus 471,732 bytes across the four Parquet files.
 
-The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressure) exercises the row and payload limits separately. All accepted records drained, and `finish()` reported overload even after the consumer caught up.
+The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressure) exposed rejections even with a running consumer. [Debug recordings](0110-semantic-instrumentation/README.md#blocking-debug-recordings) now wait for row and payload capacity. All six local pressure cases drained every event. Sampling and nonblocking drops remain separate future work.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

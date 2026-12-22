@@ -71,6 +71,10 @@ contains the command's spans, rollup decisions and DataFusion tasks using its
 | `threaded` (default) | Per-thread encoders feed one OTAP batcher and the DFE Parquet writer. Use `sprintr-serve` to browse the tables. |
 | `legible` | `sprintr.jsonl` contains Sprintr's original human-readable JSON Lines. Use `sprintr replay` to render the messages. |
 
+For debugging, `threaded` waits for queue space instead of dropping
+events. A slow exporter can stall the emitting worker and change timings.
+An oversized event or an exporter failure still fails the recording.
+
 Both writers publish the directory only after the recording closes
 successfully. The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in

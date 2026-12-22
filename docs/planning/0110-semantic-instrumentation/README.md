@@ -20,8 +20,9 @@ writer limits sustained bursts. On a small scheduled append the pipeline
 recorded 3,998 events with 1.64 ms of total producer lock wait.
 [Independent producers](#independent-producers) raised four-worker burst
 throughput 3.4 times, with little change to the rollup and scheduled runs.
-The [queue pressure probe](#queue-pressure) also reached the row limit
-with four producers and a running consumer in a local development build.
+The [queue pressure probe](#queue-pressure) reached the row limit even
+with a running consumer. The [debug recorder](#blocking-debug-recordings)
+now waits for space and retains the events.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -435,9 +436,30 @@ partial recording. The running case depends on scheduling: a prior
 four-producer run rejected 768 events. Use these counts to understand
 overload behavior, not to estimate release throughput.
 
-**Next evidence:** compare the release build with the same input and
-measure backlog with an OTAP consumer. Record application budgets before
-qualification.
+The [release run](https://github.com/jmacd/sprintr/actions/runs/50925091576)
+also reached capacity with a running consumer: four producers had 21,324
+of 65,536 events rejected. The counts describe that run, not a drop rate
+for Watertown.
+
+### Blocking debug recordings
+
+**Decision (2026-12-21 UTC).** For debugging, keep the complete stream
+even if recording slows the application. [Sprintr `a09a0fb`](https://github.com/jmacd/sprintr/commit/a09a0fbedb16d0cb25719c4a15f20560d66b3847)
+waits for both payload bytes and a channel slot. An event that cannot fit
+the entire budget still fails immediately. Consumer failure wakes blocked
+producers and prevents publication. The existing shutdown deadline applies
+to draining after producers stop, not to an individual log call.
+
+In the revised local pressure probe the consumer starts draining as soon
+as a producer encounters the selected limit. With one and four producers,
+all six cases drained all 65,536 events plus startup, with zero rejections.
+The row stalls reached 4,096 entries. With a 64 KiB budget, the byte stalls
+occurred at 424 and 404 queued entries respectively. The legible writer
+continues to append complete JSON lines directly.
+
+**Deferred:** consistent threshold sampling and nonblocking drops on
+overload are a separate policy. First use the complete recordings to
+diagnose application work. Record application budgets before qualification.
 Producer qualification, adoption in the DFE, Watershop collection, Selfmon
 ingestion and independent agent evaluation all remain open. No rollout is
 authorized by this proposal.

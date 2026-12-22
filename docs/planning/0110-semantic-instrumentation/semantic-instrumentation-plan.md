@@ -491,12 +491,19 @@ with two batches reusing local IDs in one partition. Reverse the thread
 order in the second batch and verify each record's GUID and thread.
 Both sides of each join must be remapped together.
 
-**Admission and shutdown.** Limit queued events and bytes. A full or
-disconnected channel must report rejection and leave first-use definitions
-available for retry. Stop producers, [drain with a deadline][dfe-drain],
+**Admission and shutdown (2026-12-21 UTC).** For a debugging recording,
+wait for space when either the row or byte limit is reached. A slow
+exporter can stall the emitting worker. An event that cannot fit even in
+an empty queue must fail immediately. If the consumer exits, wake blocked
+producers and report the failure. Only accepted events commit first-use
+definitions. Stop producers, [drain with a deadline][dfe-drain],
 seal the tail and close the exporter before publishing the recording.
 Queue admission alone does not establish persistence. Report failed writes,
 timeouts and incomplete runs independently of the recording channel.
+
+**Deferred sampled mode.** Use a consistent sampling threshold to keep
+the offered rate within the consumer's capacity. If the queue still fills,
+drop without blocking and report that loss separately from sampling.
 
 ### Verify the data at each boundary
 
