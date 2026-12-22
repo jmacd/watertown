@@ -7581,6 +7581,7 @@ name = "sprintr-otap"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "event-listener",
  "flume",
  "object_store",
  "otel-arrow-dfe-core-nodes",
