@@ -233,7 +233,8 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
             utilities::pond_trace_event!(
                 "read {} bytes from {} at {} of {}",
                 utilities::recording::bytes_read = bytes.len() as u64,
-                utilities::recording::object = object_meta.location.as_ref(),
+                utilities::recording::object =
+                    utilities::recording::detail(object_meta.location.as_ref()),
                 utilities::recording::byte_offset = response_range.start,
                 utilities::recording::object_size = size
             );

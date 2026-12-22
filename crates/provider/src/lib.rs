@@ -578,7 +578,7 @@ pub async fn open_host_url(url: &Url) -> Result<Pin<Box<dyn AsyncRead + Send>>> 
     let path = url.path();
     let file = utilities::pond_trace_await!(
         tokio::fs::File::open(path),
-        attributes = [utilities::recording::file_path.bind(path)],
+        attributes = [utilities::recording::file_path.bind(utilities::recording::detail(path))],
         "open host file"
     )?
     .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;

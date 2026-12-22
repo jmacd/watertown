@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    execution_guid, file, file_path, operator_name, provider_instance, scan_filters, scan_limit,
-    scan_projection, table_provider,
+    detail, execution_guid, file, file_path, operator_name, provider_instance, restricted,
+    scan_filters, scan_limit, scan_projection, table_provider,
 };
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -92,19 +92,19 @@ fn observe(
             } else {
                 "TableProvider"
             };
-            let columns: Vec<_> = inner
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| {
+            let mut metadata = serde_json::json!({
+                "display.name": kind, "table_type": inner.table_type().to_string()
+            });
+            if !restricted() {
+                let columns: Vec<_> = inner.schema().fields().iter().map(|f| {
                     serde_json::json!({
                         "name":f.name(),"type":f.data_type().to_string(),"nullable":f.is_nullable()
                     })
-                })
-                .collect();
-            let target=table_provider.publish(execution_guid(),serde_json::json!({
-                "display.name":format!("{kind}: {url}"), "table_type":inner.table_type().to_string(), "columns":columns
-            }))?;
+                }).collect();
+                metadata["display.name"] = format!("{kind}: {url}").into();
+                metadata["columns"] = columns.into();
+            }
+            let target = table_provider.publish(execution_guid(), metadata)?;
             let role = provider_instance.context(&target)?;
             e.insert(LiveProvider {
                 inner: Arc::downgrade(&inner),
@@ -135,12 +135,16 @@ pub(super) fn resolved(
     role(&provider)
         .expect("observed table provider")
         .in_scope(|| {
-            let url = url.to_string();
+            let url = if restricted() {
+                "[omitted]".into()
+            } else {
+                url.to_string()
+            };
             info!("resolved table provider for {url:s}");
             for (path, id) in inputs {
                 info!(
                     "provider input {} is {}",
-                    file_path = path.as_str(),
+                    file_path = detail(&path),
                     file = id.as_str()
                 );
             }
@@ -183,7 +187,13 @@ impl ObservedProvider {
             .filters()
             .unwrap_or_default()
             .iter()
-            .map(ToString::to_string)
+            .map(|filter| {
+                if restricted() {
+                    "[omitted]".into()
+                } else {
+                    filter.to_string()
+                }
+            })
             .collect();
         let owner = self.entity.role.in_scope(|| {
             span!(

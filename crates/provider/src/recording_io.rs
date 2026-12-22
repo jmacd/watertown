@@ -214,6 +214,7 @@ impl StoreTrace {
         options: &GetOptions,
     ) -> Result<Request> {
         let cx = self.scope(id, name, None).map_err(error)?;
+        let path = recording::detail(path);
         let owner = cx.in_scope(|| {
             if options.head {
                 span!(attributes = [recording::object.bind(path)], "TinyFS HEAD")
@@ -240,6 +241,7 @@ impl StoreTrace {
         parts: &[Range<u64>],
     ) -> Result<Request> {
         let cx = self.scope(id, name, None).map_err(error)?;
+        let path = recording::detail(path);
         let parts = parts
             .iter()
             .map(|r| format!("{}..{}", r.start, r.end))
@@ -256,7 +258,7 @@ impl StoreTrace {
         let cx = self.scope(id, None, None).map_err(error)?;
         Request::new(cx.in_scope(|| {
             span!(
-                attributes = [recording::object.bind(prefix.unwrap_or(""))],
+                attributes = [recording::object.bind(recording::detail(prefix.unwrap_or("")))],
                 "TinyFS LIST"
             )
         }))
@@ -298,8 +300,12 @@ impl Request {
     }
     fn check<T>(&mut self, result: Result<T>) -> Result<T> {
         if let Err(err) = &result {
-            self.cx
-                .in_scope(|| info!("I/O error: {}", io_error = err.to_string().as_str()));
+            self.cx.in_scope(|| {
+                info!(
+                    "I/O error: {}",
+                    io_error = recording::detail(&err.to_string())
+                )
+            });
             self.finish("failed");
         }
         result
@@ -339,7 +345,7 @@ impl Request {
                 info!(
                     "read {} bytes from {} at {} of {}",
                     recording::bytes_read = n,
-                    recording::object = path.as_ref(),
+                    recording::object = recording::detail(path.as_ref()),
                     recording::byte_offset = pos,
                     recording::object_size = size
                 );
@@ -388,9 +394,12 @@ impl<T, F: FnMut(&T) + Unpin> futures::Stream for ObservedStream<T, F> {
             Poll::Ready(Some(Ok(value))) => this.request.cx.in_scope(|| (this.item)(value)),
             Poll::Ready(Some(Err(err))) => {
                 this.failed = true;
-                this.request
-                    .cx
-                    .in_scope(|| info!("stream error: {}", io_error = err.to_string().as_str()));
+                this.request.cx.in_scope(|| {
+                    info!(
+                        "stream error: {}",
+                        io_error = recording::detail(&err.to_string())
+                    )
+                });
             }
             Poll::Ready(None) => {
                 this.request.cx.in_scope(|| drop(this.inner.take()));

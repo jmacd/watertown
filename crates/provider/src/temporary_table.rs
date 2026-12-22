@@ -35,7 +35,7 @@ impl<'a> TemporaryTable<'a> {
             role.in_scope(|| {
                 utilities::sprintr::info!(
                     "registered table {}",
-                    utilities::recording::table_alias = name
+                    utilities::recording::table_alias = utilities::recording::detail(name)
                 )
             });
         }

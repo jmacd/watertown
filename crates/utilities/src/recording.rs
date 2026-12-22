@@ -95,6 +95,27 @@ sprintr_prototype::entities! {
 use datafusion::catalog::TableProvider;
 use std::sync::Arc;
 
+#[cfg(feature = "sprintr")]
+static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Select the unattended profile before starting the process recorder.
+#[cfg(feature = "sprintr")]
+pub fn restrict_details() {
+    RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "sprintr")]
+pub(crate) fn restricted() -> bool {
+    RESTRICTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Paths, expressions and error messages may contain user input.
+#[cfg(feature = "sprintr")]
+#[must_use]
+pub fn detail(text: &str) -> &str {
+    if restricted() { "[omitted]" } else { text }
+}
+
 pub fn resolved_provider(
     provider: Arc<dyn TableProvider>,
     url: &impl std::fmt::Display,
@@ -136,7 +157,7 @@ pub fn provider_inputs(
                 let target = crate::recording_provider::target(input)
                     .ok_or_else(|| std::io::Error::other("missing observed composite input"))?;
                 input_provider.context(target)?.in_scope(|| {
-                    sprintr_prototype::info!("combined input {}", file_path = path.as_str())
+                    sprintr_prototype::info!("combined input {}", file_path = detail(path))
                 });
             }
             Ok(())
@@ -166,7 +187,8 @@ macro_rules! pond_file_trace_await {
             $future,
             attributes = [
                 $crate::recording::file.bind($node.id().to_string()),
-                $crate::recording::file_path.bind($node.path.to_string_lossy()),
+                $crate::recording::file_path
+                    .bind($crate::recording::detail(&$node.path.to_string_lossy())),
                 $crate::recording::file_type.bind($node.entry_type().as_str()),
             ],
             $message

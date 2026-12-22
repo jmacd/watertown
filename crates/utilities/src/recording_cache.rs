@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    cache_status, cached_modified, execution_guid, file_metadata_cache, metadata_cache,
+    cache_status, cached_modified, detail, execution_guid, file_metadata_cache, metadata_cache,
     object as path, object_modified, object_size,
 };
 use datafusion::{
@@ -50,12 +50,12 @@ impl Cache<Path, Entry> for ObservedCache {
             self.role.in_scope(|| match &entry {
                 None => info!(
                     "metadata get {}: {}",
-                    path = key.as_ref(),
+                    path = detail(key.as_ref()),
                     cache_status = "absent"
                 ),
                 Some(v) => info!(
                     "metadata get {}: {}, {} bytes, modified {}",
-                    path = key.as_ref(),
+                    path = detail(key.as_ref()),
                     cache_status = "present",
                     object_size = v.meta.size,
                     cached_modified = v.meta.last_modified.to_rfc3339().as_str()
@@ -81,7 +81,7 @@ impl Cache<Path, Entry> for ObservedCache {
                 };
                 info!(
                     "metadata put {}: {}, {} bytes, modified {}, previous {}",
-                    path = key.as_ref(),
+                    path = detail(key.as_ref()),
                     cache_status = status,
                     object_size = meta.size,
                     object_modified = modified.as_str(),
@@ -90,7 +90,7 @@ impl Cache<Path, Entry> for ObservedCache {
             } else {
                 info!(
                     "metadata put {}: {}, {} bytes, modified {}",
-                    path = key.as_ref(),
+                    path = detail(key.as_ref()),
                     cache_status = "no previous entry returned",
                     object_size = meta.size,
                     object_modified = modified.as_str()
