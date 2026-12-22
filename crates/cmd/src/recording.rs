@@ -15,6 +15,9 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::Any, fs, path::Path};
 
+#[cfg(unix)]
+pub(super) mod spool;
+
 pub(super) struct LogCapture {
     active: RwLock<bool>,
     filter: env_filter::Filter,
@@ -175,6 +178,21 @@ fn run(
     }
     set_join_set_tracer(&DataFusionTasks)?;
     let recorder = start()?;
+    let (command, finish) = execute(recorder, log_capture, work);
+    match (command, finish.and_then(|()| publish(depth))) {
+        (Err(command), Err(recording)) => {
+            Err(command.context(format!("recording also failed: {recording}")))
+        }
+        (result, Ok(())) => result,
+        (Ok(()), Err(e)) => Err(e).context("could not publish Sprintr recording"),
+    }
+}
+
+fn execute(
+    recorder: ProcessRecording,
+    log_capture: Option<Arc<LogCapture>>,
+    work: impl FnOnce() -> Result<()>,
+) -> (Result<()>, std::io::Result<()>) {
     if let Some(logs) = &log_capture {
         *logs.active.write().expect("capture gate poisoned") = true;
     }
@@ -186,19 +204,25 @@ fn run(
             .expect("capture error mutex poisoned")
             .take()
     });
-    let publish = recorder.finish().and_then(|()| {
+    let finish = recorder.finish().and_then(|()| {
         if let Some(message) = failure {
             return Err(std::io::Error::other(message));
         }
-        publish(depth)
+        Ok(())
     });
-    match (command, publish) {
-        (Err(command), Err(recording)) => {
-            Err(command.context(format!("recording also failed: {recording}")))
-        }
-        (result, Ok(())) => result,
-        (Ok(()), Err(e)) => Err(e).context("could not publish Sprintr recording"),
-    }
+    (command, finish)
+}
+
+fn start_threaded(directory: &Path) -> Result<ProcessRecording> {
+    create_tables(directory)?;
+    Ok(start_pipeline(
+        directory,
+        utilities::recording::execution_guid(),
+        SCOPE.into(),
+        BATCH_ROWS,
+        BATCH_BYTES,
+        RECORD_BYTES,
+    )?)
 }
 
 fn start_legible(directory: &Path) -> Result<ProcessRecording> {
@@ -252,15 +276,7 @@ pub(super) fn record(
                 "POND_SPRINTR_WRITER must be threaded or legible"
             );
         }
-        create_tables(directory)?;
-        Ok(start_pipeline(
-            directory,
-            utilities::recording::execution_guid(),
-            SCOPE.into(),
-            BATCH_ROWS,
-            BATCH_BYTES,
-            RECORD_BYTES,
-        )?)
+        start_threaded(directory)
     };
     run(start, log_capture, work, |depth| {
         // Return PCs are meaningful only in this execution's address space.

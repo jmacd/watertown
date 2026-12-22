@@ -62,6 +62,10 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "sprintr"))]
         anyhow::bail!("POND_SPRINTR_DIR={dir:?} requires a pond built with --features sprintr");
     }
+    #[cfg(all(feature = "sprintr", unix))]
+    if let Some(capture) = recording::spool::prepare(&cli) {
+        return capture.run(|| dispatch(cli, original_args));
+    }
     dispatch(cli, original_args)
 }
 
@@ -427,7 +431,7 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
     // CLI args ("/system/etc/measure/septic-prod push") don't tell
     // you which factory ran.
     if let Some((path, args)) = run_meta {
-        let factory = commands::run_summary::take_factory().unwrap_or_else(|| "-".to_string());
+        let factory = commands::run_summary::factory_name().unwrap_or("-");
         let elapsed = started.elapsed();
         let outcome = if result.is_ok() { "ok" } else { "err" };
         log::info!(
