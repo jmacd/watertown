@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    detail, execution_guid, file, file_path, operator_name, provider_instance, restricted,
-    scan_filters, scan_limit, scan_projection, table_provider,
+    active, best_effort, detail, execution_guid, file, file_path, operator_name, provider_instance,
+    restricted, scan_filters, scan_limit, scan_projection, table_provider,
 };
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use datafusion::{
     },
     physical_plan::ExecutionPlan,
 };
-use sprintr_prototype::{Context, EntityContext, GlobalEntityRef, Instrument, info, span};
+use sprintr_prototype::{EntityContext, GlobalEntityRef, Instrument, info, span};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -50,9 +50,7 @@ struct ScanOrigin {
 static SCANS: LazyLock<Mutex<HashMap<usize, ScanOrigin>>> = LazyLock::new(Default::default);
 
 pub(super) fn scan_role(plan: &Arc<dyn ExecutionPlan>) -> Option<EntityContext> {
-    SCANS
-        .lock()
-        .expect("scan registry poisoned")
+    best_effort(SCANS.lock())?
         .get(&Arc::as_ptr(plan).cast::<()>().addr())
         .and_then(|origin| origin.provider.as_ref())
         .map(|p| p.role.clone())
@@ -77,7 +75,9 @@ fn observe(
     if inner.is::<ObservedProvider>() {
         return Ok(inner);
     }
-    let mut live = PROVIDERS.lock().expect("table provider registry poisoned");
+    let mut live = PROVIDERS
+        .lock()
+        .map_err(|_| io::Error::other("table provider registry poisoned"))?;
     live.retain(|_, p| p.inner.strong_count() != 0);
     let key = Arc::as_ptr(&inner).cast::<()>().addr();
     let instance = match live.entry(key) {
@@ -133,7 +133,7 @@ pub(super) fn resolved(
 ) -> io::Result<Arc<dyn TableProvider>> {
     let provider = observe(inner, url)?;
     role(&provider)
-        .expect("observed table provider")
+        .ok_or_else(|| io::Error::other("missing provider recording role"))?
         .in_scope(|| {
             let url = if restricted() {
                 "[omitted]".into()
@@ -176,7 +176,7 @@ impl ObservedProvider {
         work: impl Future<Output = Result<T>>,
         plan_of: fn(&T) -> &Arc<dyn ExecutionPlan>,
     ) -> Result<T> {
-        if Context::current().span().is_none() {
+        if !active() {
             return work.await;
         }
         let projection = args.projection().map_or_else(
@@ -211,7 +211,9 @@ impl ObservedProvider {
             let result = work.await?;
             let plan = plan_of(&result);
             info!("provider scan returned {}", operator_name = plan.name());
-            let mut scans = SCANS.lock().expect("scan registry poisoned");
+            let Some(mut scans) = best_effort(SCANS.lock()) else {
+                return Ok(result);
+            };
             scans.retain(|_, p| p.plan.strong_count() != 0);
             let origin = scans
                 .entry(Arc::as_ptr(plan).cast::<()>().addr())
@@ -250,7 +252,7 @@ impl TableProvider for ObservedProvider {
     }
     fn get_logical_plan(&self) -> Option<Cow<'_, LogicalPlan>> {
         let plan = self.inner.get_logical_plan();
-        if plan.is_some() && Context::current().span().is_some() {
+        if plan.is_some() && active() {
             self.entity
                 .role
                 .in_scope(|| info!("provider exposed its logical plan"));

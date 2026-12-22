@@ -72,7 +72,7 @@ pub async fn pruned_version_urls(
     let trace = StoreTrace::for_session(context);
     #[cfg(feature = "sprintr")]
     if let Some(t) = &trace {
-        t.selecting(file_id, &VersionSelection::AllVersions, bounds)?;
+        t.selecting(file_id, &VersionSelection::AllVersions, bounds);
     }
     #[cfg(feature = "sprintr")]
     let mut retained = HashSet::new();
@@ -110,7 +110,7 @@ pub async fn pruned_version_urls(
             } else {
                 "pruned"
             };
-            _ = t.candidate(file_id, v, decision)?;
+            _ = t.candidate(file_id, v, decision);
         }
     }
     Ok(if urls.is_empty() { None } else { Some(urls) })
@@ -137,7 +137,7 @@ async fn selected_versions(
     let trace = StoreTrace::for_session(context);
     #[cfg(feature = "sprintr")]
     if let Some(t) = &trace {
-        t.selecting(file_id, selection, bounds)?;
+        t.selecting(file_id, selection, bounds);
     }
     let mut selected: Vec<_> = versions.iter().filter(|version| version.size > 0).collect();
 
@@ -190,7 +190,7 @@ async fn selected_versions(
                 } else {
                     "pruned"
                 };
-                s.scope = Some(t.candidate(file_id, v, decision)?);
+                s.scope = t.candidate(file_id, v, decision);
             } else {
                 _ = t.candidate(
                     file_id,
@@ -200,7 +200,7 @@ async fn selected_versions(
                     } else {
                         "excluded by selection"
                     },
-                )?;
+                );
             }
         }
     }
@@ -263,7 +263,7 @@ pub async fn create_table_provider(
 
         if let Some(cached_provider) = context.get_table_provider_cache(&cache_key) {
             #[cfg(feature = "sprintr")]
-            if crate::recording_io::active()
+            if utilities::recording::active()
                 && let Some(role) = utilities::recording::provider_role(&cached_provider)
             {
                 role.in_scope(|| utilities::sprintr::info!("reused cached TinyFS provider"));
@@ -371,36 +371,37 @@ pub async fn create_table_provider(
         provider_generation,
     );
     #[cfg(feature = "sprintr")]
-    let table_provider = if crate::recording_io::active() {
+    let table_provider = if utilities::recording::active() {
         let table = utilities::recording::resolved_provider(
             table_provider,
             &file_id,
             std::iter::empty(),
             options.bounds.event_time_lo,
             options.bounds.version_gt,
-        )?;
-        let role = utilities::recording::provider_role(&table).expect("observed TinyFS provider");
-        if let Some(versions) = selected_versions {
-            for v in versions {
-                if let Some(mut scope) = v.scope {
-                    scope.insert(role.clone());
-                    if v.retained {
-                        crate::recording_io::input(&scope, "rows");
-                    }
-                    if schema_records.contains(&v.record) {
-                        crate::recording_io::input(&scope, "schema");
+        );
+        if let Some(role) = utilities::recording::provider_role(&table) {
+            if let Some(versions) = selected_versions {
+                for v in versions {
+                    if let Some(mut scope) = v.scope {
+                        scope.insert(role.clone());
+                        if v.retained {
+                            crate::recording_io::input(&scope, "rows");
+                        }
+                        if schema_records.contains(&v.record) {
+                            crate::recording_io::input(&scope, "schema");
+                        }
                     }
                 }
+            } else {
+                role.in_scope(|| {
+                    for url in &options.additional_urls {
+                        utilities::sprintr::info!(
+                            "explicit schema and row input {}",
+                            utilities::recording::object = utilities::recording::detail(url)
+                        );
+                    }
+                });
             }
-        } else {
-            role.in_scope(|| {
-                for url in &options.additional_urls {
-                    utilities::sprintr::info!(
-                        "explicit schema and row input {}",
-                        utilities::recording::object = utilities::recording::detail(url)
-                    );
-                }
-            });
         }
         table
     } else {

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    cache_status, cached_modified, detail, execution_guid, file_metadata_cache, metadata_cache,
-    object as path, object_modified, object_size,
+    active, best_effort, cache_status, cached_modified, detail, execution_guid,
+    file_metadata_cache, metadata_cache, object as path, object_modified, object_size,
 };
 use datafusion::{
     common::{HashMap, TableReference},
@@ -15,14 +15,14 @@ use datafusion::{
     },
     object_store::path::Path,
 };
-use sprintr_prototype::{Context, EntityContext, info};
-use std::{io, sync::Arc, time::Duration};
+use sprintr_prototype::{EntityContext, info};
+use std::{sync::Arc, time::Duration};
 
-pub(super) fn observe(mut config: CacheManagerConfig) -> io::Result<CacheManagerConfig> {
-    if Context::current().span().is_none() {
-        return Ok(config);
+pub(super) fn observe(config: CacheManagerConfig) -> CacheManagerConfig {
+    if !active() {
+        return config;
     }
-    let inner = config.file_metadata_cache.take().unwrap_or_else(|| {
+    let inner = config.file_metadata_cache.clone().unwrap_or_else(|| {
         Arc::new(
             DefaultCache::new(config.metadata_cache_limit).with_name("DefaultFileMetadataCache"),
         )
@@ -32,9 +32,11 @@ pub(super) fn observe(mut config: CacheManagerConfig) -> io::Result<CacheManager
         serde_json::json!({
             "display.name":inner.name(), "limit_bytes":inner.cache_limit()
         }),
-    )?;
-    let role = metadata_cache.context(&target)?;
-    Ok(config.with_file_metadata_cache(Some(Arc::new(ObservedCache { inner, role }))))
+    );
+    let Some(role) = best_effort(target.and_then(|t| metadata_cache.context(&t))) else {
+        return config;
+    };
+    config.with_file_metadata_cache(Some(Arc::new(ObservedCache { inner, role })))
 }
 
 struct ObservedCache {
@@ -45,7 +47,7 @@ struct ObservedCache {
 impl Cache<Path, Entry> for ObservedCache {
     fn get(&self, key: &Path) -> Option<Entry> {
         let entry = self.inner.get(key);
-        if Context::current().span().is_some() {
+        if active() {
             // DataFusion checks validity after get. Presence alone is not reuse.
             self.role.in_scope(|| match &entry {
                 None => info!(
@@ -66,7 +68,7 @@ impl Cache<Path, Entry> for ObservedCache {
     }
 
     fn put(&self, key: &Path, value: Entry) -> Option<Entry> {
-        if Context::current().span().is_none() {
+        if !active() {
             return self.inner.put(key, value);
         }
         let meta = value.meta.clone();

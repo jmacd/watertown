@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    execution_guid, node_path, operator_context, operator_name, parent_node, partition, plan_node,
-    span_role,
+    best_effort, execution_guid, node_path, operator_context, operator_name, parent_node,
+    partition, plan_node, span_role,
 };
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion::{
@@ -46,10 +46,10 @@ impl PhysicalOptimizerRule for ObservePlan {
         plan: Arc<dyn ExecutionPlan>,
         _: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if Context::current().span().is_none() {
+        if !crate::recording::active() {
             return Ok(plan);
         }
-        observe(plan, "0", None, &mut HashMap::new())
+        Ok(best_effort(observe(Arc::clone(&plan), "0", None, &mut HashMap::new())).unwrap_or(plan))
     }
 }
 
@@ -236,7 +236,7 @@ impl ExecutionPlan for ObservedExec {
         self.inner.with_new_state(state).map(|p| self.wrap(p))
     }
     fn execute(&self, p: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        if Context::current().span().is_none() {
+        if !crate::recording::active() {
             return self.inner.execute(p, task);
         }
         let mut capture = Context::current();
@@ -251,7 +251,10 @@ impl ExecutionPlan for ObservedExec {
             )
         });
         let mut active = owner.context().clone();
-        active.insert(span_role(&owner, &operator_context)?);
+        let Some(role) = span_role(&owner, &operator_context) else {
+            return self.inner.execute(p, task);
+        };
+        active.insert(role);
         let stream = active.in_scope(|| {
             info!("executing plan node {}", plan_node = self.definition);
             self.inner.execute(p, task)
@@ -307,9 +310,11 @@ fn report_metrics(plan: &dyn ExecutionPlan, number: usize, outcome: &str) {
             _ => continue,
         };
         let n = totals.entry(name).or_default();
-        *n = n
-            .checked_add(count as u64)
-            .expect("partition metric overflow");
+        let Some(total) = n.checked_add(count as u64) else {
+            crate::recording::incomplete("partition metric overflow");
+            return;
+        };
+        *n = total;
     }
     for (name, value) in totals {
         info!(

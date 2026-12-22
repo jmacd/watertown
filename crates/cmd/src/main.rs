@@ -37,7 +37,7 @@ fn main() -> Result<()> {
     let mut stderr =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     #[cfg(feature = "sprintr")]
-    let log_capture = recording::init_logger(stderr.build())?;
+    let log_capture = recording::init_logger(stderr.build());
     #[cfg(not(feature = "sprintr"))]
     stderr.init();
 
@@ -60,7 +60,9 @@ fn main() -> Result<()> {
             dispatch(cli, original_args)
         });
         #[cfg(not(feature = "sprintr"))]
-        anyhow::bail!("POND_SPRINTR_DIR={dir:?} requires a pond built with --features sprintr");
+        log::error!(
+            "Sprintr recording incomplete at {dir:?}: pond was built without --features sprintr"
+        );
     }
     #[cfg(all(feature = "sprintr", unix))]
     if let Some(capture) = recording::spool::prepare(&cli) {
@@ -348,7 +350,7 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
             ),
             attributes = [utilities::recording::command_args.bind(&original_args)],
             "pond cat"
-        )?,
+        ),
 
         // Write commands that use scoped transactions
         Commands::Copy {

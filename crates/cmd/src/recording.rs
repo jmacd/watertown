@@ -10,10 +10,11 @@ use sprintr_otap::recording::{create_tables, start_pipeline};
 use sprintr_otap::{BatchSink, Logger};
 #[cfg(feature = "sprintr-bench")]
 use sprintr_prototype::otap::Sink;
-use sprintr_prototype::{Context, Instrument, ProcessRecording, is_writing, span};
+use sprintr_prototype::{Instrument, ProcessRecording, is_writing, span};
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::{any::Any, fs, path::Path};
+use utilities::recording::{active, best_effort, failure, incomplete};
 
 #[cfg(unix)]
 pub(super) mod spool;
@@ -22,7 +23,6 @@ pub(super) struct LogCapture {
     active: RwLock<bool>,
     filter: env_filter::Filter,
     bridge: sprintr_prototype::log_bridge::LogBridge,
-    failure: Mutex<Option<String>>,
 }
 
 struct Outputs {
@@ -35,21 +35,18 @@ impl log::Log for Outputs {
         self.stderr.enabled(m)
             || (!is_writing()
                 && self.capture.filter.enabled(m)
-                && *self.capture.active.read().expect("capture gate poisoned"))
+                && failure().is_none()
+                && best_effort(self.capture.active.read()).is_some_and(|gate| *gate))
     }
     fn log(&self, r: &log::Record<'_>) {
         self.stderr.log(r);
-        if is_writing() || !self.capture.filter.matches(r) {
+        if is_writing() || failure().is_some() || !self.capture.filter.matches(r) {
             return;
         }
-        let active = self.capture.active.read().expect("capture gate poisoned");
-        if *active && let Err(e) = self.capture.bridge.record(r) {
-            _ = self
-                .capture
-                .failure
-                .lock()
-                .expect("capture error mutex poisoned")
-                .get_or_insert_with(|| e.to_string());
+        if let Some(gate) = best_effort(self.capture.active.read())
+            && *gate
+        {
+            _ = best_effort(self.capture.bridge.record(r));
         }
     }
     fn flush(&self) {
@@ -57,36 +54,39 @@ impl log::Log for Outputs {
     }
 }
 
-pub(super) fn init_logger(stderr: env_logger::Logger) -> Result<Option<Arc<LogCapture>>> {
+fn parse_filter(spec: &std::ffi::OsStr) -> Result<env_filter::Filter> {
+    let spec = spec
+        .to_str()
+        .filter(|s| !s.is_empty())
+        .context("POND_SPRINTR_LOG must be a nonempty UTF-8 filter")?;
+    Ok(env_filter::Builder::new()
+        .try_parse(spec)
+        .context("invalid POND_SPRINTR_LOG")?
+        .build())
+}
+
+pub(super) fn init_logger(stderr: env_logger::Logger) -> Option<Arc<LogCapture>> {
     let mut max = stderr.filter();
     if std::env::var_os("POND_SPRINTR_DIR").is_some()
         && let Some(spec) = std::env::var_os("POND_SPRINTR_LOG")
+        && let Some(filter) = best_effort(parse_filter(&spec))
     {
-        let spec = spec
-            .to_str()
-            .filter(|s| !s.is_empty())
-            .context("POND_SPRINTR_LOG must be a nonempty UTF-8 filter")?;
-        let filter = env_filter::Builder::new()
-            .try_parse(spec)
-            .context("invalid POND_SPRINTR_LOG")?
-            .build();
         max = max.max(filter.filter());
         let capture = Arc::new(LogCapture {
             active: RwLock::new(false),
             filter,
             bridge: Default::default(),
-            failure: Mutex::default(),
         });
-        log::set_boxed_logger(Box::new(Outputs {
+        best_effort(log::set_boxed_logger(Box::new(Outputs {
             stderr,
             capture: Arc::clone(&capture),
-        }))?;
+        })))?;
         log::set_max_level(max);
-        Ok(Some(capture))
+        Some(capture)
     } else {
-        log::set_boxed_logger(Box::new(stderr))?;
+        best_effort(log::set_boxed_logger(Box::new(stderr)))?;
         log::set_max_level(max);
-        Ok(None)
+        None
     }
 }
 
@@ -95,7 +95,7 @@ type Output = Box<dyn Any + Send>;
 
 impl JoinSetTracer for DataFusionTasks {
     fn trace_future(&self, future: BoxFuture<'static, Output>) -> BoxFuture<'static, Output> {
-        if Context::current().span().is_none() {
+        if !active() {
             return future;
         }
         let owner = span!("DataFusion task");
@@ -112,7 +112,7 @@ impl JoinSetTracer for DataFusionTasks {
         &self,
         work: Box<dyn FnOnce() -> Output + Send>,
     ) -> Box<dyn FnOnce() -> Output + Send> {
-        if Context::current().span().is_none() {
+        if !active() {
             return work;
         }
         let owner = span!("DataFusion blocking task");
@@ -164,12 +164,10 @@ fn batch_sink(
     )?)
 }
 
-fn run(
-    start: impl FnOnce() -> Result<ProcessRecording>,
-    log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> Result<()>,
-    publish: impl FnOnce(usize) -> std::io::Result<()>,
-) -> Result<()> {
+fn configure() -> Result<usize> {
+    if let Some(error) = failure() {
+        anyhow::bail!("{error}");
+    }
     let depth = configure_stack()?;
     #[cfg(feature = "sprintr-bench")]
     if let Some(value) = std::env::var_os("POND_SPRINTR_PROFILE") {
@@ -177,40 +175,80 @@ fn run(
         sprintr_prototype::otap::profile::enable();
     }
     set_join_set_tracer(&DataFusionTasks)?;
-    let recorder = start()?;
-    let (command, finish) = execute(recorder, log_capture, work);
-    match (command, finish.and_then(|()| publish(depth))) {
-        (Err(command), Err(recording)) => {
-            Err(command.context(format!("recording also failed: {recording}")))
-        }
-        (result, Ok(())) => result,
-        (Ok(()), Err(e)) => Err(e).context("could not publish Sprintr recording"),
-    }
+    Ok(depth)
 }
 
 fn execute(
-    recorder: ProcessRecording,
+    recorder: Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
     work: impl FnOnce() -> Result<()>,
-) -> (Result<()>, std::io::Result<()>) {
-    if let Some(logs) = &log_capture {
-        *logs.active.write().expect("capture gate poisoned") = true;
+) -> (Result<()>, Result<()>) {
+    let recorder = match recorder {
+        Ok(recorder) => recorder,
+        Err(error) => return (work(), Err(error.context("start recording"))),
+    };
+    if let Some(logs) = &log_capture
+        && let Some(mut gate) = best_effort(logs.active.write())
+    {
+        *gate = true;
     }
-    let command = span!("pond").in_scope(work);
-    let failure = log_capture.and_then(|logs| {
-        *logs.active.write().expect("capture gate poisoned") = false;
-        logs.failure
-            .lock()
-            .expect("capture error mutex poisoned")
-            .take()
-    });
-    let finish = recorder.finish().and_then(|()| {
-        if let Some(message) = failure {
-            return Err(std::io::Error::other(message));
-        }
-        Ok(())
-    });
+    let root = span!("pond");
+    if root.reference().is_none() {
+        incomplete("pond span start was not accepted");
+    }
+    let command = root.in_scope(work);
+    root.end();
+    if let Some(logs) = log_capture
+        && let Some(mut gate) = best_effort(logs.active.write())
+    {
+        *gate = false;
+    }
+    let finish = recorder
+        .finish()
+        .context("finish recording")
+        .and_then(|()| {
+            if let Some(error) = failure() {
+                anyhow::bail!("{error}");
+            }
+            Ok(())
+        });
     (command, finish)
+}
+
+fn publish(staging: tempfile::TempDir, dest: &Path, status: Result<()>, command_ok: bool) {
+    // Keep the hidden evidence even if the destination became unavailable during work.
+    let staging = staging.keep();
+    let mark_incomplete = || -> Result<()> {
+        let marker = serde_json::json!({
+            "complete": false,
+            "command_outcome": if command_ok { "success" } else { "error" },
+        });
+        serde_json::to_writer(fs::File::create_new(staging.join("INCOMPLETE"))?, &marker)?;
+        Ok(())
+    };
+    if let Err(error) = &status {
+        log::error!(
+            "Sprintr recording incomplete at {}: {error:#}",
+            dest.display()
+        );
+        if let Err(error) = mark_incomplete() {
+            log::error!("Cannot mark {} incomplete: {error:#}", staging.display());
+            return;
+        }
+    }
+    // Reserve the name exclusively before replacing our empty directory.
+    if let Err(error) = fs::create_dir(dest).and_then(|()| fs::rename(&staging, dest)) {
+        log::error!(
+            "Sprintr recording incomplete: cannot publish {} to {}: {error:#}",
+            staging.display(),
+            dest.display()
+        );
+        if status.is_ok()
+            && let Err(error) = mark_incomplete()
+        {
+            log::error!("Cannot mark {} incomplete: {error:#}", staging.display());
+        }
+    }
 }
 
 fn start_threaded(directory: &Path) -> Result<ProcessRecording> {
@@ -248,11 +286,8 @@ fn start_legible(directory: &Path) -> Result<ProcessRecording> {
         .in_scope(|| sprintr_prototype::start_legible(writer, RECORD_BYTES))?)
 }
 
-pub(super) fn record(
-    dest: &Path,
-    log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+fn stage(dest: &Path) -> Result<tempfile::TempDir> {
+    anyhow::ensure!(!dest.as_os_str().is_empty(), "POND_SPRINTR_DIR is empty");
     anyhow::ensure!(
         !dest.try_exists()?,
         "recording destination already exists: {}",
@@ -262,10 +297,33 @@ pub(super) fn record(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let staging = tempfile::Builder::new()
-        .prefix(".pond-recording-")
-        .tempdir_in(parent)?;
-    let start = || {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        _ = builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.prefix(".pond-recording-").tempdir_in(parent)?)
+}
+
+pub(super) fn record(
+    dest: &Path,
+    log_capture: Option<Arc<LogCapture>>,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let staging = match stage(dest) {
+        Ok(staging) => staging,
+        Err(error) => {
+            log::error!(
+                "Sprintr recording incomplete at {}: {error:#}",
+                dest.display()
+            );
+            return work();
+        }
+    };
+    let mut depth = 0;
+    let mut start = || {
+        depth = configure()?;
         let directory = staging.path();
         if let Some(mode) = std::env::var_os("POND_SPRINTR_WRITER") {
             if mode == "legible" {
@@ -278,7 +336,8 @@ pub(super) fn record(
         }
         start_threaded(directory)
     };
-    run(start, log_capture, work, |depth| {
+    let (command, finish) = execute(start(), log_capture, work);
+    let status = finish.and_then(|()| {
         // Return PCs are meaningful only in this execution's address space.
         if depth != 0 {
             let guid = utilities::recording::execution_guid();
@@ -289,11 +348,10 @@ pub(super) fn record(
                 &sprintr_prototype::symbols::ModuleMap::current_process()?,
             )?;
         }
-        // Reserve the requested name exclusively, then replace our empty
-        // directory with the completed recording on the same filesystem.
-        fs::create_dir(dest)?;
-        fs::rename(staging.path(), dest)
-    })
+        Ok(())
+    });
+    publish(staging, dest, status, command.is_ok());
+    command
 }
 
 #[cfg(feature = "sprintr-bench")]
@@ -368,11 +426,15 @@ pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()
         };
         counted(sink)
     };
-    run(start, None, work, |_| {
-        writeln!(
-            io::stderr().lock(),
-            "sprintr_batches={}",
-            sealed.load(Ordering::Relaxed)
-        )
-    })
+    // Benchmark controls are assertions about the measurement itself.
+    _ = configure()?;
+    let (command, finish) = execute(Ok(start()?), None, work);
+    command?;
+    finish?;
+    writeln!(
+        io::stderr().lock(),
+        "sprintr_batches={}",
+        sealed.load(Ordering::Relaxed)
+    )?;
+    Ok(())
 }

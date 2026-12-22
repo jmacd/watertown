@@ -28,8 +28,8 @@ fn observed_provider(
     url: &Url,
     files: &[tinyfs::NodePath],
     bounds: tinyfs::SeriesReadBounds,
-) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-    Ok(utilities::recording::resolved_provider(
+) -> Arc<dyn datafusion::catalog::TableProvider> {
+    utilities::recording::resolved_provider(
         table,
         url,
         files
@@ -37,7 +37,7 @@ fn observed_provider(
             .map(|f| (f.path.display().to_string(), f.id().to_string())),
         bounds.event_time_lo,
         bounds.version_gt,
-    )?)
+    )
 }
 
 /// Provider for creating DataFusion TableProviders from URL patterns
@@ -180,12 +180,12 @@ impl Provider {
             && scheme == "file"
             && matches!(url.entry_type(), Some("table") | Some("series"))
         {
-            return observed_provider(
+            return Ok(observed_provider(
                 self.create_host_parquet_table_provider(&url).await?,
                 &url,
                 &[],
                 bounds,
-            );
+            ));
         }
 
         if crate::SchemeRegistry::is_builtin(scheme) {
@@ -359,8 +359,13 @@ impl Provider {
             read_pond_node_as_parquet(&node_path),
             node_path,
             "open Parquet file"
-        )??;
-        observed_provider(provider, url, std::slice::from_ref(&node_path), bounds).map(Some)
+        )?;
+        Ok(Some(observed_provider(
+            provider,
+            url,
+            std::slice::from_ref(&node_path),
+            bounds,
+        )))
     }
 
     /// Create TableProvider from builtin TinyFS file using QueryableFile trait
@@ -405,16 +410,16 @@ impl Provider {
             queryable_file.as_table_provider_bounded(node_path.id(), provider_context, bounds),
             node_path,
             "open table provider"
-        )?
+        )
         .map_err(|e| Error::InvalidUrl(format!("Failed to create table provider: {}", e)))?;
 
         drop(file_guard);
-        observed_provider(
+        Ok(observed_provider(
             table_provider,
             url,
             std::slice::from_ref(&node_path),
             bounds,
-        )
+        ))
     }
 
     /// Expand pattern and invoke callback for each matched file
@@ -492,12 +497,12 @@ impl Provider {
                 .read_bounded_series(&root, url, &bounds, &self.format_state)
                 .await?
         {
-            return observed_provider(
+            return Ok(observed_provider(
                 Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?),
                 url,
                 std::slice::from_ref(&node),
                 bounds,
-            );
+            ));
         }
         let reader = crate::open_pond_node_bounded(&root, &node, url, bounds).await?;
 
@@ -512,7 +517,12 @@ impl Provider {
 
         // Create MemTable
         let table = MemTable::try_new(schema, vec![batches])?;
-        observed_provider(Arc::new(table), url, std::slice::from_ref(&node), bounds)
+        Ok(observed_provider(
+            Arc::new(table),
+            url,
+            std::slice::from_ref(&node),
+            bounds,
+        ))
     }
 
     /// Create a cached table from a format URL.
@@ -545,7 +555,12 @@ impl Provider {
             ctx,
         )
         .await?;
-        observed_provider(table, url, std::slice::from_ref(&node), bounds)
+        Ok(observed_provider(
+            table,
+            url,
+            std::slice::from_ref(&node),
+            bounds,
+        ))
     }
 
     /// A table union reads each matching target once, regardless of aliases.
@@ -610,7 +625,7 @@ impl Provider {
             self.discover_node_contents(&source, Some(format_provider), Some(cache_dir)),
             source[0].1,
             "resolve cached file versions"
-        )??;
+        )?;
         let [(_, node)] = source;
         Ok((node, records.remove(0).1))
     }
@@ -979,7 +994,12 @@ impl Provider {
                 files.len(),
                 url,
             );
-            return observed_provider(set.table_provider(ctx).await?, url, files, bounds);
+            return Ok(observed_provider(
+                set.table_provider(ctx).await?,
+                url,
+                files,
+                bounds,
+            ));
         }
 
         // Without a format cache: individual providers + typed same-scope combine.
@@ -1028,8 +1048,8 @@ impl Provider {
             url,
             files,
             bounds,
-        )?;
-        utilities::recording::provider_inputs(&provider, &table_providers)?;
+        );
+        utilities::recording::provider_inputs(&provider, &table_providers);
         Ok(provider)
     }
 

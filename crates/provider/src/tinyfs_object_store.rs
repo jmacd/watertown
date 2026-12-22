@@ -347,20 +347,21 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
     ) -> ObjectStoreResult<GetResult> {
         let parsed = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid());
         #[cfg(feature = "sprintr")]
-        if crate::recording_io::active() {
+        if utilities::recording::active() {
             let address = parsed.as_ref().ok();
-            let mut request = self.trace.get(
+            if let Some(mut request) = self.trace.get(
                 address.map(|p| p.file_id),
                 address.and_then(|p| p.version),
                 location.as_ref(),
                 &options,
-            )?;
-            let get = request
-                .run(self.resolve_get(location, &options, parsed))
-                .await?;
-            request.resolved(&self.trace, get.file_id, &get.info, &get.meta)?;
-            let result = request.run(self.get_body(&options, get)).await?;
-            return Ok(request.response(result, options.head, options.range.is_some()));
+            ) {
+                let get = request
+                    .run(self.resolve_get(location, &options, parsed))
+                    .await?;
+                request.resolved(&self.trace, get.file_id, &get.info, &get.meta);
+                let result = request.run(self.get_body(&options, get)).await?;
+                return Ok(request.response(result, options.head, options.range.is_some()));
+            }
         }
         let get = self.resolve_get(location, &options, parsed).await?;
         self.get_body(&options, get).await
@@ -379,19 +380,19 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             |range| self.get_range(location, range),
             OBJECT_STORE_COALESCE_DEFAULT,
         );
-        if !crate::recording_io::active() {
+        if !utilities::recording::active() {
             return fetch.await;
         }
         let address = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid()).ok();
-        self.trace
-            .batch(
-                address.as_ref().map(|p| p.file_id),
-                address.and_then(|p| p.version),
-                location.as_ref(),
-                ranges,
-            )?
-            .batch(fetch)
-            .await
+        match self.trace.batch(
+            address.as_ref().map(|p| p.file_id),
+            address.and_then(|p| p.version),
+            location.as_ref(),
+            ranges,
+        ) {
+            Some(request) => request.batch(fetch).await,
+            None => fetch.await,
+        }
     }
 
     fn delete_stream(
@@ -426,14 +427,11 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         debug!("ObjectStore list called with prefix: {prefix_str}");
 
         #[cfg(feature = "sprintr")]
-        let request = if crate::recording_io::active() {
+        let request = if utilities::recording::active() {
             let id = prefix
                 .as_deref()
                 .and_then(|p| extract_node_and_part_ids_from_path(p, pond_id));
-            match self.trace.list(id, prefix.as_deref()) {
-                Ok(request) => Some(request),
-                Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-            }
+            self.trace.list(id, prefix.as_deref())
         } else {
             None
         };
@@ -470,11 +468,8 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                                 debug!("ObjectStore yielding ObjectMeta: path={version_path}, size={}", version_info.size);
                                 let meta = object_meta(ObjectPath::from(version_path), &version_info);
                                 #[cfg(feature = "sprintr")]
-                                if let (Some(trace), Ok(meta)) = (&trace, &meta)
-                                    && let Err(err) = trace.metadata(file_id, &version_info, meta)
-                                {
-                                    yield Err(err);
-                                    return;
+                                if let (Some(trace), Ok(meta)) = (&trace, &meta) {
+                                    _ = trace.metadata(file_id, &version_info, meta);
                                 }
                                 yield meta;
                             }

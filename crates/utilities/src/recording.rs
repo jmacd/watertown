@@ -95,6 +95,40 @@ sprintr_prototype::entities! {
 use datafusion::catalog::TableProvider;
 use std::sync::Arc;
 
+// One process recording per pond invocation. A failed observation disables
+// new instrumentation, never the operation being observed.
+#[cfg(feature = "sprintr")]
+static INCOMPLETE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(feature = "sprintr")]
+pub fn incomplete(error: impl std::fmt::Display) {
+    _ = INCOMPLETE.get_or_init(|| error.to_string());
+}
+
+#[cfg(feature = "sprintr")]
+#[must_use]
+pub fn failure() -> Option<&'static str> {
+    INCOMPLETE.get().map(String::as_str)
+}
+
+#[cfg(feature = "sprintr")]
+#[must_use]
+pub fn active() -> bool {
+    failure().is_none() && sprintr_prototype::Context::current().span().is_some()
+}
+
+/// Only for recorder operations. Application results must pass through unchanged.
+#[cfg(feature = "sprintr")]
+pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<T> {
+    match observation {
+        Ok(value) => Some(value),
+        Err(error) => {
+            incomplete(error);
+            None
+        }
+    }
+}
+
 #[cfg(feature = "sprintr")]
 static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -122,19 +156,20 @@ pub fn resolved_provider(
     inputs: impl Iterator<Item = (String, String)>,
     event_time_lo: Option<i64>,
     version_gt: Option<i64>,
-) -> std::io::Result<Arc<dyn TableProvider>> {
+) -> Arc<dyn TableProvider> {
     #[cfg(feature = "sprintr")]
-    if sprintr_prototype::Context::current().span().is_some() {
-        return crate::recording_provider::resolved(
-            provider,
+    if active() {
+        return best_effort(crate::recording_provider::resolved(
+            Arc::clone(&provider),
             url,
             inputs,
             event_time_lo,
             version_gt,
-        );
+        ))
+        .unwrap_or(provider);
     }
     let _ = (url, inputs, event_time_lo, version_gt);
-    Ok(provider)
+    provider
 }
 
 #[cfg(feature = "sprintr")]
@@ -147,12 +182,12 @@ pub fn provider_role(
 pub fn provider_inputs(
     composite: &Arc<dyn TableProvider>,
     inputs: &[(String, Arc<dyn TableProvider>)],
-) -> std::io::Result<()> {
+) {
     #[cfg(feature = "sprintr")]
-    if sprintr_prototype::Context::current().span().is_some()
+    if active()
         && let Some(role) = crate::recording_provider::role(composite)
     {
-        return role.in_scope(|| {
+        _ = best_effort(role.in_scope(|| -> std::io::Result<()> {
             for (path, input) in inputs {
                 let target = crate::recording_provider::target(input)
                     .ok_or_else(|| std::io::Error::other("missing observed composite input"))?;
@@ -161,21 +196,22 @@ pub fn provider_inputs(
                 });
             }
             Ok(())
-        });
+        }));
     }
     let _ = (composite, inputs);
-    Ok(())
 }
 
 #[cfg(feature = "sprintr")]
+#[must_use]
 pub fn span_role(
     span: &sprintr_prototype::Span,
     role: &'static sprintr_prototype::Attribute<sprintr_prototype::EntityHandle>,
-) -> std::io::Result<sprintr_prototype::EntityContext> {
-    let target = span
-        .export(execution_guid())
-        .ok_or_else(|| std::io::Error::other("operation span start was not accepted"))?;
-    role.context(&target)
+) -> Option<sprintr_prototype::EntityContext> {
+    best_effort(
+        span.export(execution_guid())
+            .ok_or_else(|| std::io::Error::other("operation span start was not accepted"))
+            .and_then(|target| role.context(&target)),
+    )
 }
 
 /// Within a recorded file operation, bind the resolved TinyFS identity rather
@@ -208,13 +244,13 @@ pub fn execution_guid() -> std::num::NonZeroU128 {
 }
 
 /// Scope the committed query to its own lookup; pending reads never call this.
-pub async fn oplog_lookup<T, E: From<std::io::Error>>(
+pub async fn oplog_lookup<T, E>(
     id: impl std::fmt::Display,
     version: u64,
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     #[cfg(feature = "sprintr")]
-    if sprintr_prototype::Context::current().span().is_some() {
+    if active() {
         use sprintr_prototype::{Instrument, span};
         let lookup = span!(
             "oplog lookup: version {} of {}",
@@ -222,32 +258,30 @@ pub async fn oplog_lookup<T, E: From<std::io::Error>>(
             file = id.to_string().as_str()
         );
         // The binding applies to the work, not to the start or end of its requester.
-        return query
-            .instrument(span_role(&lookup, &requested_by)?)
-            .instrument(lookup)
-            .await;
+        if let Some(role) = span_role(&lookup, &requested_by) {
+            return query.instrument(role).instrument(lookup).await;
+        }
     }
     #[cfg(not(feature = "sprintr"))]
     let _ = (id, version);
     query.await
 }
 
-/// Await work in an explicitly named operation. The outer I/O result covers
-/// establishing its role; the inner output belongs to the wrapped future.
+/// A missing operation link leaves the original future and its output intact.
 #[cfg(feature = "sprintr")]
 #[macro_export]
 macro_rules! pond_trace_await {
     ($future:expr, $($message:tt)*) => {{
         let work = $future;
-        if $crate::sprintr::Context::current().span().is_some() {
+        if $crate::recording::active() {
             let owner = $crate::sprintr::span!($($message)*);
             match $crate::recording::span_role(&owner, &$crate::recording::operation) {
-                Ok(role) => Ok($crate::sprintr::Instrument::instrument(
-                    $crate::sprintr::Instrument::instrument(work, role), owner).await),
-                Err(e) => Err(e),
+                Some(role) => $crate::sprintr::Instrument::instrument(
+                    $crate::sprintr::Instrument::instrument(work, role), owner).await,
+                None => work.await,
             }
         } else {
-            Ok(work.await)
+            work.await
         }
     }};
 }
@@ -256,7 +290,7 @@ macro_rules! pond_trace_await {
 #[macro_export]
 macro_rules! pond_trace_await {
     ($future:expr, $($message:tt)*) => {
-        ::std::io::Result::Ok($future.await)
+        $future.await
     };
 }
 
@@ -264,7 +298,7 @@ macro_rules! pond_trace_await {
 #[macro_export]
 macro_rules! pond_trace_event {
     ($($message:tt)*) => {
-        if $crate::sprintr::Context::current().span().is_some() {
+        if $crate::recording::active() {
             $crate::sprintr::info!($($message)*);
         }
     };

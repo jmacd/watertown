@@ -12,7 +12,7 @@ use serde_json::json;
 use std::{collections::HashMap, io, ops::Range, sync::Mutex, task::Poll};
 use tinyfs::{FileID, FileVersionInfo, RecordName};
 use utilities::{
-    recording::{self, execution_guid},
+    recording::{self, active, best_effort, execution_guid},
     sprintr::{self, Context, EntityContext, Instrument, Span, info, span},
 };
 
@@ -80,7 +80,10 @@ impl StoreTrace {
         for key in [&store_role, &file_role, &object_role, &version_role] {
             _ = cx.remove(key)?;
         }
-        let mut reg = self.0.lock().expect("I/O registry poisoned");
+        let mut reg = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("I/O registry poisoned"))?;
         let guid = execution_guid();
         if reg.store.is_none() {
             let target = cx.in_scope(|| {
@@ -91,7 +94,12 @@ impl StoreTrace {
             })?;
             reg.store = Some(store_role.context(&target)?);
         }
-        cx.insert(reg.store.as_ref().expect("published store").clone());
+        cx.insert(
+            reg.store
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing store role"))?
+                .clone(),
+        );
         let Some(id) = id else { return Ok(cx) };
         if let std::collections::hash_map::Entry::Vacant(slot) = reg.files.entry(id) {
             let target =
@@ -165,8 +173,11 @@ impl StoreTrace {
         id: FileID,
         rule: &crate::VersionSelection,
         bounds: tinyfs::SeriesReadBounds,
-    ) -> io::Result<()> {
-        self.scope(Some(id), None, None)?.in_scope(|| {
+    ) {
+        let Some(cx) = best_effort(self.scope(Some(id), None, None)) else {
+            return;
+        };
+        cx.in_scope(|| {
             info!(
                 "select versions: {}",
                 selection = rule.to_cache_string().as_str()
@@ -178,24 +189,22 @@ impl StoreTrace {
                 info!("version > {}", version_gt = gt.to_string().as_str());
             }
         });
-        Ok(())
     }
 
-    pub fn candidate(
-        &self,
-        id: FileID,
-        info: &FileVersionInfo,
-        decision: &str,
-    ) -> io::Result<Context> {
-        let cx = self.scope(Some(id), Some(info.record_name()), Some(info))?;
+    pub fn candidate(&self, id: FileID, info: &FileVersionInfo, decision: &str) -> Option<Context> {
+        if !active() {
+            return None;
+        }
+        let cx = best_effort(self.scope(Some(id), Some(info.record_name()), Some(info)))?;
         cx.in_scope(|| info!("version candidate: {}", disposition = decision));
-        Ok(cx)
+        Some(cx)
     }
 
-    pub fn metadata(&self, id: FileID, v: &FileVersionInfo, meta: &ObjectMeta) -> Result<Context> {
-        let cx = self
-            .scope(Some(id), Some(v.record_name()), Some(v))
-            .map_err(error)?;
+    pub fn metadata(&self, id: FileID, v: &FileVersionInfo, meta: &ObjectMeta) -> Option<Context> {
+        if !active() {
+            return None;
+        }
+        let cx = best_effort(self.scope(Some(id), Some(v.record_name()), Some(v)))?;
         cx.in_scope(|| {
             info!(
                 "object metadata: {} bytes, last modified {}",
@@ -203,7 +212,7 @@ impl StoreTrace {
                 recording::object_modified = meta.last_modified.to_rfc3339().as_str()
             )
         });
-        Ok(cx)
+        Some(cx)
     }
 
     pub fn get(
@@ -212,8 +221,8 @@ impl StoreTrace {
         name: Option<RecordName>,
         path: &str,
         options: &GetOptions,
-    ) -> Result<Request> {
-        let cx = self.scope(id, name, None).map_err(error)?;
+    ) -> Option<Request> {
+        let cx = best_effort(self.scope(id, name, None))?;
         let path = recording::detail(path);
         let owner = cx.in_scope(|| {
             if options.head {
@@ -239,8 +248,8 @@ impl StoreTrace {
         name: Option<RecordName>,
         path: &str,
         parts: &[Range<u64>],
-    ) -> Result<Request> {
-        let cx = self.scope(id, name, None).map_err(error)?;
+    ) -> Option<Request> {
+        let cx = best_effort(self.scope(id, name, None))?;
         let path = recording::detail(path);
         let parts = parts
             .iter()
@@ -254,8 +263,8 @@ impl StoreTrace {
         }))
     }
 
-    pub fn list(&self, id: Option<FileID>, prefix: Option<&str>) -> Result<Request> {
-        let cx = self.scope(id, None, None).map_err(error)?;
+    pub fn list(&self, id: Option<FileID>, prefix: Option<&str>) -> Option<Request> {
+        let cx = best_effort(self.scope(id, None, None))?;
         Request::new(cx.in_scope(|| {
             span!(
                 attributes = [recording::object.bind(recording::detail(prefix.unwrap_or("")))],
@@ -265,17 +274,8 @@ impl StoreTrace {
     }
 }
 
-pub(crate) fn active() -> bool {
-    Context::current().span().is_some()
-}
 pub(crate) fn input(scope: &Context, decision: &str) {
     scope.in_scope(|| info!("provider input: {}", disposition = decision));
-}
-fn error(e: io::Error) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "TinyFS recording",
-        source: Box::new(e),
-    }
 }
 
 pub(crate) struct Request {
@@ -284,10 +284,10 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    fn new(owner: Span) -> Result<Self> {
+    fn new(owner: Span) -> Option<Self> {
         let mut cx = owner.context().clone();
-        cx.insert(recording::span_role(&owner, &recording::io_request).map_err(error)?);
-        Ok(Self {
+        cx.insert(recording::span_role(&owner, &recording::io_request)?);
+        Some(Self {
             owner: Some(owner),
             cx,
         })
@@ -320,10 +320,10 @@ impl Request {
         id: FileID,
         v: &FileVersionInfo,
         meta: &ObjectMeta,
-    ) -> Result<()> {
-        let result = self.cx.in_scope(|| trace.metadata(id, v, meta));
-        self.cx = self.check(result)?;
-        Ok(())
+    ) {
+        if let Some(cx) = self.cx.in_scope(|| trace.metadata(id, v, meta)) {
+            self.cx = cx;
+        }
     }
     pub async fn batch<T>(mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let result = self.run(work).await?;
@@ -337,7 +337,8 @@ impl Request {
             let size = result.meta.size;
             let path = result.meta.location.clone();
             let GetResultPayload::Stream(inner) = result.payload else {
-                unreachable!("TinyFS returns streaming bodies")
+                recording::incomplete("cannot observe a non-streaming TinyFS body");
+                return result;
             };
             let mut pos = result.range.start;
             result.payload = GetResultPayload::Stream(self.stream(inner, move |bytes| {

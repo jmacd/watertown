@@ -29,7 +29,7 @@ impl<'a> TemporaryTable<'a> {
         let role = utilities::recording::provider_role(&provider);
         _ = ctx.register_table(table.clone(), provider)?;
         #[cfg(feature = "sprintr")]
-        if crate::recording_io::active()
+        if utilities::recording::active()
             && let Some(role) = role
         {
             role.in_scope(|| {

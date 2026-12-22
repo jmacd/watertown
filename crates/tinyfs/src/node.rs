@@ -495,7 +495,6 @@ impl NodePath {
             self,
             "open file reader"
         )
-        .map_err(|e| Error::Internal(e.to_string()))?
     }
 
     #[must_use]

@@ -68,7 +68,8 @@ fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<
     // Serialize only admission. Count in-flight and abandoned staging
     // directories too; producers never delete another invocation's files.
     let lock = fs::File::open(&dir)?;
-    lock.lock()?;
+    lock.try_lock()
+        .with_context(|| format!("cannot lock {} for admission", dir.display()))?;
     let mut bytes = 0_u64;
     for (index, entry) in fs::read_dir(&dir)?.enumerate() {
         let entry = entry?;
@@ -89,15 +90,7 @@ fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<
     }
     let guid = utilities::recording::execution_guid();
     let destination = dir.join(format!("{guid:032x}"));
-    ensure!(
-        !destination.try_exists()?,
-        "recording already exists: {}",
-        destination.display()
-    );
-    let staging = tempfile::Builder::new()
-        .prefix(".pond-recording-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(&dir)?;
+    let staging = super::stage(&destination)?;
     Ok(Some(Capture {
         instance: instance.to_owned(),
         command,
@@ -137,32 +130,14 @@ impl Capture {
     pub(crate) fn run(self, work: impl FnOnce() -> Result<()>) -> Result<()> {
         let started = chrono::Utc::now();
         let timer = Instant::now();
-        let recorder = match self.start() {
-            Ok(recorder) => recorder,
-            Err(error) => {
-                log::warn!(
-                    "cannot start Sprintr capture {}: {error:#}",
-                    self.destination.display()
-                );
-                return work();
-            }
-        };
-        let (command, finish) = super::execute(recorder, None, work);
+        let (command, finish) = super::execute(self.start(), None, work);
         let elapsed = timer.elapsed();
-        let publish = finish
-            .context("finish recording")
-            .and_then(|()| self.publish(started, elapsed, command.is_ok()));
-        if let Err(error) = publish {
-            // The command may already have committed. Never retry it for telemetry.
-            log::error!(
-                "cannot publish Sprintr capture {}: {error:#}",
-                self.destination.display()
-            );
-        }
+        let status = finish.and_then(|()| self.write_manifest(started, elapsed, command.is_ok()));
+        super::publish(self.staging, &self.destination, status, command.is_ok());
         command
     }
 
-    fn publish(
+    fn write_manifest(
         &self,
         started: chrono::DateTime<chrono::Utc>,
         elapsed: std::time::Duration,
@@ -182,7 +157,10 @@ impl Capture {
                 .update_reader(fs::File::open(path)?)?
                 .finalize();
             _ = files.insert(
-                relative.to_owned(),
+                relative
+                    .to_str()
+                    .context("non-UTF-8 recording path")?
+                    .to_owned(),
                 serde_json::json!({
                     "bytes": bytes, "blake3": digest.to_hex().as_str()
                 }),
@@ -192,6 +170,7 @@ impl Capture {
         ensure!(events > 0, "empty automatic recording");
         let manifest = serde_json::json!({
             "format": "watertown.sprintr.v1",
+            "complete": true,
             "instance": self.instance,
             "execution_guid": format!("{:032x}", utilities::recording::execution_guid()),
             "pond_version": env!("WATERTOWN_VERSION"),
@@ -206,8 +185,9 @@ impl Capture {
             "events": events,
             "files": files,
         });
-        serde_json::to_writer(fs::File::create_new(root.join("manifest.json"))?, &manifest)?;
-        fs::rename(root, &self.destination)?;
+        let temp = root.join(".manifest.tmp");
+        serde_json::to_writer(fs::File::create_new(&temp)?, &manifest)?;
+        fs::rename(temp, root.join("manifest.json"))?;
         Ok(())
     }
 }

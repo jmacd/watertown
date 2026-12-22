@@ -461,8 +461,7 @@ impl TemporalReduceSqlFile {
                     ),
                     "roll up source at {} seconds",
                     utilities::recording::resolution = level.as_secs()
-                )
-                .map_other()??
+                )?
             } else {
                 // Coarser resolution: fold the next-finer resolution's segments+hot.
                 let (finer_digest, finer_provider) =
@@ -614,8 +613,7 @@ impl TemporalReduceSqlFile {
         let data_bounds = utilities::pond_trace_await!(
             self.output_bucket_bounds_secs(ctx, input_table, in_bucket_col, output_interval),
             "Find bucket bounds"
-        )
-        .map_other()??;
+        )?;
         let interval_secs = output_interval.as_secs() as i64;
         let watermark = data_bounds
             .map(|(_, hi)| hi)
@@ -664,8 +662,7 @@ impl TemporalReduceSqlFile {
             let (seg_digest, rows) = utilities::pond_trace_await!(
                 self.write_merge_to(seal, &seg_file),
                 "Write sealed segment"
-            )
-            .map_other()??;
+            )?;
             if rows > 0 {
                 let bytes = tokio::fs::metadata(&seg_file).await.map_other()?.len();
                 m.segments.push(crate::partial_aggregate_cache::Segment {
@@ -701,8 +698,7 @@ impl TemporalReduceSqlFile {
         let (hot_digest, _rows) = utilities::pond_trace_await!(
             self.write_merge_to(hot, &hot_file),
             "Recompute hot window"
-        )
-        .map_other()??;
+        )?;
         m.hot_digest = Some(hot_digest);
         // Fatal, like the identical stat on a just-sealed segment above.
         // `write_merge_to` has just written this path atomically and a zero-row
@@ -1075,9 +1071,7 @@ impl TemporalReduceSqlFile {
                 policy,
             ),
             "seal and recompute rollup"
-        )
-        .map_other()
-        .flatten();
+        );
         let superseded = registration.finish_with(build, tinyfs::Error::Other)?;
 
         m.sources = now.clone();

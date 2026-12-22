@@ -580,7 +580,7 @@ pub async fn open_host_url(url: &Url) -> Result<Pin<Box<dyn AsyncRead + Send>>> 
         tokio::fs::File::open(path),
         attributes = [utilities::recording::file_path.bind(utilities::recording::detail(path))],
         "open host file"
-    )?
+    )
     .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;
 
     let reader: Pin<Box<dyn AsyncRead + Send>> = Box::pin(file);
