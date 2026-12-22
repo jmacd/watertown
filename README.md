@@ -74,10 +74,18 @@ contains the command's spans, rollup decisions and DataFusion tasks using its
 
 For debugging, `threaded` waits for queue space instead of dropping
 events. A slow exporter can stall the emitting worker and change timings.
-An oversized event or an exporter failure still fails the recording.
+If the exporter exits, waiting producers wake up.
 
-Both writers publish the directory only after the recording closes
-successfully. The legible form uses Sprintr's own schema, independent of
+**The command and its recording have separate outcomes.** A recording
+error leaves the command's output and exit status alone. When possible,
+`pond` keeps partial files with an `INCOMPLETE` marker at the recording
+root. The marker includes the command outcome. If the destination is
+unavailable or already exists, `pond` reports the problem without
+overwriting anything. If publication fails, the diagnostic names the
+hidden staging directory that still holds the recording. Never retry
+a mutation just to recover its log.
+
+The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
 another log. Keep the objects in stream order so readers see definitions
 before later references.
@@ -94,8 +102,9 @@ Each completed recording appears as `<execution-guid>/manifest.json`
 and `<execution-guid>/capture/` under that directory. Open `capture/` in
 `sprintr-serve`. The manifest lists the command outcome, resolved factory
 when known, version, timing, event count and file sizes and BLAKE3 digests.
-A failed command can still have a complete recording. Ignore hidden
-staging directories. Treat all recordings as private.
+A failed command can still have a complete recording. Collect only
+manifests with `complete: true`. Skip hidden staging directories and
+directories containing `INCOMPLETE`. Treat all recordings as private.
 
 Automatic capture uses threaded Parquet without native stacks or imported
 `log` messages. It omits argv, provider URLs, column descriptions, filter

@@ -27,6 +27,8 @@ throughput 3.4 times, with little change to the rollup and scheduled runs.
 The [queue pressure probe](#queue-pressure) reached the row limit even
 with a running consumer. The [debug recorder](#blocking-debug-recordings)
 now waits for space and retains the events.
+[Recorder failures](#recording-failures) mark incomplete evidence while
+preserving the command result.
 The [SDK measurements](#direct-otap-baseline) separately cover statements
 and [published entity references](#published-entity-references).
 
@@ -464,6 +466,23 @@ continues to append complete JSON lines directly.
 **Deferred:** consistent threshold sampling and nonblocking drops on
 overload are a separate policy. First use the complete recordings to
 diagnose application work. Record application budgets before qualification.
+
+### Recording failures
+
+**2026-12-22 UTC.** Waiting for a healthy debug queue is distinct from a
+failed recording. The Watertown adapters remember the first observation
+failure and skip new instrumentation. A missing operation link no longer
+prevents the future from running. Provider, optimizer, cache and TinyFS
+observers fall back to the application path without replaying work.
+The CLI reports setup, delivery and publication failures separately.
+
+Where storage permits, partial output carries an `INCOMPLETE` marker
+and the command outcome. A failed command may still produce a complete
+recording. The [failure cases](../../../crates/cmd/tests/sprintr_failure.rs)
+cover a rejected operation start, an oversized provider definition with
+both successful and invalid SQL, and a publication conflict after
+`pond init` creates a pond. The [package check](../../../scripts/check-sprintr-package.sh)
+also exercises failure before recording starts.
 
 ### Watershop recording and access
 

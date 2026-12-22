@@ -491,15 +491,19 @@ with two batches reusing local IDs in one partition. Reverse the thread
 order in the second batch and verify each record's GUID and thread.
 Both sides of each join must be remapped together.
 
-**Admission and shutdown (2026-12-21 UTC).** For a debugging recording,
+**Admission and shutdown (revised 2026-12-22 UTC).** For a debugging recording,
 wait for space when either the row or byte limit is reached. A slow
 exporter can stall the emitting worker. An event that cannot fit even in
 an empty queue must fail immediately. If the consumer exits, wake blocked
 producers and report the failure. Only accepted events commit first-use
-definitions. Stop producers, [drain with a deadline][dfe-drain],
-seal the tail and close the exporter before publishing the recording.
-Queue admission alone does not establish persistence. Report failed writes,
-timeouts and incomplete runs independently of the recording channel.
+definitions. Stop producers, [drain with a deadline][dfe-drain], seal the
+tail and close the exporter before declaring a recording complete.
+
+**Failure belongs to the recording.** A failed span or entity definition
+supplies no reference. Continue the original operation exactly once, using
+its original provider, cache, physical plan or I/O request if observation
+fails. Keep the application's own failures intact. Report recording errors
+independently and mark partial evidence `INCOMPLETE` when storage permits.
 
 **Deferred sampled mode.** Use a consistent sampling threshold to keep
 the offered rate within the consumer's capacity. If the queue still fills,
@@ -684,7 +688,8 @@ The recorder writes the versioned manifest after closing Parquet and
 renames the hidden staging directory to its execution GUID. The manifest
 contains the instance, GUID, pond version, command, resolved factory when
 known, outcome, timing, recording policy, event count and file inventory
-with lengths and BLAKE3 digests. Only consume these published directories.
+with lengths and BLAKE3 digests. Require `complete: true` and no
+`INCOMPLETE` marker before consuming a directory.
 
 One [runner tick][runner] can invoke `pond` many times. A later runner
 change should give the tick a stable ID (systemd invocation ID or a
