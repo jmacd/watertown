@@ -12,6 +12,8 @@ use std::time::Instant;
 mod commands;
 mod common;
 mod panic_alloc;
+#[cfg(feature = "sprintr")]
+mod recording;
 
 // External modules
 use exec_factory as _;
@@ -27,18 +29,50 @@ fn print_handler(output: &str) {
     print!("{}", output);
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Capture original command line arguments before clap parsing for transaction metadata
     let original_args: Vec<String> = std::env::args().collect();
 
     // Initialize env_logger from RUST_LOG; default to `info` when RUST_LOG is not set
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut stderr =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    #[cfg(feature = "sprintr")]
+    let log_capture = recording::init_logger(stderr.build());
+    #[cfg(not(feature = "sprintr"))]
+    stderr.init();
 
     log::debug!("Main function started");
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
+    #[cfg(feature = "sprintr-bench")]
+    if let Some(mode) = std::env::var_os("POND_SPRINTR_BENCH") {
+        anyhow::ensure!(
+            std::env::var_os("POND_SPRINTR_DIR").is_none(),
+            "POND_SPRINTR_BENCH cannot replace a requested recording"
+        );
+        return recording::benchmark(&mode, || dispatch(cli, original_args));
+    }
+
+    if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
+        #[cfg(feature = "sprintr")]
+        return recording::record(std::path::Path::new(&dir), log_capture, || {
+            dispatch(cli, original_args)
+        });
+        #[cfg(not(feature = "sprintr"))]
+        log::error!(
+            "Sprintr recording incomplete at {dir:?}: pond was built without --features sprintr"
+        );
+    }
+    #[cfg(all(feature = "sprintr", unix))]
+    if let Some(capture) = recording::spool::prepare(&cli) {
+        return capture.run(|| dispatch(cli, original_args));
+    }
+    dispatch(cli, original_args)
+}
+
+#[tokio::main]
+async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
     // Parse hostmount specs
     let mount_specs: Vec<tinyfs::hostmount::MountSpec> = cli
         .hostmount
@@ -303,7 +337,7 @@ async fn main() -> Result<()> {
             time_end,
             query,
             explain,
-        } => {
+        } => utilities::pond_trace_await!(
             commands::cat_command(
                 &ship_context,
                 &path,
@@ -313,9 +347,10 @@ async fn main() -> Result<()> {
                 time_end,
                 query.as_deref(),
                 explain,
-            )
-            .await
-        }
+            ),
+            attributes = [utilities::recording::command_args.bind(&original_args)],
+            "pond cat"
+        ),
 
         // Write commands that use scoped transactions
         Commands::Copy {
@@ -398,7 +433,7 @@ async fn main() -> Result<()> {
     // CLI args ("/system/etc/measure/septic-prod push") don't tell
     // you which factory ran.
     if let Some((path, args)) = run_meta {
-        let factory = commands::run_summary::take_factory().unwrap_or_else(|| "-".to_string());
+        let factory = commands::run_summary::factory_name().unwrap_or("-");
         let elapsed = started.elapsed();
         let outcome = if result.is_ok() { "ok" } else { "err" };
         log::info!(

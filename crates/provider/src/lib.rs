@@ -20,6 +20,8 @@ mod format_registry;
 pub mod partial_aggregate_cache;
 mod provider_api;
 pub mod query_foundation_adapter;
+#[cfg(feature = "sprintr")]
+mod recording_io;
 pub mod series_append;
 pub mod size_tier;
 pub mod sources;
@@ -526,16 +528,18 @@ impl FileProvider for tinyfs::FS {
         url: &Url,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
-        open_pond_url_bounded(&self.root().await?, url, bounds).await
+        let root = self.root().await?;
+        let node = root.get_node_path(url.path()).await?;
+        open_pond_node_bounded(&root, &node, url, bounds).await
     }
 }
 
-async fn open_pond_url_bounded(
+async fn open_pond_node_bounded(
     root: &tinyfs::WD,
+    node: &tinyfs::NodePath,
     url: &Url,
     mut bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Pin<Box<dyn AsyncRead + Send>>> {
-    let node = root.get_node_path(url.path()).await?;
     if node.id().entry_type() == tinyfs::EntryType::FilePhysicalSeries
         && let Some(lo) = bounds.event_time_lo
         && let Some(rule) = contribution::ContributionRule::for_format_scheme(url.scheme())
@@ -555,7 +559,7 @@ async fn open_pond_url_bounded(
             bounds.event_time_lo = Some(oldest);
         }
     }
-    let reader = node.as_file().await?.async_reader_bounded(bounds).await?;
+    let reader = node.open_reader_bounded(bounds).await?;
     format::compression::decompress(reader, url.compression())
 }
 
@@ -572,9 +576,12 @@ pub async fn open_host_url(url: &Url) -> Result<Pin<Box<dyn AsyncRead + Send>>> 
     }
 
     let path = url.path();
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;
+    let file = utilities::pond_trace_await!(
+        tokio::fs::File::open(path),
+        attributes = [utilities::recording::file_path.bind(utilities::recording::detail(path))],
+        "open host file"
+    )
+    .map_err(|e| Error::InvalidUrl(format!("Failed to open host file '{}': {}", path, e)))?;
 
     let reader: Pin<Box<dyn AsyncRead + Send>> = Box::pin(file);
 

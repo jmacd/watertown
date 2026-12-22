@@ -16,29 +16,23 @@
 //! A process-global is acceptable because the pond binary is a
 //! one-shot CLI: each invocation runs exactly one subcommand.
 
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Instant;
 
-static FACTORY: Mutex<Option<String>> = Mutex::new(None);
+static FACTORY: OnceLock<String> = OnceLock::new();
 
 /// Record the factory name that this `pond run` invocation resolved.
 ///
 /// Idempotent: only the first call wins, so callers don't need to
 /// worry about overwriting on retry paths.
 pub fn record_factory(name: &str) {
-    let mut slot = FACTORY.lock().expect("run_summary FACTORY mutex poisoned");
-    if slot.is_none() {
-        *slot = Some(name.to_string());
-    }
+    _ = FACTORY.get_or_init(|| name.to_owned());
 }
 
-/// Take and return the recorded factory name, leaving `None` behind.
+/// The command summary and recording manifest use the same resolved factory.
 #[must_use]
-pub fn take_factory() -> Option<String> {
-    FACTORY
-        .lock()
-        .expect("run_summary FACTORY mutex poisoned")
-        .take()
+pub fn factory_name() -> Option<&'static str> {
+    FACTORY.get().map(String::as_str)
 }
 
 /// Non-overlapping wall times for one pond run. Unreached phases are omitted.
