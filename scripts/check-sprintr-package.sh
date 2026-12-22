@@ -19,6 +19,7 @@ recorded=$(pond maintain --dry-run)
 test "$baseline" = "$recorded"
 set -- "$spool"/*
 test "$#" = 1
+grep -q '"complete":true' "$1/manifest.json"
 grep -q '"command":"maintain"' "$1/manifest.json"
 grep -q '"command_outcome":"success"' "$1/manifest.json"
 for table in logs log_attrs resource_attrs scope_attrs; do
@@ -34,5 +35,11 @@ test "$#" = 2
 grep -q '"command_outcome":"error"' "$spool"/*/manifest.json
 POND_SPRINTR_DIR="$work/manual" POND_SPRINTR_WRITER=legible pond maintain --dry-run >/dev/null
 test -s "$work/manual/sprintr.jsonl"
+test ! -e "$work/manual/INCOMPLETE"
 set -- "$spool"/*
 test "$#" = 2
+
+# A broken recorder must not change a successful command's output or status.
+partial=$(POND_SPRINTR_DIR="$work/partial" POND_SPRINTR_STACK_DEPTH=invalid pond maintain --dry-run)
+test "$baseline" = "$partial"
+grep -q '"complete":false' "$work/partial/INCOMPLETE"

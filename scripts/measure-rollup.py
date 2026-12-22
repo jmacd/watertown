@@ -80,6 +80,8 @@ def legible_stats(root, depth):
 
 
 def recording_stats(root, mode, depth):
+    if (root / "INCOMPLETE").exists():
+        raise RuntimeError(f"{mode}: incomplete Sprintr recording")
     if len(list(root.glob("modules-*.json"))) != int(depth > 0):
         raise RuntimeError(f"{mode}: inconsistent module maps for depth {depth}")
     if mode == "legible":
