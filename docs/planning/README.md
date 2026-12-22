@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate proposals addressed alert evidence and [Selfmon maintenance costs](#revisiting-selfmon). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Later work addressed [Selfmon maintenance costs](#revisiting-selfmon) and [pressure alert delivery](#pressure-alert-delivery). |
 
 ## Reading the dates and outcomes
 
@@ -192,6 +192,14 @@ November's work made it cheaper to find series that needed packing. December's m
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Partial |
+
+## Pressure alert delivery
+
+After a Watershop outage, the [five-minute proposal](0108-five-minute-water-monitoring/README.md) gained a new question: which readings can reach the operator while Watershop is offline? The investigation starts with a pressure sparkline and a stable alert link, then compares delivery paths before choosing a schedule.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0110 | 2026-12-22 | [Pressure alert delivery](0110-pressure-alert-delivery/README.md) | Proposed |
 
 ## Current references
 

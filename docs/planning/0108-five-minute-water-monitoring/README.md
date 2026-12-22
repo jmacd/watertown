@@ -8,6 +8,8 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 **At handoff:** [`d00c1aff`][d00c1aff] added the plan. The next merge, [`ad2a76ae`][ad2a76ae], changed dependencies and chart assets. [Watershop still scheduled water ingestion hourly](https://github.com/jmacd/caspar.water/blob/5b9bedd/terraform/station/watershop/watershop.tf#L51-L68). Neither the new cadence nor the evidence view was implemented. The [December cleanup](../0107-cleanup-dec-2026/README.md) tracked the separate problem of delivering the latest reports to the public site.
 
+**2026-12-22 — revised starting point.** [0110 Pressure alert delivery](../0110-pressure-alert-delivery/README.md) keeps the 10:05 alarm and 10:10 recovery example. Prove the sparkline and alert link, then compare where to evaluate pressure during an outage before changing the writer schedule.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
