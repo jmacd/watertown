@@ -97,6 +97,9 @@ jobs:
       - name: Check recorded partition stream lifecycle
         run: cargo test --locked -p utilities --features sprintr recording_plan::tests
 
+      - name: Check automatic recording admission
+        run: cargo test --locked -p cmd --features sprintr --bin pond recording::spool::tests
+
       - name: Validate typed documentation and build same-revision renderer
         run: |
           cargo test --locked -p cmd --features documentation --lib documentation::tests
@@ -284,6 +287,9 @@ jobs:
             echo "::error::Expected '${EXPECTED}', got '${ACTUAL}'" >&2
             exit 1
           fi
+          podman run --rm --entrypoint /bin/sh \
+            -v "$PWD/scripts/check-sprintr-package.sh:/check-sprintr.sh:ro" \
+            "$IMAGE" /check-sprintr.sh
 
       - name: Push container image
         id: push
@@ -461,7 +467,9 @@ jobs:
           # Bake the same version into the packaged binary so `pond --version`
           # matches the deb version.
           WATERTOWN_VERSION: ${{ needs.version.outputs.version }}
-        run: cargo deb -p cmd --deb-version "${{ needs.version.outputs.version }}"
+        run: |
+          cargo build --locked --release -p cmd --bin pond --features sprintr
+          cargo deb -p cmd --no-build --deb-version "${{ needs.version.outputs.version }}"
 
       - name: Verify binary glibc requirement is bookworm-compatible
         run: |
@@ -493,6 +501,7 @@ jobs:
           EXPECTED="pond ${{ needs.version.outputs.version }}"
           podman run --rm \
             -v "$PWD/target/debian:/debs:ro" \
+            -v "$PWD/scripts/check-sprintr-package.sh:/check-sprintr.sh:ro" \
             -e "DEB=/debs/${DEB}" \
             -e "EXPECTED=${EXPECTED}" \
             debian:bookworm-slim \
@@ -505,6 +514,7 @@ jobs:
                 echo "Expected ${EXPECTED}, got ${ACTUAL}" >&2
                 exit 1
               fi
+              sh /check-sprintr.sh
             '
 
       - name: Extract metadata
