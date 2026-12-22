@@ -1,6 +1,7 @@
 # Pressure alerts: what can the recipient see?
 
-**Proposal, 2026-12-22 UTC.** Start with one pressure tile on
+**2026-12-22 UTC — extension to [0108](five-minute-water-monitoring-plan.md).**
+Start with one pressure tile on
 [Monitoring](https://casparwater.us/monitoring.html). When an SMS arrives,
 its link should already explain the alarm, even if pressure has recovered
 and the historical site hasn't been rebuilt. Prove this with a simulated
