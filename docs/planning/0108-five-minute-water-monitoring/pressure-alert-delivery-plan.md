@@ -1,5 +1,26 @@
 # Pressure alerts: what can the recipient see?
 
+## Handoff: resume after the Watertown monitoring PR merges
+
+**2026-12-22 UTC.** Stop this PR at the [status evidence and Sitegen
+renderer](README.md#first-implementation). The eight checks now have a
+shared display path. The fixture's saved JSON files simulate successive
+publications; they are not an alert archive or an SMS delivery mechanism.
+
+After merge, wait for the Sitegen release to reach each site builder before
+switching its pages to `{{ monitor_status src="/pond-status/water/status.json" /}}`
+and the equivalent septic and Noyo reports. Start with Caspar staging.
+Keep the deployment-specific `run.json` display in Caspar. Verify all eight
+tiles against the served reports, including pressure aging out between
+ingests. Retire the duplicate browser code only when both pages have moved.
+
+Keep SSH delivery, hourly ingestion and three-hour site builds unchanged
+for that migration. Resume the 10:05 example below with durable evidence
+and a simulated notification as a separate step. The choice of transport,
+five-minute writer trial and real SMS remain open.
+
+## Original proposal
+
 **2026-12-22 UTC — extension to [0108](five-minute-water-monitoring-plan.md).**
 Start with one pressure tile on
 [Monitoring](https://casparwater.us/monitoring.html). When an SMS arrives,

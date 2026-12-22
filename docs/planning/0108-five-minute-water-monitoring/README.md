@@ -1,6 +1,6 @@
 # 0108 - Five-minute water monitoring
 
-**Proposed** · First record: 2026-12-15 (UTC)
+**Partial** · First record: 2026-12-15 (UTC)
 
 An operator opening a pressure alert after the pressure recovers needs to see both the drop and the recovery. A report that only shows the latest state loses the evidence for the original alarm.
 
@@ -10,7 +10,13 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 **2026-12-22 — [Pressure alert delivery](pressure-alert-delivery-plan.md).** For the first release, assume Watershop can remain the single point of failure for fresh readings. During an outage, show the last observation time and the gap, preserve existing alert evidence and catch up on restart. Defer an independent gateway feed unless live pressure detection during outages becomes a requirement.
 
-Start with the original 10:05 alarm and 10:10 recovery example. Prove that a pressure sparkline and a simulated SMS link still explain the alarm at 10:12. Then compare SSH delivery with evaluation beside Caddy using the same readings before choosing a schedule. The delivery path and alert policy remain open.
+## First implementation
+
+**2026-12-22 UTC, development branch.** [Status evidence](https://github.com/jmacd/watertown/commit/1a4d59817e64b905f76fdf3de2ed09f2dc591337) explains each decision. [One-hour pressure history](https://github.com/jmacd/watertown/commit/c4482799fc178e0fb01e014b7af7045d42e724f1) supplies display points without changing the five-minute mean. The [Sitegen shortcode](https://github.com/jmacd/watertown/commit/24167b79601aa9775414b9e420451989a795ccb9) renders these reports and older version 4 summaries.
+
+[Experiment 216](../../../testsuite/tests/216-monitor-status-site.sh) builds the page once and generates the reports from synthetic observations. Its [browser companion](../../../testsuite/browser/tests/216-browser-monitor-status.mjs) checks all eight tiles and replaces the pressure report without reloading the page.
+
+**Pause here.** [Resume after the Watertown PR merges](pressure-alert-delivery-plan.md#handoff-resume-after-the-watertown-monitoring-pr-merges) with the Caspar staging migration. Live adoption, retained alarm evidence, notifications and the ingestion cadence are separate follow-ups.
 
 ## Original documents
 
