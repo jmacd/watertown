@@ -195,6 +195,8 @@ November's work made it cheaper to find series that needed packing. December's m
 
 ## Semantic instrumentation
 
+**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-22 UTC.** [Sprintr merged](https://github.com/jmacd/sprintr/pull/4). The [Watertown producer](https://github.com/jmacd/watertown/pull/245) passed local Parquet readback and recorder failure checks. Next, verify the published artifacts and compare two supervised reads on `water-staging` before enabling scheduled capture.
+
 Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, explicit [identity scopes](0110-semantic-instrumentation/semantic-instrumentation-plan.md#which-bank-issued-the-account-number), first-use definitions and explicit sharing.
 
 Watertown would start with statements. The [compiled entity model](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-the-entity-model-with-the-callsites) would support an interactive map and optional change controls for monitored events. [Context-specific sampling](0110-semantic-instrumentation/semantic-instrumentation-plan.md#choose-detail-in-context) would let operators follow selected work and defer retention decisions until an operation finishes.

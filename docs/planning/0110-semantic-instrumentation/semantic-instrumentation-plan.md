@@ -1,5 +1,8 @@
 # What does it cost to explain a Watertown run?
 
+See [Progress and next steps](README.md#progress-and-next-steps) for the
+producer, release artifacts, first Watershop comparison and Selfmon access.
+
 **Proposal · 2026-12-20 (UTC).** Record enough of an operation's inputs,
 decisions and effects that an agent can find a behavior problem, explain it
 and point a person to the evidence. The application should still do the same

@@ -2,9 +2,62 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-**Watershop (2026-12-22 UTC).** The [release builds and automatic recorder](#watershop-recording-and-access)
-are on the development branch. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89)
-is separate. Selfmon ingestion and MinIO-only publication remain proposed.
+**Next: verify the published image.** At handoff (2026-12-22 UTC),
+[jmacd/sprintr#4](https://github.com/jmacd/sprintr/pull/4) had merged and
+[jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) was open.
+Installing the new image alone leaves capture off.
+
+## Progress and next steps
+
+Check off each step with its UTC date and evidence. Keep recordings private.
+The [Watershop plan](semantic-instrumentation-plan.md#watershop-and-selfmon)
+has the procedure and rollout limits.
+
+- [x] **Producer on the Watertown branch (2026-12-22).** Watertown
+  [pins the merged SDK](https://github.com/jmacd/watertown/commit/ca8a344de88942ad2082cf7421d5b923b64d7580)
+  at `3b85886f` with the DFE ID fix at `d9fd366f`. Both [recording forms](#two-recording-forms)
+  work. The [image and Debian builds](#watershop-recording-and-access)
+  enable Sprintr and include package checks.
+- [x] **Local readback and failure isolation (2026-12-22).** At [`30bdf297`](https://github.com/jmacd/watertown/commit/30bdf297e8d115b38c40ca475283729e5c08fd9a),
+  a CSV query yielded 39 joined OTAP events across four Parquet files.
+  Invalid setup and a forced exporter write failure left stdout and exit
+  status unchanged and produced `INCOMPLETE`. [Regression cases](#recording-failures)
+  also cover SQL errors and a publication conflict after a successful mutation.
+- [ ] **Release.** Record the Watertown merge SHA and link the
+  [build and publication run](https://github.com/jmacd/watertown/actions/workflows/rust-ci.yml)
+  for the image and Debian package.
+- [ ] **Watershop verification.** Record the actual image digest and
+  installed Debian version separately; the two update on different schedules.
+  Compare the same synthetic CSV query with capture off and on. Require
+  identical stdout and exit status and inspect the recorded fields.
+- [ ] **First investigation.** [Read the same `water-staging` rollup twice](semantic-instrumentation-plan.md#2-prove-capture-and-access-on-one-host)
+  (`series:///reduced/well-depth/data/res=1m.series`) with unchanged inputs,
+  a fresh private `POND_SPRINTR_DIR` per `pond cat` and stacks off. Open
+  both locally in `sprintr-serve`. Record the two execution IDs, which
+  ranges repeated and which versions, cache lookups and operators explain
+  them. Note missing evidence. This step needs neither Selfmon nor a remote.
+- [ ] **Automatic staging capture** ([jmacd/caspar.water#89](https://github.com/jmacd/caspar.water/issues/89)).
+  Review redaction and disk limits, then provision and mount only
+  `/var/log/watertown-sprintr/water-staging` (`0700`). Leave
+  `POND_SPRINTR_DIR` unset. Verify distinct `run` and `maintain` manifests
+  survive container exit, and check an unselected instance stays quiet.
+  Production requires separate approval.
+- [ ] **Selfmon ingestion.** [Validate and ingest](semantic-instrumentation-plan.md#4-ingest-complete-recordings-into-selfmon)
+  a complete bundle, index row and receipt together. Prove a duplicate
+  is a no-op and incomplete evidence stays out of the index.
+- [ ] **MinIO publication.** Resolve [safe pruning after push](https://github.com/jmacd/watertown/issues/247)
+  on a disposable copy before attaching `s3://watershop-selfmon` as
+  Selfmon's only remote. Verify outage recovery and the published receipt.
+  No Azure mirror.
+- [ ] **Private retrieval.** [Import the published pond](semantic-instrumentation-plan.md#6-browse-the-published-pond),
+  select executions by ID and reproduce the comparison with the original
+  spool unavailable. Verify the exported files against their manifests.
+
+[Performance qualification](semantic-instrumentation-plan.md#proposed-acceptance-criteria),
+DFE adoption, sampling and [independent diagnosis](semantic-instrumentation-plan.md#a-diagnostic-contract-for-agents-and-people)
+remain open separately.
+
+## Results so far
 
 Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
 threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
