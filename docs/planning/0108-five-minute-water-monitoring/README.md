@@ -8,7 +8,7 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 **At handoff:** [`d00c1aff`][d00c1aff] added the plan. The next merge, [`ad2a76ae`][ad2a76ae], changed dependencies and chart assets. [Watershop still scheduled water ingestion hourly](https://github.com/jmacd/caspar.water/blob/5b9bedd/terraform/station/watershop/watershop.tf#L51-L68). Neither the new cadence nor the evidence view was implemented. The [December cleanup](../0107-cleanup-dec-2026/README.md) tracked the separate problem of delivering the latest reports to the public site.
 
-**2026-12-22 — [Pressure alert delivery](pressure-alert-delivery-plan.md).** The December 20-21 outage raised a question for the five-minute plan: can we detect a pressure loss while Watershop is offline? A cloud replica can detect a stalled feed but needs an independent source to see new readings during that stall.
+**2026-12-22 — [Pressure alert delivery](pressure-alert-delivery-plan.md).** For the first release, assume Watershop can remain the single point of failure for fresh readings. During an outage, show the last observation time and the gap, preserve existing alert evidence and catch up on restart. Defer an independent gateway feed unless live pressure detection during outages becomes a requirement.
 
 Start with the original 10:05 alarm and 10:10 recovery example. Prove that a pressure sparkline and a simulated SMS link still explain the alarm at 10:12. Then compare SSH delivery with evaluation beside Caddy using the same readings before choosing a schedule. The delivery path and alert policy remain open.
 

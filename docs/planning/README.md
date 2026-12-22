@@ -180,7 +180,7 @@ The OTLP retrospective and debt ledger describe one investigation, its repairs a
 
 The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
 
-After a Watershop outage, the [pressure alert extension to 0108](0108-five-minute-water-monitoring/pressure-alert-delivery-plan.md) starts with a sparkline and a stable alert link, then compares delivery paths before choosing a schedule.
+The [pressure alert extension to 0108](0108-five-minute-water-monitoring/pressure-alert-delivery-plan.md) starts with a sparkline and a stable alert link. Both delivery paths under consideration rely on Watershop for fresh readings, so the page must show gaps during an outage.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

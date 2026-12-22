@@ -29,9 +29,13 @@ These are three separate delays:
 
 During the roughly 24-hour Watershop outage, the independent NFS archive
 had a 25-minute pressure gap and then resumed its usual 30-second samples.
-Decide whether the service must **report loss of visibility** or also
-**detect pressure events while Watershop is down**. Only a path that
-bypasses Watershop can meet the second requirement.
+
+**First-release assumption:** Watershop may remain a single point of
+failure for fresh pressure data. While it is down, the site must show
+the last observation it received and keep published alert links readable.
+New pressure events may go undetected until catch-up. Revisit a direct
+[gateway feed][gateway] only if real-time detection during a Watershop
+outage becomes necessary.
 
 ## First deliverable: a tile and a link with the site builder stopped
 
@@ -82,15 +86,18 @@ with old samples separately.
 Start with two isolated replays: the existing SSH path as a control and
 an Azure import on the Caddy host as the first alternative. Give both the
 same observations, arrival delays and evaluation times. Changing the writer
-cadence in only one arm would confound transport with ingestion. Investigate
-the other paths only if cost or outage requirements rule out the simpler ones.
+cadence in only one arm would confound transport with ingestion. Both
+paths rely on Watershop for new observations. Moving evaluation beside
+Caddy would remove the SSH status transfer, not that dependency.
 
 | Path | What to prove | Watershop unavailable |
 |---|---|---|
 | Watershop evaluates, transfers results over SSH | Compare the current latest-file sync with immediate publication plus retry of retained events. Measure delay and missed transitions, not just transfer success. | Cloud can age the last report. |
 | Water pond publishes to Azure; a consumer beside Caddy pulls and evaluates | Measure an initial full water import, then incremental pulls. Publish JSON locally outside the site build tree. No status copy over SSH. | Cloud can report replication lag; new readings wait for Watershop. |
-| Watershop publishes a small monitoring pond | If full replication costs too much, measure the same protocol with only the timestamped inputs needed for the checks. Include the cost and failure modes of producing that subset. | Same dependency as the full pond. |
-| Gateway supplies observations directly to the cloud | Replay the outage with Watershop disconnected. Compare the [secondary InfluxDB feed][gateway] with the archive for delay, omissions, duplicates and replay before considering a new feed. | Can detect new pressure events only while the gateway and its uplink deliver samples. |
+
+If the full import costs too much, try the same protocol with a smaller
+monitoring pond published by Watershop. Include the cost and failure modes
+of producing that subset.
 
 For the cloud trial, use a dedicated consumer with read-only access to
 the producer's publication. Prefer a [read-only import][import] and
@@ -111,6 +118,13 @@ outcome. A successful pull cannot prove that a scheduled ingest ran.
 Account separately for how those outcomes reach the operator page.
 
 ## Prove recovery before sending messages
+
+In the outage replay, pause the Watershop writer while the simulated
+archive keeps receiving readings. Even without a new report, the page
+must mark pressure unknown once the last sample leaves the five-minute
+window. Keep any open alarm and its evidence visible.
+On restart, ingest the backlog and distinguish delayed observations from
+gaps in the archive itself. Only fresh readings can establish current health.
 
 1. **Catch up across both transitions.** Delay the consumer until 10:12.
    [Incremental pull][pull] can combine changes. Evaluating only the newest
