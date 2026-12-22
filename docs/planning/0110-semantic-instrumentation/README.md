@@ -5,9 +5,10 @@
 **Watershop proposal (2026-12-22 UTC).** [Record and retrieve a pair of
 staging runs](semantic-instrumentation-plan.md#watershop-and-selfmon)
 before extending instrumentation. Both the image and Debian package still
-need a recording-capable build. The proposed private spool holds complete
-recordings; Selfmon indexes them and operators fetch selected runs for
-Sprintr. MinIO is an optional archive. No collection is deployed by this plan.
+need a recording-capable build. Selfmon would ingest complete recordings
+and their index, then publish its pond to Watershop MinIO only. Operators
+would pull the pond and open selected runs in Sprintr. No Azure replication
+or separate recording archive is planned. This remains a proposal.
 
 Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
 threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
@@ -470,17 +471,22 @@ diagnose application work. Record application budgets before qualification.
 
 ### Watershop recording and access
 
-The [2026-12-22 proposal](semantic-instrumentation-plan.md#watershop-and-selfmon)
-builds on [native package updates](../0087-selfmon-deb/README.md) and
-[Selfmon's existing workload](../0088-selfmon/README.md). It refines the
-[earlier ingestion proposal](https://github.com/jmacd/watertown/blob/a2444da9dcf3f632d59470c09c80fd4eca36abea/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon):
-commit an execution index entry and receipt in Selfmon while keeping the
-original Parquet recording intact outside the pond. This avoids putting
-every recorded event through Selfmon's own maintenance and publication.
+**Revised 2026-12-22 UTC.** The [Watershop proposal](semantic-instrumentation-plan.md#watershop-and-selfmon)
+builds on [native package updates](../0087-selfmon-deb/README.md),
+[Selfmon's existing workload](../0088-selfmon/README.md) and
+[incremental publication](../0100-low-cost-publication/README.md).
+The [index-only proposal](https://github.com/jmacd/watertown/blob/07b9f50cdc7ed77b6cf5a8439fe41dbd4cb0ea33/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon)
+treated replication as avoidable overhead. The operator chose to exercise
+the full path now that recordings have a remote consumer. Selfmon would
+commit the original files, manifest, index and receipt together and push
+to `s3://watershop-selfmon` only. The planned reader imports the published
+pond and exports selected runs for Sprintr.
 
 The first milestone is to compare two supervised reads of the same
-`water-staging` rollup using the existing local viewer. Scheduled collection,
-the private execution portal and optional archive remain proposed. Producer
+`water-staging` rollup using the existing local viewer. Before attaching
+MinIO, reconcile control pruning's legacy sequence watermark with native-v2
+publication acknowledgements. Scheduled collection, the private execution
+portal and the Selfmon backup remain proposed. Producer
 qualification, adoption in the DFE and independent agent evaluation also
 remain open. No rollout is authorized by this proposal.
 

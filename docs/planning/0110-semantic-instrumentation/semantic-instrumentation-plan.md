@@ -584,19 +584,21 @@ Get one real recording off Watershop and open it before adding more
 instrumentation. Then make the same operation discoverable from Selfmon.
 
 ```text
-one selected pond invocation (Podman or /usr/bin/pond)
-  -> private, closed recording under /var/log on Watershop
-  -> Selfmon execution index -> choose one run or a pair
-  -> fetch and verify selected directories -> local sprintr-serve
-                         ^
-            optional private MinIO archive
+selected pond invocation (Podman or /usr/bin/pond)
+  -> private spool under /var/log on Watershop
+  -> Selfmon pond: recording files + execution index + receipt
+  -> pond push origin -> Watershop MinIO (s3://watershop-selfmon)
+  -> private reader pond -> export selected runs -> local sprintr-serve
 ```
 
-**Keep the recording as the unit of storage.** Selfmon needs one index
-entry per execution to answer "what ran?", not a second copy of every
-event. Sprintr already answers "what happened inside it?" from the four
-OTAP tables. Start with local retrieval; the archive and portal can follow
-independently. Everything below is proposed unless identified as existing.
+**Use Selfmon as the producer.** Its original local-only arrangement
+avoided the cost of replicating a stress workload. Execution recordings
+give the workload a real consumer. Exercise normal pond ingestion,
+maintenance, incremental publication and retrieval end to end. Selfmon
+stores the original files and indexes one row per execution. Sprintr
+opens the selected records. **MinIO is Selfmon's only destination.** No
+Azure push, mirror or fallback, and no separate Sprintr uploader or bucket.
+Everything below is proposed unless identified as existing.
 
 #### 1. Ship a capable binary, leave capture off
 
@@ -698,7 +700,7 @@ against the active invocation and journal, expose the gap and quarantine
 partial data. Readers consume only validated, complete bundles. Never
 infer completion from a directory appearing, a quiet period or four files.
 
-#### 4. Let Selfmon find the evidence
+#### 4. Ingest complete recordings into Selfmon
 
 Add a separately accounted, unrecorded collector step to the [native
 tick][selfmon]. Limit work per tick by time and bytes. Read the ready
@@ -708,13 +710,70 @@ tables. Validate paths, inventory, checksums, GUID and the [cross-table
 joins](#verify-the-data-at-each-boundary) before indexing it. Preserve
 partition-local IDs and the original bytes.
 
-Commit the index row and receipt together in Selfmon. Key by producer and
-execution GUID, with the manifest digest for replay detection. Identical
-retries are no-ops; conflicting content is an alarm. Move acknowledged
-bundles to retained storage only after the receipt commits. Recover an
-interrupted move from the receipt. Use stable IDs, not absolute spool
-paths, in the index. Distinguish incomplete attempts by attempt ID even
-when there is no execution GUID.
+Commit the manifest, recording, index row and receipt in one Selfmon
+transaction. Store the original files as opaque data under a logical path
+such as `/logs/sprintr/<producer>/<guid>/`, preserving `capture/` and its
+partition directories. Keep the searchable fields in a separate execution
+series. The receipt identifies the producer, execution GUID and manifest
+digest. Identical retries are no-ops; conflicting content is an alarm.
+Distinguish incomplete attempts by attempt ID even without a GUID.
+
+A local receipt means **ingested**. A published Selfmon snapshot containing
+that receipt and its files means **available remotely**. If publication
+fails after commit, reconcile the local receipt and retry `pond push origin`,
+not the recorded command or its ingestion. Keep the spool copy until
+publication is verified and the recovery window has elapsed.
+
+#### 5. Publish Selfmon to Watershop MinIO only
+
+[Watershop already provisions the bucket and environment][selfmon-remote].
+Use the [MinIO producer attachment][minio-producer] pattern on the native
+Selfmon pond: one push-mode `origin` at `s3://watershop-selfmon`, with
+Selfmon-specific operation and byte budgets. Check the resolved destination
+and the full attachment list. Leave the other ponds' Azure policies alone.
+Keep captures outside the originating ponds so a production pond's own
+backup cannot carry them to Azure.
+
+This is a **whole-pond backup**. Review access to the journal, metrics
+and other existing Selfmon data as well as the new recordings. Restrict
+the bucket to the producer and authorized readers. Protect transport
+and keep credentials out of the browser. Guard the [existing reset
+path][selfmon-reset], which can empty this bucket. Do not reset or
+reinitialize the live pond to enable publication.
+
+**Resolve pruning before attachment.** Both [post-commit push](../../../crates/steward/src/guard/post_commit/remotes.rs)
+and [explicit push](../../../crates/cmd/src/commands/push.rs) persist a
+[native-v2 acknowledgement](../../../crates/steward/src/publication_ack.rs)
+of the snapshot tip and manifest. The [prune calculation](../../../crates/cmd/src/commands/control.rs#L843-L927)
+still requires `last_pushed_seq:<url>`. A fresh v2 push does not supply
+that key. `--allow-no-remote` only applies when there are no push remotes.
+With a missing watermark, [maintenance](../../../crates/cmd/src/commands/maintain.rs#L87-L126)
+returns before packing, checkpoint and vacuum. Establish a safe local
+transaction horizon from confirmed publication before enabling the remote.
+Never treat the remote generation as a local transaction sequence.
+
+Qualify the change on a disposable copy with retained history and a
+private test destination. Exercise initial publication, normal commits,
+compaction, pruning, vacuum, a MinIO outage and catch-up. Require safe
+pruning after successful publication, preservation of unreplicated work
+when behind, and recovery without a stuck writer or missing payload.
+Verify the published tip with `pond verify --exact origin` while quiescent.
+Then attach the verified live destination and retire the runner's
+`--allow-no-remote` exception. Measure the first full snapshot separately
+from steady-state post-commit pushes, including the cost of publishing
+all the existing feeds. Keep the initial seed within an approved budget.
+
+#### 6. Browse the published pond
+
+Use the existing [read-only cross-pond import](../../manual/guides/operations.md#backup-versus-import)
+in a private reader pond. Attach the MinIO source at `/imports/selfmon`
+and refresh with `pond pull selfmon`. The initial import materializes a
+snapshot; subsequent pulls track new publications. MinIO holds Watertown's
+content-addressed representation. Resolve the logical paths through the
+pond rather than guessing object keys or handing a bucket URL to Sprintr.
+Export the selected directories, verify the files against the manifest
+and use the same local viewer as in step 2. Prove this works with the
+original spool unavailable.
 
 The first portal is an **Executions** list: filter by instance, tick,
 step, time, outcome and build; show duration, records, bytes, capture
@@ -731,47 +790,32 @@ raw Parquet, private indexes, symbols, object keys and credentials out of
 the generated site. The existing [run report][run-report] describes a
 service outcome, not every process it launched.
 
-#### 5. Add MinIO only when remote retrieval is useful
-
-[Selfmon deliberately has no push remote][selfmon-remote]. Its provisioned
-bucket is unused and subject to reset. Keep its pruning and backup policy
-unchanged. If needed, provision a separate private staging diagnostics
-bucket, for example `watershop-sprintr-0001`. Give only the uploader write
-access and the fetch service read access. Keep credentials out of producers
-and browsers. Require protected transport and a separate decision before
-any production data leaves its spool.
-
-Upload immutable files under a producer/execution prefix, verify their
-checksums, then publish the manifest last. Record archive availability
-after verification; retry uploads independently of command execution.
-Fetch by manifest into a temporary local directory, verify it and rename
-before opening. This reuses the current directory reader. Direct remote
-queries can wait until transfer cost justifies them. MinIO on the same
-host gives another access path, not independent disaster recovery.
-
 #### Operating limits and rollout gates
 
 Before unattended capture, agree on a per-instance disk and inode budget,
 free-space reserve, retention window, maximum backlog age and allowable
 tick delay. Measure bytes and files per execution times actual executions
-per day, including peaks and upload outages. Enforce a separate spool
+per day, including peaks and MinIO outages. Enforce a separate spool
 quota. At the reserve, suspend **new** capture for that instance, alert
 independently and keep normal work running. The debugging writer blocks
-under pressure; it does not sample a running capture. Retire whole
-acknowledged recordings after the recovery window and any required archive
-receipt. Report gaps, stale attempts, upload failures and oldest pending age.
+under pressure; it does not sample a running capture. Expire recordings
+as whole units through pond retention, never by deleting individual MinIO
+objects. Report gaps, stale attempts, publication lag and oldest pending age.
 
 After the read-only pair, try one `water-staging` `run /etc/ingest` per
 selected tick. Then capture one existing native [materialize-perf][perf-step]
-invocation under explicit opt-in. Exclude collection, upload and browsing
+invocation under explicit opt-in. Exclude collection, publication and browsing
 from capture. Keep Selfmon's pre-tick maintenance, full-history journal
 count, feed transactions, retention and cadence intact. Compare five warm
 ticks and then matched 24-hour windows using the [independent counters][counters].
-Measure CPU, RSS, I/O, backlog and missed ticks separately from catch-up.
-Verify that increasing retained history does not reread old payloads.
+Measure CPU, RSS, I/O, backlog, write-lock time, MinIO requests and bytes,
+and missed ticks separately from catch-up. Hold the new input fixed and
+verify that increasing retained history does not reread old payloads.
+Compare the existing workload, MinIO replication alone and replication
+with recording ingestion enabled.
 
 Exercise a failed command, kill during capture, full spool, duplicate
-receipt, late arrival, interrupted upload, denied access and expiry. Stop
+receipt, late arrival, interrupted push, denied access and expiry. Stop
 new capture on excessive overhead, privacy failure or incorrect attribution.
 Keep monitoring and ordinary commands running, preserve pending evidence
 and reconcile it without resetting a pond. Widen coverage only when a real
@@ -889,5 +933,7 @@ criteria.
 [caddy]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/Caddyfile#L1-L29
 [run-report]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/record-run.py
 [selfmon-remote]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L118-L138
+[minio-producer]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/remotes/producer.yaml
+[selfmon-reset]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L613-L643
 [perf-step]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run-selfmon.sh#L410
 [counters]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/README.operations.md#selfmon-io-diagnostics
