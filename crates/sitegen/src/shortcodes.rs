@@ -513,6 +513,24 @@ pub fn register_shortcodes(ctx: Arc<ShortcodeContext>) -> Shortcodes {
         });
     }
 
+    shortcodes.register_fallible("monitor_status", |args| {
+        let src = args.get_str("src").unwrap_or("");
+        if !src.starts_with('/')
+            || src.starts_with("//")
+            || src.contains('\\')
+            || src.chars().any(char::is_control)
+        {
+            return Err("monitor_status requires a same-origin src starting with one '/'".into());
+        }
+        let title = args.get_str("title").unwrap_or("Monitoring");
+        Ok(maud::html! {
+            div class="monitor-status" data-status-url=(src) data-title=(title) {
+                p { (title) ": loading status..." }
+            }
+        }
+        .into_string())
+    });
+
     // {{ pond_status_grid /}} -- render the per-pond systemctl-style
     // status cards baked at sitegen time from journal data.  See
     // `render_pond_status_grid` for HTML structure; the data source is
@@ -1678,6 +1696,23 @@ mod tests {
         use crate::markdown::preprocess_shortcodes;
         let result = preprocess_shortcodes("{{ cap0 /}}", &shortcodes, None);
         assert_eq!(result.unwrap(), "Temperature");
+    }
+
+    #[test]
+    fn monitor_status_preserves_origin_paths_and_escapes_attributes() {
+        let sc = register_shortcodes(Arc::new(ShortcodeContext {
+            base_url: "/subsite/".into(),
+            ..Default::default()
+        }));
+        let expand = |s: &str| crate::markdown::preprocess_shortcodes(s, &sc, None);
+        let html =
+            expand(r#"{{ monitor_status src="/reports/status.json" title="A & B" /}}"#).unwrap();
+        assert!(html.contains(r#"class="monitor-status" data-status-url="/reports/status.json""#));
+        assert!(html.contains("A &amp; B"));
+        for src in ["", "https://other/site", "//other/site", "/\\other/site"] {
+            let input = format!(r#"{{{{ monitor_status src="{src}" /}}}}"#);
+            assert!(expand(&input).is_err(), "{src}");
+        }
     }
 
     #[test]

@@ -2081,6 +2081,8 @@ fn write_shared_assets(output_dir: &Path, lean: bool) -> Result<(), tinyfs::Erro
     static OVERLAY_JS: &str = include_str!("../../assets/overlay.js");
     static LOG_VIEWER_JS: &str = include_str!("../../assets/log-viewer.js");
     static RELATIVE_TIME_JS: &str = include_str!("../../assets/relative-time.js");
+    static MONITOR_JS: &str = include_str!("../../assets/monitor-status.js");
+    static MONITOR_CSS: &str = include_str!("../../assets/monitor-status.css");
 
     let mut required = std::collections::BTreeSet::new();
     if lean {
@@ -2103,6 +2105,9 @@ fn write_shared_assets(output_dir: &Path, lean: bool) -> Result<(), tinyfs::Erro
                 }
             }
         }
+    }
+    if required.contains("monitor-status.js") {
+        required.insert("monitor-status.css".into());
     }
     let vega = !lean
         || ["chart.js", "overlay.js", "explore.js", "stacked-area.js"]
@@ -2132,6 +2137,8 @@ fn write_shared_assets(output_dir: &Path, lean: bool) -> Result<(), tinyfs::Erro
         ("overlay.js", OVERLAY_JS),
         ("log-viewer.js", LOG_VIEWER_JS),
         ("relative-time.js", RELATIVE_TIME_JS),
+        ("monitor-status.js", MONITOR_JS),
+        ("monitor-status.css", MONITOR_CSS),
     ] {
         if lean
             && name != "style.css"
@@ -2926,6 +2933,8 @@ mod tests {
         assert!(output.path().join("relative-time.js").is_file());
         for unused in [
             "chart.js",
+            "monitor-status.js",
+            "monitor-status.css",
             "stacked-area.js",
             "duckdb-shared.js",
             "vega-shared.js",
@@ -2936,6 +2945,15 @@ mod tests {
         ] {
             assert!(!output.path().join(unused).exists(), "{unused}");
         }
+        std::fs::write(
+            output.path().join("monitor.html"),
+            r#"<script type="module" src="/watertown/monitor-status.js"></script>"#,
+        )
+        .unwrap();
+        super::write_shared_assets(output.path(), true).unwrap();
+        assert!(output.path().join("monitor-status.js").is_file());
+        assert!(output.path().join("monitor-status.css").is_file());
+        assert!(!output.path().join("vendor").exists());
     }
 
     use super::*;
