@@ -215,6 +215,8 @@ With [independent producers](0110-semantic-instrumentation/README.md#independent
 
 The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressure) exposed rejections even with a running consumer. [Debug recordings](0110-semantic-instrumentation/README.md#blocking-debug-recordings) now wait for row and payload capacity. All six local pressure cases drained every event. Sampling and nonblocking drops remain separate future work.
 
+The proposed [Watershop recording and access plan](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) starts with two staging reads and a local comparison. Podman and native commands would write private recordings under `/var/log`. Selfmon would index each execution for operator access, with a separate MinIO archive optional. Both release builds still need Sprintr enabled before collection.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |

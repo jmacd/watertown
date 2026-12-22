@@ -2,6 +2,13 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
+**Watershop proposal (2026-12-22 UTC).** [Record and retrieve a pair of
+staging runs](semantic-instrumentation-plan.md#watershop-and-selfmon)
+before extending instrumentation. Both the image and Debian package still
+need a recording-capable build. The proposed private spool holds complete
+recordings; Selfmon indexes them and operators fetch selected runs for
+Sprintr. MinIO is an optional archive. No collection is deployed by this plan.
+
 Recording remains opt-in. When requested, `pond` now offers [two forms](#two-recording-forms):
 threaded OTAP Parquet by default and legible Sprintr JSON Lines for replay
 or embedding in another log. With ten caller frames the 2,749-event append
@@ -460,9 +467,22 @@ continues to append complete JSON lines directly.
 **Deferred:** consistent threshold sampling and nonblocking drops on
 overload are a separate policy. First use the complete recordings to
 diagnose application work. Record application budgets before qualification.
-Producer qualification, adoption in the DFE, Watershop collection, Selfmon
-ingestion and independent agent evaluation all remain open. No rollout is
-authorized by this proposal.
+
+### Watershop recording and access
+
+The [2026-12-22 proposal](semantic-instrumentation-plan.md#watershop-and-selfmon)
+builds on [native package updates](../0087-selfmon-deb/README.md) and
+[Selfmon's existing workload](../0088-selfmon/README.md). It refines the
+[earlier ingestion proposal](https://github.com/jmacd/watertown/blob/a2444da9dcf3f632d59470c09c80fd4eca36abea/docs/planning/0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon):
+commit an execution index entry and receipt in Selfmon while keeping the
+original Parquet recording intact outside the pond. This avoids putting
+every recorded event through Selfmon's own maintenance and publication.
+
+The first milestone is to compare two supervised reads of the same
+`water-staging` rollup using the existing local viewer. Scheduled collection,
+the private execution portal and optional archive remain proposed. Producer
+qualification, adoption in the DFE and independent agent evaluation also
+remain open. No rollout is authorized by this proposal.
 
 ## Original documents
 

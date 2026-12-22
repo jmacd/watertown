@@ -577,46 +577,205 @@ Never retry a committed mutation to repair its recording.
 
 ### Watershop and Selfmon
 
-1. **Publish the producer first.** The [image](../../../Dockerfile) currently
-   builds without the optional feature. Qualify both the image and native
-   package with recording disabled by default. Staging and production share
-   [one runner][runner] and a [configuration upload][deployment]. Feed only
-   explicitly selected instances and commands into a private spool. Start
-   with one staging workload; production needs a separate decision.
-2. **Publish complete runs.** A tick can launch many `pond` processes. Give
-   each a unique execution ID and directory under its instance and tick.
-   Record the build, [compiled catalog](#compile-the-entity-model-with-the-callsites)
-   identifier, recording policy, command outcome, completeness and counts
-   in a manifest published last. Keep incomplete or crashed attempts
-   distinguishable from empty runs. Enforce size, age and disk limits. Report
-   write failures and gaps through an independent service signal.
-3. **Protect the data.** Replace diagnostic capture of verbatim arguments
-   with allowlisted fields for continuous use. Exclude credentials, raw SQL,
-   URL parameters, expanded configuration and arbitrary exception or bridge
-   text by default. Audit file paths, stack data and module maps separately.
-   Keep raw evidence private and outside the published site. Verify the
-   policy with recognizable synthetic secrets before staging.
-4. **Ingest incrementally.** The existing [logfile ingest](../../../crates/provider/src/factory/logfile_ingest/documentation.md)
-   tracks an append-only file. Here the unit is a closed recording. Have
-   Selfmon validate the manifest and all four tables, then commit the data
-   and receipt together. Key retries by producer and execution ID; identical
-   replays add no rows, conflicting content raises an error. Preserve the
-   source recording until acknowledged and through the agreed recovery
-   window. Test interrupted ingestion and late arrivals. Expire evidence in
-   complete units; report references to expired targets as unresolved.
-5. **Check the cost of observing ourselves.** Exclude the ingestion and
-   recording pipeline from its own feed initially. Measure its health using
-   the [existing journal and tick counters][selfmon]. Keep the full-history
-   count, cadence, feed transactions, retention and maintenance settings
-   intact. Separate catch-up from warm runs. Compare at least five comparable
-   warm ticks and then matched 24-hour windows. Hold new input fixed and
-   increase retained history: incremental ingestion must not reread all old
-   payloads. Track files, backlog age, CPU, RSS, bytes and missed ticks.
+**Proposed rollout · 2026-12-22 UTC.** Start with a question we can answer
+today: for two reads of the same water series, which versions supplied
+rows, which supplied schema, and which byte ranges came back twice?
+Get one real recording off Watershop and open it before adding more
+instrumentation. Then make the same operation discoverable from Selfmon.
 
-Stop collection for the affected instance on unacceptable impact, privacy
-failure or unreliable attribution. Keep the ordinary runner and monitoring
-working, preserve evidence for diagnosis, and reconcile the backlog before
-resuming. No pond reset or change in workload to make the numbers look better.
+```text
+one selected pond invocation (Podman or /usr/bin/pond)
+  -> private, closed recording under /var/log on Watershop
+  -> Selfmon execution index -> choose one run or a pair
+  -> fetch and verify selected directories -> local sprintr-serve
+                         ^
+            optional private MinIO archive
+```
+
+**Keep the recording as the unit of storage.** Selfmon needs one index
+entry per execution to answer "what ran?", not a second copy of every
+event. Sprintr already answers "what happened inside it?" from the four
+OTAP tables. Start with local retrieval; the archive and portal can follow
+independently. Everything below is proposed unless identified as existing.
+
+#### 1. Ship a capable binary, leave capture off
+
+The [container build](../../../Dockerfile#L22) and [Debian package job](../../../.github/workflows/rust-ci.yml#L459-L464)
+currently omit the optional `sprintr` feature. Merging the recorder alone
+will not enable it on Watershop. Build both with `sprintr` (keep
+`sprintr-bench` out of releases), including the [tagged binary and package](../../../.github/workflows/slsa-provenance.yml#L39-L45).
+Retain matching build IDs and trusted symbol files separately from the logs.
+
+Exercise the **final image** and **installed Bookworm package** on each
+shipped architecture. Run the same small CSV query with capture off and
+on. Require identical stdout and exit status, no output directory when
+off, and a readable recording when on. Publish both artifacts, then
+verify the actual image digest and installed package version on Watershop.
+The [container wrapper][podman] refreshes a mutable tag per tick; the
+[native updater][deb-update] has a separate clock. Gate each runtime on
+its verified build. A [shared config upload][deployment] reaches production
+even on a staging apply. Enable only a named staging instance and step;
+production needs separate approval.
+
+#### 2. Prove capture and access on one host
+
+Start with a supervised read of the [water-staging well-depth rollup][water-rollup].
+Repeat the same read against unchanged inputs. Use the existing threaded
+writer, capture no native stacks initially (`POND_SPRINTR_STACK_DEPTH=0`),
+and leave `POND_SPRINTR_LOG` unset. Keep ordinary stdout, stderr and the
+systemd outcome intact. Capture only approved inputs: today's `pond cat`
+records argv verbatim. Use a synthetic input first and inspect the actual
+tables before collecting real data.
+
+The host runner creates a private **parent** for each invocation, for example:
+
+```text
+/var/log/watertown-sprintr/water-staging/incoming/<attempt-id>/
+  capture/                 # pond creates this new directory on close
+    logs/                  # preserve _part_id=... and every rotated file
+    log_attrs/
+    resource_attrs/
+    scope_attrs/
+    modules-<guid>.json    # only with caller stacks
+  manifest.json            # proposed host publication record
+```
+
+Provision the spool for the service user with mode `0700` and a private
+umask. Keep it separate from pond data, the resettable Selfmon metrics
+directory, Caddy roots and file rotation. Set `POND_SPRINTR_DIR` **per
+child**, never once in an instance env file. The [recorder](../../../crates/cmd/src/recording.rs)
+requires an absent destination and stages a sibling before renaming it.
+
+| Launch path | Wiring |
+|---|---|
+| [Podman][podman] | Bind only this attempt's parent read-write at `/recording`, set `POND_SPRINTR_DIR=/recording/capture` inside the container, and check ownership after `--rm`. Mounting the leaf prevents its atomic publication. |
+| [Native runner][native] | Pass the host path ending in `/capture` to `/usr/bin/pond` for that invocation only. |
+| [Selfmon][selfmon] | It calls `/usr/bin/pond` directly. Opt in at a single named `step`, not by exporting into every probe, ingest and site build. |
+
+For the first supervised pair, wait for process exit, validate both
+directories and copy them over SSH to a private workstation directory.
+Use the existing [loopback viewer][viewer] with one input per execution:
+
+```sh
+sprintr-serve --input first=first/capture --input repeat=repeat/capture
+```
+
+Compare the rollup decision, version selection, cache lookups and returned
+ranges. Follow one request back to its operator or report the missing link.
+Check the same result without access to the live pond. This is the first
+useful delivery; it requires neither a portal nor object storage.
+
+#### 3. Make unattended recordings safe to collect
+
+Before enabling a timer, replace verbatim command arguments with allowlisted
+fields for scheduled capture. Review event payloads as well as the index:
+exclude credentials, SQL, URL parameters, expanded configuration, arbitrary
+bridge and error text, and sensitive paths. Treat stacks and module maps as
+private. Verify with recognizable synthetic secrets in both data and metadata.
+
+One [runner tick][runner] can invoke `pond` many times. Give the tick a
+stable ID (systemd invocation ID or a generated equivalent), and every
+launch a step name, ordinal and fresh attempt ID. Record intent before
+launch. Have `pond` report its actual `log.guid` and command outcome to
+the wrapper separately from stdout. A process exit code alone cannot tell
+whether a mutation committed before recording failed. Preserve unknown
+outcomes as unknown. Never replay a mutation to recover a recording.
+
+After the child exits, publish a versioned manifest last and rename the
+whole attempt into `ready/` on the same filesystem. Include:
+
+- Host, environment, instance, tick, step, ordinal, attempt and execution
+  GUID; UTC start/end, elapsed time, command result and process exit/signal.
+- Image digest or package version, build ID, recording policy, schema
+  version and compiled catalog ID when available.
+- Capture status, event count and an inventory of relative paths, byte
+  lengths and checksums. Include every partition and optional module map.
+
+Separate command success from capture completeness. A failed command can
+have a complete, useful recording. A crash, disk error, failed drain or
+missing manifest leaves an incomplete attempt. Reconcile stale attempts
+against the active invocation and journal, expose the gap and quarantine
+partial data. Readers consume only validated, complete bundles. Never
+infer completion from a directory appearing, a quiet period or four files.
+
+#### 4. Let Selfmon find the evidence
+
+Add a separately accounted, unrecorded collector step to the [native
+tick][selfmon]. Limit work per tick by time and bytes. Read the ready
+queue, not historical files or a timestamp watermark. [Logfile ingest](../../../crates/provider/src/factory/logfile_ingest/documentation.md)
+follows one active file; an OTAP recording is a closed set of related
+tables. Validate paths, inventory, checksums, GUID and the [cross-table
+joins](#verify-the-data-at-each-boundary) before indexing it. Preserve
+partition-local IDs and the original bytes.
+
+Commit the index row and receipt together in Selfmon. Key by producer and
+execution GUID, with the manifest digest for replay detection. Identical
+retries are no-ops; conflicting content is an alarm. Move acknowledged
+bundles to retained storage only after the receipt commits. Recover an
+interrupted move from the receipt. Use stable IDs, not absolute spool
+paths, in the index. Distinguish incomplete attempts by attempt ID even
+when there is no execution GUID.
+
+The first portal is an **Executions** list: filter by instance, tick,
+step, time, outcome and build; show duration, records, bytes, capture
+status and availability. Select a slow run and its last successful peer.
+An authorized fetch by ID materializes just those verified directories
+for the viewer or an agent. Keep a stable link to the execution and, for
+a finding, the `(GUID, thread, sequence)` record address. Show expired
+targets as unavailable rather than linking to another run.
+
+The existing [Selfmon and monitor routes][caddy] serve static files over
+HTTP. Publish only approved aggregate health there. Put the execution
+list and retrieval behind operator authentication, initially SSH. Keep
+raw Parquet, private indexes, symbols, object keys and credentials out of
+the generated site. The existing [run report][run-report] describes a
+service outcome, not every process it launched.
+
+#### 5. Add MinIO only when remote retrieval is useful
+
+[Selfmon deliberately has no push remote][selfmon-remote]. Its provisioned
+bucket is unused and subject to reset. Keep its pruning and backup policy
+unchanged. If needed, provision a separate private staging diagnostics
+bucket, for example `watershop-sprintr-0001`. Give only the uploader write
+access and the fetch service read access. Keep credentials out of producers
+and browsers. Require protected transport and a separate decision before
+any production data leaves its spool.
+
+Upload immutable files under a producer/execution prefix, verify their
+checksums, then publish the manifest last. Record archive availability
+after verification; retry uploads independently of command execution.
+Fetch by manifest into a temporary local directory, verify it and rename
+before opening. This reuses the current directory reader. Direct remote
+queries can wait until transfer cost justifies them. MinIO on the same
+host gives another access path, not independent disaster recovery.
+
+#### Operating limits and rollout gates
+
+Before unattended capture, agree on a per-instance disk and inode budget,
+free-space reserve, retention window, maximum backlog age and allowable
+tick delay. Measure bytes and files per execution times actual executions
+per day, including peaks and upload outages. Enforce a separate spool
+quota. At the reserve, suspend **new** capture for that instance, alert
+independently and keep normal work running. The debugging writer blocks
+under pressure; it does not sample a running capture. Retire whole
+acknowledged recordings after the recovery window and any required archive
+receipt. Report gaps, stale attempts, upload failures and oldest pending age.
+
+After the read-only pair, try one `water-staging` `run /etc/ingest` per
+selected tick. Then capture one existing native [materialize-perf][perf-step]
+invocation under explicit opt-in. Exclude collection, upload and browsing
+from capture. Keep Selfmon's pre-tick maintenance, full-history journal
+count, feed transactions, retention and cadence intact. Compare five warm
+ticks and then matched 24-hour windows using the [independent counters][counters].
+Measure CPU, RSS, I/O, backlog and missed ticks separately from catch-up.
+Verify that increasing retained history does not reread old payloads.
+
+Exercise a failed command, kill during capture, full spool, duplicate
+receipt, late arrival, interrupted upload, denied access and expiry. Stop
+new capture on excessive overhead, privacy failure or incorrect attribution.
+Keep monitoring and ordinary commands running, preserve pending evidence
+and reconcile it without resetting a pond. Widen coverage only when a real
+investigation shows which fact was missing.
 
 ### Compile a query into a live diagnostic
 
@@ -722,3 +881,13 @@ criteria.
 [runner]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run.sh
 [deployment]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L388-L392
 [selfmon]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run-selfmon.sh
+[podman]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/pond.sh#L35-L99
+[native]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/pond-native.sh
+[deb-update]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/update-selfmon.sh
+[water-rollup]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/water.yaml#L764-L765
+[viewer]: https://github.com/jmacd/sprintr/blob/a09a0fbedb16d0cb25719c4a15f20560d66b3847/crates/sprintr-otap/src/browser/main.rs#L28-L48
+[caddy]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/Caddyfile#L1-L29
+[run-report]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/record-run.py
+[selfmon-remote]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/terraform/station/watershop/watershop.tf#L118-L138
+[perf-step]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/config/scripts/run-selfmon.sh#L410
+[counters]: https://github.com/jmacd/caspar.water/blob/f1bb9dfd88239bc8d336234501f9b4f431148e1f/README.operations.md#selfmon-io-diagnostics
