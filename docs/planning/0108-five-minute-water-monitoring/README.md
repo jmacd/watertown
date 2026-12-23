@@ -16,14 +16,18 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 [Experiment 216](../../../testsuite/tests/216-monitor-status-site.sh) builds the page once and generates the reports from synthetic observations. Its [browser companion](../../../testsuite/browser/tests/216-browser-monitor-status.mjs) checks all eight tiles and replaces the pressure report without reloading the page.
 
-**Pause here.** [Resume after the Watertown PR merges](pressure-alert-delivery-plan.md#handoff-resume-after-the-watertown-monitoring-pr-merges) with the Caspar staging migration. Live adoption, retained alarm evidence, notifications and the ingestion cadence are separate follow-ups.
+**2026-12-22 UTC.** [jmacd/watertown#248](https://github.com/jmacd/watertown/pull/248) merged the report and renderer in [0.325.248](https://github.com/jmacd/watertown/releases/tag/v0.325.248). The [browser job](https://github.com/jmacd/watertown/actions/runs/50989604389/job/157434472323) passed.
+
+**2026-12-23 UTC — [Caspar page migration](https://github.com/jmacd/caspar.water/commit/2f96e73441fd011a702b911d55280b2783f7fa30).** Both pages use `monitor_status` on the Caspar development branch. [Caspar CI](https://github.com/jmacd/caspar.water/actions/runs/51207975182/job/158167175105) rendered both pages and verified that only the operator page requests the four `run.json` outcomes. Staging served Sitegen's assets and evidence for all eight checks, but still served the earlier pages. At 00:23:55 the pressure report contained 36 points in the past hour and none in the five-minute window. Its state was correctly `unknown`.
+
+**Next:** Verify the migrated pages on staging, then confirm the production builder supports the shortcode before merging the Caspar change. Keep SSH and current schedules during adoption. The [alert and recovery example](pressure-alert-delivery-plan.md#first-deliverable-a-tile-and-a-link-with-the-site-builder-stopped), retained evidence and notifications remain open.
 
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
 | [five-minute-water-monitoring-plan.md](five-minute-water-monitoring-plan.md) | [2026-12-15 · `d00c1aff`](https://github.com/jmacd/watertown/blob/d00c1aff1a6b695f5ba6a6d4a4a6478ab4d5ec95/docs/five-minute-water-monitoring-plan.md) | [jmacd/watertown#240][pr240] on 2026-12-16 |
-| [pressure-alert-delivery-plan.md](pressure-alert-delivery-plan.md) | [2026-12-22 · `8aab217a`](https://github.com/jmacd/watertown/commit/8aab217a655245e7fe5b645f746ea0f1d6be7e90) | Pending |
+| [pressure-alert-delivery-plan.md](pressure-alert-delivery-plan.md) | [2026-12-22 · `8aab217a`](https://github.com/jmacd/watertown/commit/8aab217a655245e7fe5b645f746ea0f1d6be7e90) | [jmacd/watertown#248](https://github.com/jmacd/watertown/pull/248) on 2026-12-22 |
 
 Related: [0085 Incremental log prefix verification](../0085-logfile-prefix/README.md) · [0100 Low-cost publication and recovery](../0100-low-cost-publication/README.md)
 
