@@ -6,16 +6,27 @@
 
 use crate::common::{ShipContext, TargetContext, classify_target};
 use anyhow::{Context, Result, anyhow};
+use futures::TryFutureExt;
 use log::{debug, error};
 use provider::FactoryRegistry;
 use provider::registry::ExecutionContext;
 use tokio::io::AsyncReadExt;
 use utilities::env_substitution;
 
-use super::run_summary::RunPhases;
+use super::run_summary::{self, RunPhases, RunWork};
 
 /// Execute a run configuration
 pub async fn run_command(
+    ship_context: &ShipContext,
+    config_path: &str,
+    extra_args: Vec<String>,
+    read_only: bool,
+) -> Result<()> {
+    let work = run_target(ship_context, config_path, extra_args, read_only);
+    run_summary::observe(work).await
+}
+
+async fn run_target(
     ship_context: &ShipContext,
     config_path: &str,
     extra_args: Vec<String>,
@@ -27,19 +38,16 @@ pub async fn run_command(
         extra_args
     );
 
-    // Classify the config path to determine pond vs host context
-    let target = classify_target(config_path)?;
-
-    match target {
+    match classify_target(config_path)? {
         TargetContext::Host(_) if read_only => Err(anyhow!("--read-only requires a pond node")),
         TargetContext::Host(_) => run_host_command(ship_context, config_path, extra_args).await,
-        TargetContext::Pond(ref path) => {
-            // Short name resolution: bare names (no leading /) resolve
-            // to /system/run/{name} or /system/etc/{name}
-            let resolved = if !path.starts_with('/') {
-                super::control::resolve_short_factory_name(ship_context, path).await?
+        TargetContext::Pond(path) => {
+            let resolved = if path.starts_with('/') {
+                path
             } else {
-                path.clone()
+                super::control::resolve_short_factory_name(ship_context, &path)
+                    .in_span("resolve short name")
+                    .await?
             };
             let mut phases = RunPhases::new();
             let result =
@@ -65,7 +73,7 @@ async fn run_host_command(
         .map_err(|e| anyhow!("Failed to parse URL '{}': {}", config_path, e))?;
 
     let factory_name = url.scheme().to_string();
-    super::run_summary::record_factory(&factory_name);
+    run_summary::record_factory(&factory_name);
 
     // Validate that the scheme is actually a factory (not a format provider or builtin)
     match provider::SchemeRegistry::classify(&factory_name) {
@@ -149,43 +157,24 @@ async fn run_host_command(
     let provider_context = tx.provider_context()?;
     let factory_context = provider::FactoryContext::new(provider_context, node_id);
 
-    // Execute the factory
-    let args = if extra_args.is_empty() {
-        vec![]
-    } else {
-        extra_args
-    };
-
-    let mut execution_context = ExecutionContext::pond_readwriter(args);
+    let mut execution_context = ExecutionContext::pond_readwriter(extra_args);
     if let Some(host_root) = ship_context.explicit_host_root()? {
         execution_context = execution_context.with_host_root(host_root);
     }
-    FactoryRegistry::execute::<tlogfs::TLogFSError>(
-        &factory_name,
-        &config_bytes,
+    let invocation = Invocation {
+        factory_name,
+        config_bytes,
         factory_context,
         execution_context,
-    )
-    .await
-    .map_err(|e| {
-        error!("Factory '{}' execution error: {}", factory_name, e);
-        use std::error::Error as StdError;
-        if let Some(source) = StdError::source(&e) {
-            error!("Caused by: {}", source);
-        }
-        e
-    })
-    .with_context(|| format!("Execution failed for factory '{}'", factory_name))?;
+    };
+    invocation.execute().await?;
 
     _ = tx.commit().await?;
     debug!("[OK] Host factory execution complete");
     Ok(())
 }
 
-/// Execute a factory from a pond node (existing behavior).
-///
-/// The factory name comes from the oplog (set by `pond mknod`).
-/// The config bytes come from the pond file contents.
+/// Execute a pond factory and finish its transaction exactly once.
 async fn run_pond_command(
     ship_context: &ShipContext,
     config_path: &str,
@@ -193,11 +182,10 @@ async fn run_pond_command(
     read_only: bool,
     phases: &mut RunPhases,
 ) -> Result<()> {
-    // Open pond
-    let mut ship = ship_context.open_pond().await?;
+    let mut ship = ship_context.open_pond().in_span("open pond").await?;
     phases.enter("begin");
 
-    // Pre-load all factory modes and pond metadata before starting transaction
+    // Beginning the transaction borrows the ship.
     let all_factory_modes = ship.control_table().factory_modes().clone();
     let pond_metadata = ship.control_table().get_pond_metadata().clone();
 
@@ -205,49 +193,79 @@ async fn run_pond_command(
 
     let meta = ship_context.command_metadata();
     let mut tx = if read_only {
-        ship.begin_read(&meta).await?
+        ship.begin_read(&meta).in_span("begin read").await?
     } else {
-        ship.begin_write(&meta).await?
+        ship.begin_write(&meta).in_span("begin write").await?
     };
-    phases.enter("setup");
+    phases.setup(&tx);
 
-    match run_pond_command_impl(
+    let result = prepare_factory(
         &mut tx,
         config_path,
         extra_args,
         all_factory_modes,
         pond_metadata,
         ship_context.explicit_host_root()?,
-        phases,
     )
-    .await
-    {
-        Ok(()) => {
-            phases.enter("local_commit");
-            _ = tx
-                .commit_reporting_local_completion(|| phases.enter("post_commit"))
-                .await?;
-            log::debug!("Configuration executed successfully");
-            debug!("[OK] Execution complete");
-            Ok(())
-        }
-        Err(e) => {
-            phases.enter("abort");
-            Err(tx.abort(&e).await.into())
-        }
+    .in_span("prepare factory")
+    .and_then(|invocation| {
+        phases.enter("factory");
+        invocation.execute()
+    })
+    .await;
+    if let Err(error) = result {
+        phases.aborting();
+        return Err(tx.abort(&error).in_span("abort transaction").await.into());
+    }
+
+    phases.enter("local_commit");
+    let version = tx
+        .commit_reporting_local_completion(|| phases.local_complete())
+        .in_span("finish transaction")
+        .await?;
+    run_summary::completed_transaction(version, read_only);
+    debug!("Configuration executed successfully");
+    debug!("[OK] Execution complete");
+    Ok(())
+}
+
+/// The inputs to one factory call, whether loaded from a host file or a pond.
+struct Invocation {
+    factory_name: String,
+    config_bytes: Vec<u8>,
+    factory_context: provider::FactoryContext,
+    execution_context: ExecutionContext,
+}
+
+impl Invocation {
+    async fn execute(self) -> Result<()> {
+        let name = &self.factory_name;
+        FactoryRegistry::execute::<tlogfs::TLogFSError>(
+            name,
+            &self.config_bytes,
+            self.factory_context,
+            self.execution_context,
+        )
+        .in_factory(name)
+        .await
+        .inspect_err(|error| {
+            error!("Factory '{name}' execution error: {error}");
+            if let Some(source) = std::error::Error::source(error) {
+                error!("Caused by: {source}");
+            }
+        })
+        .with_context(|| format!("Execution failed for factory '{name}'"))
     }
 }
 
-/// Implementation of pond run command
-async fn run_pond_command_impl(
+async fn prepare_factory(
     tx: &mut steward::Transaction<'_>,
     config_path: &str,
     extra_args: Vec<String>,
     all_factory_modes: std::collections::HashMap<String, String>,
     pond_metadata: tlogfs::PondMetadata,
     host_root: Option<std::path::PathBuf>,
-    phases: &mut RunPhases,
-) -> Result<()> {
+) -> Result<Invocation> {
     // Get filesystem root (guard derefs to FS)
     let root = tx.root().await?;
 
@@ -281,7 +299,7 @@ async fn run_pond_command_impl(
                 config_path
             )
         })?;
-    super::run_summary::record_factory(&factory_name);
+    run_summary::record_factory(&factory_name);
 
     let snapshot_seq = tx
         .as_pond()
@@ -384,27 +402,12 @@ async fn run_pond_command_impl(
     if let Some(host_root) = host_root {
         execution_context = execution_context.with_host_root(host_root);
     }
-    phases.enter("factory");
-    FactoryRegistry::execute::<tlogfs::TLogFSError>(
-        &factory_name,
-        &config_bytes,
+    Ok(Invocation {
+        factory_name,
+        config_bytes,
         factory_context,
         execution_context,
-    )
-    .await
-    .map_err(|e| {
-        // Print the underlying error details before wrapping
-        error!("Factory '{}' execution error: {}", factory_name, e);
-        // Print the full error chain if available
-        use std::error::Error as StdError;
-        if let Some(source) = StdError::source(&e) {
-            error!("Caused by: {}", source);
-        }
-        e
     })
-    .with_context(|| format!("Execution failed for factory '{}'", factory_name))?;
-
-    Ok(())
 }
 
 /// Expand `${env:VAR}` references in config bytes.
