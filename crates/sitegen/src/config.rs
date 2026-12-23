@@ -52,6 +52,9 @@ pub struct SiteConfig {
     /// Named reports rendered from the same exported datasets as the site.
     #[serde(default)]
     pub reports: BTreeMap<String, ReportConfig>,
+    /// Build-time tables and charts. Reads a query result without exporting its input.
+    #[serde(default)]
+    pub matrix: Option<crate::matrix::MatrixConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
     #[serde(default)]
