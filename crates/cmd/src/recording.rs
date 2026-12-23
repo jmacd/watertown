@@ -117,10 +117,9 @@ impl JoinSetTracer for DataFusionTasks {
         }
         let owner = span!("DataFusion blocking task");
         Box::new(move || {
-            owner.in_scope(|| {
-                record_tokio_id();
-                work()
-            })
+            let _task = owner.enter();
+            record_tokio_id();
+            work()
         })
     }
 }

@@ -114,7 +114,7 @@ pub fn failure() -> Option<&'static str> {
 #[cfg(feature = "sprintr")]
 #[must_use]
 pub fn active() -> bool {
-    failure().is_none() && sprintr_prototype::Context::current().span().is_some()
+    failure().is_none() && sprintr_prototype::Context::has_current_span()
 }
 
 /// Only for recorder operations. Application results must pass through unchanged.
@@ -187,16 +187,18 @@ pub fn provider_inputs(
     if active()
         && let Some(role) = crate::recording_provider::role(composite)
     {
-        _ = best_effort(role.in_scope(|| -> std::io::Result<()> {
-            for (path, input) in inputs {
-                let target = crate::recording_provider::target(input)
-                    .ok_or_else(|| std::io::Error::other("missing observed composite input"))?;
-                input_provider.context(target)?.in_scope(|| {
-                    sprintr_prototype::info!("combined input {}", file_path = detail(path))
-                });
-            }
-            Ok(())
-        }));
+        let _composite = role.enter();
+        for (path, input) in inputs {
+            let Some(target) = crate::recording_provider::target(input) else {
+                incomplete("missing observed composite input");
+                return;
+            };
+            let Some(binding) = best_effort(input_provider.context(target)) else {
+                return;
+            };
+            let _input = binding.enter();
+            sprintr_prototype::info!("combined input {}", file_path = detail(path));
+        }
     }
     let _ = (composite, inputs);
 }
@@ -259,7 +261,7 @@ pub async fn oplog_lookup<T, E>(
         );
         // The binding applies to the work, not to the start or end of its requester.
         if let Some(role) = span_role(&lookup, &requested_by) {
-            return query.instrument(role).instrument(lookup).await;
+            return query.instrument(lookup.with_binding(role)).await;
         }
     }
     #[cfg(not(feature = "sprintr"))]
@@ -276,8 +278,7 @@ macro_rules! pond_trace_await {
         if $crate::recording::active() {
             let owner = $crate::sprintr::span!($($message)*);
             match $crate::recording::span_role(&owner, &$crate::recording::operation) {
-                Some(role) => $crate::sprintr::Instrument::instrument(
-                    $crate::sprintr::Instrument::instrument(work, role), owner).await,
+                Some(role) => $crate::sprintr::Instrument::instrument(work, owner.with_binding(role)).await,
                 None => work.await,
             }
         } else {
