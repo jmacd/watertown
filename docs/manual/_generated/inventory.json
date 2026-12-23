@@ -6988,6 +6988,11 @@
           "additionalProperties": false,
           "description": "An export stage: runs `pond export` internally to produce data files\nthat become template context.\n\n# Automatic Temporal Partitioning\n\nParquet files are split into Hive-style temporal partitions automatically.\nThe system discovers resolutions from the matched files (e.g., `res=1h`,\n`res=24h`) and computes the right partition level for each resolution\nso that any viewport loads at most 2 files.\n\n`target_points` controls the trade-off: higher values mean finer partitions\n(more data per file, fewer files). Default is 1500, matching a typical\nscreen width in pixels.",
           "properties": {
+            "allow_empty": {
+              "default": false,
+              "description": "Render the no-data state when a resolved source returns zero rows.",
+              "type": "boolean"
+            },
             "name": {
               "description": "Name referenced by routes (e.g., \"params\", \"sites\")",
               "type": "string"
