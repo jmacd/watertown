@@ -159,6 +159,8 @@ A stuck import watermark made the cost of repeatedly reading history concrete. T
 
 Measuring requests, separating logical records from their physical packs, and trying independent recovery changed the definition of a correct backup. Monitoring, the manual and analytics then exercised the same query and publication mechanisms in different ways.
 
+The [analytics follow-up](0106-site-analytics/README.md) distinguishes an empty 30-day window from a failed query. The optional export setting awaits release.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0095 | 2026-08-04 | [Remote resource limits](0095-rate-limits/README.md) | Implemented |
@@ -180,7 +182,7 @@ The OTLP retrospective and debt ledger describe one investigation, its repairs a
 
 The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
 
-The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's page migration awaits staging verification. Stable alert links and five-minute ingestion remain open.
+The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page now reads the live reports delivered over SSH. The five-minute staging trial is prepared but disabled. Stable alert links remain open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
