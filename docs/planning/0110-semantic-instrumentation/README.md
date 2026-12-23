@@ -4,8 +4,9 @@
 
 **Next: verify the installed builds on Watershop.** The first producer
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
-Installing the image alone leaves capture off. The [fluent scope API](#fluent-scopes)
-and [recorded `pond run` lifecycle](#following-a-pond-run) are development changes.
+Installing the image alone leaves capture off. [Runtime recording](#runtime-recording),
+[fluent scopes](#fluent-scopes) and the [recorded `pond run` lifecycle](#following-a-pond-run)
+are development changes.
 
 ## Progress and next steps
 
@@ -609,6 +610,20 @@ Runtime comparison is pending review. Compare a changed write, no-op,
 read, setup failure, factory abort and failed post-commit push with the
 ordinary phase report and transaction history. Check that the recording
 omits unreached phases and keeps configuration, paths and errors private.
+
+### Runtime recording
+
+**Development branch, 2026-12-23 UTC.** All `pond` builds include Sprintr.
+The [recording settings](../../../README.md#record-a-sprintr-log) select
+capture at runtime. Source builds, the image and the Debian package use
+the same instrumentation. Without an explicit request or a provisioned
+service directory, the recorder stays off.
+
+The [earlier measurement harness](https://github.com/jmacd/watertown/blob/cc1edec28111ae0e03dc400ec89399b7636d1751/scripts/measure-rollup.py)
+and its discard writers are retired from Watertown. The results above
+refer to their original revisions. [Producer benchmarks](https://github.com/jmacd/sprintr/blob/ff866d00dc44e0c60cadb99b69a824db995f270e/GUIDE.md#direct-otap-producer-baseline)
+belong to Sprintr. Watertown keeps the [two-query example](../../../scripts/record-rollup.sh)
+for inspecting actual recordings.
 
 ## Original documents
 

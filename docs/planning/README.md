@@ -223,6 +223,8 @@ The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressur
 
 The [`pond run` lifecycle](0110-semantic-instrumentation/README.md#following-a-pond-run) is the first scheduled command under readability review. The run links factory work to the transaction and distinguishes an abort from failure after local completion. Runtime comparison is pending.
 
+On the development branch, [every `pond` build includes Sprintr](0110-semantic-instrumentation/README.md#runtime-recording). Recording remains opt-in at runtime. Watertown keeps the recording examples and leaves producer benchmarks to Sprintr.
+
 The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
 
 | No. | First record | Effort | Outcome |
