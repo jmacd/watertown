@@ -12,7 +12,6 @@ use std::time::Instant;
 mod commands;
 mod common;
 mod panic_alloc;
-#[cfg(feature = "sprintr")]
 mod recording;
 
 // External modules
@@ -34,28 +33,20 @@ fn main() -> Result<()> {
     let original_args: Vec<String> = std::env::args().collect();
 
     // Initialize env_logger from RUST_LOG; default to `info` when RUST_LOG is not set
-    let mut stderr =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    #[cfg(feature = "sprintr")]
-    let log_capture = recording::init_logger(stderr.build());
-    #[cfg(not(feature = "sprintr"))]
-    stderr.init();
+    let stderr =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let log_capture = recording::init_logger(stderr);
 
     log::debug!("Main function started");
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
     if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
-        #[cfg(feature = "sprintr")]
         return recording::record(std::path::Path::new(&dir), log_capture, || {
             dispatch(cli, original_args)
         });
-        #[cfg(not(feature = "sprintr"))]
-        log::error!(
-            "Sprintr recording incomplete at {dir:?}: pond was built without --features sprintr"
-        );
     }
-    #[cfg(all(feature = "sprintr", unix))]
+    #[cfg(unix)]
     if let Some(capture) = recording::spool::prepare(&cli) {
         return capture.run(|| dispatch(cli, original_args));
     }

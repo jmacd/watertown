@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#![cfg(feature = "sprintr")]
-
 use sprintr_prototype::{Logger, buffer::HeapBuffer, span};
 use std::{fs, io, process::Command};
 

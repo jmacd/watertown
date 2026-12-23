@@ -59,9 +59,9 @@ and [releases](https://github.com/jmacd/watertown/releases).
 
 ### Record a Sprintr log
 
-The release image and Debian package build `pond` with `--features sprintr`.
-Use the same flag for a local build. Set `POND_SPRINTR_DIR` to a **new**
-directory for one explicit recording. Query output stays on stdout. The recording
+Every `pond` build includes Sprintr. Recording is off by default.
+Set `POND_SPRINTR_DIR` to a **new** directory for one explicit recording.
+Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
@@ -182,7 +182,7 @@ input files, then runs the same query before and after a pond-native append:
 
 ```bash
 bash scripts/init-sprintr.sh
-cargo build --locked --bin pond --features sprintr
+cargo build --locked --bin pond
 PATH="$PWD/target/debug:$PATH" bash scripts/record-rollup.sh target/rollup-0001
 cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
   --features browser --bin sprintr-serve -- \

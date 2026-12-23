@@ -8,26 +8,15 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-#[cfg(feature = "sprintr")]
 mod recording;
 
-#[cfg(feature = "sprintr")]
 pub(super) use recording::{completed_transaction, observe};
-
-#[cfg(not(feature = "sprintr"))]
-pub(super) fn observe<F: Future>(work: F) -> F {
-    work
-}
-
-#[cfg(not(feature = "sprintr"))]
-pub(super) fn completed_transaction(_version: Option<i64>, _read_only: bool) {}
 
 static FACTORY: OnceLock<String> = OnceLock::new();
 
 /// The summary and recording manifest use the first resolved factory.
 pub fn record_factory(name: &str) {
     _ = FACTORY.get_or_init(|| name.to_owned());
-    #[cfg(feature = "sprintr")]
     recording::resolved_factory(name);
 }
 
@@ -38,15 +27,15 @@ pub fn factory_name() -> Option<&'static str> {
 
 /// Scope a future to one operation, including cleanup if the caller cancels it.
 pub(super) trait RunWork: Future + Sized {
-    async fn in_span(self, _name: &'static str) -> Self::Output {
-        utilities::pond_trace_await!(self, "{}", recording::step = _name)
+    async fn in_span(self, name: &'static str) -> Self::Output {
+        utilities::pond_trace_await!(self, "{}", recording::step = name)
     }
 
-    async fn in_factory(self, _name: &str) -> Self::Output {
+    async fn in_factory(self, name: &str) -> Self::Output {
         utilities::pond_trace_await!(
             self,
             "execute factory {}",
-            recording::factory = recording::registered_name(_name)
+            recording::factory = recording::registered_name(name)
         )
     }
 }
@@ -69,10 +58,9 @@ impl RunPhases {
         }
     }
 
-    pub(super) fn setup(&mut self, _tx: &steward::Transaction<'_>) {
+    pub(super) fn setup(&mut self, tx: &steward::Transaction<'_>) {
         self.enter("setup");
-        #[cfg(feature = "sprintr")]
-        recording::transaction(_tx);
+        recording::transaction(tx);
     }
 
     pub(super) fn aborting(&mut self) {

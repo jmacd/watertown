@@ -92,16 +92,7 @@ jobs:
           fi
       
       - name: Run tests
-        run: cargo test --workspace
-
-      - name: Check recorded partition stream lifecycle
-        run: cargo test --locked -p utilities --features sprintr recording_plan::tests
-
-      - name: Check automatic recording admission
-        run: cargo test --locked -p cmd --features sprintr --bin pond recording::spool::tests
-
-      - name: Check command results after recorder failure
-        run: cargo test --locked -p cmd --features sprintr --test sprintr_failure
+        run: cargo test --locked --workspace
 
       - name: Validate typed documentation and build same-revision renderer
         run: |
@@ -471,7 +462,7 @@ jobs:
           # matches the deb version.
           WATERTOWN_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo build --locked --release -p cmd --bin pond --features sprintr
+          cargo build --locked --release -p cmd --bin pond
           cargo deb -p cmd --no-build --deb-version "${{ needs.version.outputs.version }}"
 
       - name: Verify binary glibc requirement is bookworm-compatible
