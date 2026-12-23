@@ -228,5 +228,46 @@ if [ "${#PARTS2[@]}" -ne "${#PARTS[@]}" ]; then
     exit 1
 fi
 
+echo "=== 5. A rolling report with no rows requires explicit opt-in ==="
+cat > /tmp/expired.yaml <<'YAML'
+patterns:
+  daily: "series:///reduced/data/res=1d.series"
+query: "SELECT timestamp, 'Well' AS section, 1 AS views FROM daily WHERE timestamp >= TIMESTAMP '2030-01-01'"
+YAML
+pond mknod sql-derived-series /expired --config-path /tmp/expired.yaml
+cat > /tmp/activity.md <<'MD'
+---
+title: Activity
+layout: data
+---
+{{ viz renderer="stacked-area" x="timestamp" y="views" color="section" /}}
+MD
+pond copy host:///tmp/activity.md /site/activity.md
+cat > /tmp/activity.yaml <<'YAML'
+site:
+  title: Activity
+  base_url: /
+exports:
+  - name: counts
+    pattern: /expired
+routes:
+  - name: home
+    type: static
+    slug: ""
+    page: /site/activity.md
+    export: counts
+YAML
+pond mknod sitegen /strict --config-path /tmp/activity.yaml
+if pond run /strict build /tmp/strict > /tmp/strict.log 2>&1; then
+    echo "FAIL: a required export accepted zero rows"
+    exit 1
+fi
+grep -F 'No files were exported for: /expired' /tmp/strict.log
+sed -i '/pattern: \/expired/a\    allow_empty: true' /tmp/activity.yaml
+pond mknod sitegen /activity --config-path /tmp/activity.yaml
+pond run /activity build /tmp/activity
+grep -Fq 'No reported data available.' /tmp/activity/index.html
+test -z "$(find /tmp/activity/data -name '*.parquet' -print -quit)"
+
 echo ""
 echo "=== VERIFICATION: PASSED ==="

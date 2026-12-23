@@ -23,7 +23,7 @@ the `timestamp` column with **inclusive** start/end comparisons; do not assume
 a configurable timestamp column just because sitegen has one.
 
 [Sitegen export stages](sitegen/configuration.md#exports) instead specify
-`name`, `pattern`, `target_points`, and `timestamp_column`. They discover
+`name`, `pattern`, `target_points`, `timestamp_column`, and `allow_empty`. They discover
 resolutions and choose Hive-style partition levels so a viewport needs few
 files. `target_points` is sizing guidance, not sampling/aggregation itself.
 Template routes use the export's wildcard captures and file manifest.
