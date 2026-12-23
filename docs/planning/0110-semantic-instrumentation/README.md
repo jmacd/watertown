@@ -5,7 +5,7 @@
 **Next: verify the installed builds on Watershop.** The first producer
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
 Installing the image alone leaves capture off. The [fluent scope API](#fluent-scopes)
-is a separate development change.
+and [recorded `pond run` lifecycle](#following-a-pond-run) are development changes.
 
 ## Progress and next steps
 
@@ -588,6 +588,27 @@ JSON recordings matched the original JSON counts: 87 operation links,
 45 operator links, 25 provider links and two distinct input providers.
 All 92 OTAP events joined to their definitions across four Parquet files.
 This checks attribution on the example, not release throughput.
+
+### Following a pond run
+
+**Readability review, 2026-12-23 UTC.** Start with
+[`run_pond_command`](../../../crates/cmd/src/commands/run.rs). Read down
+from opening the pond to beginning a read or write, preparing and executing
+the factory, then aborting or finishing the transaction. Host and pond
+invocations share the same factory execution path.
+
+The [recorder](../../../crates/cmd/src/commands/run_summary/recording.rs)
+uses the run span as the identity of the invocation. The `watertown.run`
+role follows its work across nested operations. The transaction record
+distinguishes a read snapshot from a proposed write sequence. The
+[phase timer](../../../crates/cmd/src/commands/run_summary.rs) marks local
+completion at Steward's existing callback. A failure after that point is
+a post-commit failure, not an instruction to repeat the factory.
+
+Runtime comparison is pending review. Compare a changed write, no-op,
+read, setup failure, factory abort and failed post-commit push with the
+ordinary phase report and transaction history. Check that the recording
+omits unreached phases and keeps configuration, paths and errors private.
 
 ## Original documents
 
