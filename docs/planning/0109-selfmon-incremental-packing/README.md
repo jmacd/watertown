@@ -94,18 +94,88 @@ prefix first to prove the reader needs it.
 damages a source leaf and a shared pack object. Full `fsck` must identify
 each fault while `--quick` reports the original root.
 
-**Next:** Confirm the container results in CI before merging. Publish the
-native package before enabling incremental packing. After an approved
-[Selfmon rollout](https://github.com/jmacd/caspar.water/blob/059739404741cc01b42a34991fdf7ecf4f1aa1b0/README.operations.md#selfmon-incremental-packs-and-the-daily-audit),
-compare warm ticks and matched 24-hour windows, including actual
-`file_hashed_bytes`, `file_external_bytes`, spooled bytes and total
-maintenance time. Record audit duration and missed tick opportunities
-separately. Live qualification and table prefix reuse remain open.
+## Watershop qualification
+
+**2026-12-19 (UTC) — same binary, two packing modes.**
+[jmacd/watertown#244](https://github.com/jmacd/watertown/pull/244) merged
+as [`c0bffdda`](https://github.com/jmacd/watertown/commit/c0bffdda830886d5016745a0e1f7f5b2fd16b644)
+after [all 126 container experiments](https://github.com/jmacd/watertown/actions/runs/50455165978/job/155681975053)
+passed. Watershop installed the [native 0.324.244 package](https://github.com/jmacd/watertown/releases/tag/v0.324.244)
+at 08:41:15. The existing runner continued full packing. All 50 complete
+post-install ticks succeeded. In every pass the predicted prefix size
+matched the file bytes deduplicated by the full rebuild.
+
+The last full tick finished at 21:54:34. The first deployment stopped
+the timer and lost its SSH session before the audit started. The
+[Selfmon-only rollout](https://github.com/jmacd/caspar.water/blob/059739404741cc01b42a34991fdf7ecf4f1aa1b0/README.operations.md#selfmon-incremental-packs-and-the-daily-audit)
+resumed with the same pond and cache. The baseline full `fsck` took
+227 seconds (23:36:23–23:40:10), verified 33,929 blobs and 4,406 pack
+objects and passed all 11 partitions. The deployment gap was 105 minutes
+36 seconds including the audit, about seven normal full ticks. Tick
+measurements exclude that gap. The first incremental tick began at
+23:40:10. The daily audit is scheduled for host midnight (16:00 UTC).
+
+**2026-12-20 (UTC) — first warm comparison.** All 24 incremental ticks
+through 05:15:05 succeeded. The comparison excludes the tick spanning the
+package upgrade, the first complete tick after it, the first incremental
+tick that ingested the backlog and the next one, which packed that
+28.91 MB journal append. It covers 49 full ticks (Dec 19, 09:11:31–21:54:34)
+and the first 20 warm incremental ticks (Dec 20, 00:09:27–04:46:41).
+Service and phase records share an invocation ID. Journal count time
+comes from the current tick's `_self.jsonl` reading.
+
+Median / nearest-rank p95 per tick. Byte counters use decimal MB;
+peak is the largest logged Pond allocation, not host RSS.
+
+| Measure | Full | Incremental |
+|---|---:|---:|
+| Wall time (s) | 922 / 1,017 | 832 / 867 |
+| CPU (s) | 1,052 / 1,156 | 909 / 935 |
+| Maintenance (s) | 317 / 400 | 209 / 216 |
+| Spool (s) | 147 / 152 | 141 / 142 |
+| Repack (s) | 143 / 230 | 43 / 50 |
+| Full-history journal count (s) | 234 / 250 | 236 / 252 |
+| Sitegen (s) | 98 / 113 | 126 / 134 |
+| Prior tick's journal append (MB) | 3.57 / 6.57 | 3.07 / 5.84 |
+| Selected series | 28 / 35 | 28 / 33 |
+| File bytes hashed (MB) | 10,300 / 15,713 | 52 / 65 |
+| External file payloads read (MB) | 9,983 / 15,368 | 27 / 41 |
+| Inline bytes spooled (MB) | 542 / 578 | 247 / 272 |
+| New pack writes (MB) | 47 / 64 | 47 / 61 |
+| Logical reads, `rchar` (MB) | 26,157 / 27,061 | 24,209 / 24,571 |
+| Physical reads (MB) | 2.2 / 31.6 | 7.0 / 58.7 |
+| Physical writes (MB) | 1,070 / 1,115 | 779 / 815 |
+| Peak allocation (logged MB) | 1,889 / 1,904 | 1,905 / 1,916 |
+
+The 20 warm ticks skipped 237.59 GB of whole file leaves and hashed
+1.04 GB. Across 529 file selections, the planner found 304 matching
+prefixes; the other 225 were too short. There were no history-limit,
+missing-predecessor or layout misses.
+Maintenance stayed between 196 and 218 seconds as the selected files
+ranged from 10.29 to 15.75 GB (skipped plus hashed bytes).
+
+As a load check, each warm tick in order was paired with the unused full
+tick minimizing the sum of absolute log ratios for the prior journal append
+and selected file bytes. All 20 pairs favored incremental mode for both
+maintenance and total time. The paired full medians were 315 and 927
+seconds. Time of day matters too: during the same UTC hours a day earlier
+on 0.323.243, Sitegen already took 125 seconds and the complete tick 931
+seconds (17 runs). Physical reads rose across the whole tick, but the
+maintenance step's median fell from 139 kB to 4 kB.
+
+The largest remaining maintenance cost is waiting for the shared Delta
+stream: 135 seconds of the 141-second spool. Tables account for 91% of
+spooled bytes; the counters do not attribute stream time by type. The
+deliberate journal count still set the allocation peak in all 20 runs.
+
+**Next:** Compare matched 24-hour windows and repeat as history grows.
+Keep daily audit duration and delayed ticks separate. Table prefix reuse
+remains open.
 
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
-| [incremental-pack-maintenance-plan.md](incremental-pack-maintenance-plan.md) | [2026-12-18 · `a299fd21`](https://github.com/jmacd/watertown/blob/a299fd21f142b32d83a03d8c7b32d233de97885a/docs/planning/0109-selfmon-incremental-packing/incremental-pack-maintenance-plan.md) | Pending |
+| [incremental-pack-maintenance-plan.md](incremental-pack-maintenance-plan.md) | [2026-12-18 · `a299fd21`](https://github.com/jmacd/watertown/blob/a299fd21f142b32d83a03d8c7b32d233de97885a/docs/planning/0109-selfmon-incremental-packing/incremental-pack-maintenance-plan.md) | [jmacd/watertown#244](https://github.com/jmacd/watertown/pull/244) on 2026-12-19 |
 
-Previous: [0108 Five-minute water monitoring](../0108-five-minute-water-monitoring/README.md) · [Planning history](../README.md#revisiting-selfmon)
+Previous: [0108 Five-minute water monitoring](../0108-five-minute-water-monitoring/README.md) · [Planning history](../README.md#revisiting-selfmon) · Next: [0110 Semantic instrumentation and agent-assisted observability](../0110-semantic-instrumentation/README.md)

@@ -18,6 +18,10 @@ Keep asset URLs under the configured base path and use hosting with WASM/
 module MIME support. Export only data suitable for every site visitor:
 browser queries are not server-side authorization.
 
+The [monitoring tiles](shortcodes.md#monitoring-tiles) fetch a version 4
+`status.json` directly. They render inline SVG without a Parquet export,
+DuckDB or Vega. Refreshing a report does not collect new readings.
+
 `chart` draws time/value series; the range argument or
 `site.default_range` chooses the initial range, clamped to available data.
 `metric_registry` controls counter/rate/gauge transformations; counter plots

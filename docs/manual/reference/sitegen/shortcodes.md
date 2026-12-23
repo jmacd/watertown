@@ -26,6 +26,7 @@ captures, content lists, exports, and configured metadata.
 | `content_nav` | `content` names the content stage; renders ordered, active-page-aware navigation. |
 | `figure` | `src`, optional `caption` and `float` (`left` / `right`); emits a figure, not a file copy. |
 | `blog_grid` | `content` stage and `section` filter; visible dated entries form cards. |
+| `monitor_status` | Required `src` is a same-origin report path starting with `/`. Optional `title` labels the loading and error messages. |
 | `pond_status_grid` | Build-time configured status records and refresh label; no arguments. |
 | `source` | Documentation-only literal inclusion: `path`, optional `region` and `language`, described below. |
 | `data_table` | Build-time pivot of a `matrix` panel, optionally filtered by `series`. |
@@ -56,6 +57,36 @@ unless `layout="columns"`. Charts stack colored series only. Set `series`
 on either shortcode for a single series; the chart then uses that series'
 trend by default. Nulls break the line. A panel requires one amount per
 period and series; missing cells, duplicate cells and unknown series fail.
+
+## Monitoring tiles
+
+Place one shortcode per [monitor report](../factories/monitor-report.md)
+on a `page` layout:
+
+```text
+{{ monitor_status src="/reports/station/status.json" title="Station" /}}
+```
+
+Sitegen includes the shared JavaScript and stylesheet once per page.
+Serve the JSON at the specified path on the same origin, independently
+of the site build. `src` and the report's check links are relative to the
+origin root, even when the site lives under a prefix.
+
+The browser fetches the report on page load and once a minute while
+visible. Cards link to the configured detail pages. The reported state
+and reason come from the monitor. The sparkline uses observation times,
+oldest on the left and now on the right. Empty space after the last point
+shows missing recent observations. A short-window mean can have an hour
+of display history even when the check window is empty.
+
+A report older than six hours is labeled stale. A healthy check also
+ages to stale if its last observation leaves the check window before the
+next report. The tile identifies the last reported state in either case.
+A failed refresh shows a warning and keeps the last readable report.
+
+Older version 4 reports still display their summary without the new
+evidence. This shortcode reads sensor reports only. Use `pond_status_grid`
+for build-time service summaries from the journal.
 
 ## Daily stacked areas
 

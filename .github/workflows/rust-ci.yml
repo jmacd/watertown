@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/init-sprintr.sh
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -48,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - run: bash scripts/init-sprintr.sh
       
       - name: Free up disk space
         run: |
@@ -91,6 +93,15 @@ jobs:
       
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Check recorded partition stream lifecycle
+        run: cargo test --locked -p utilities --features sprintr recording_plan::tests
+
+      - name: Check automatic recording admission
+        run: cargo test --locked -p cmd --features sprintr --bin pond recording::spool::tests
+
+      - name: Check command results after recorder failure
+        run: cargo test --locked -p cmd --features sprintr --test sprintr_failure
 
       - name: Validate typed documentation and build same-revision renderer
         run: |
@@ -196,6 +207,7 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/init-sprintr.sh
       
       - name: Set up Podman
         run: |
@@ -278,6 +290,9 @@ jobs:
             echo "::error::Expected '${EXPECTED}', got '${ACTUAL}'" >&2
             exit 1
           fi
+          podman run --rm --entrypoint /bin/sh \
+            -v "$PWD/scripts/check-sprintr-package.sh:/check-sprintr.sh:ro" \
+            "$IMAGE" /check-sprintr.sh
 
       - name: Push container image
         id: push
@@ -414,6 +429,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - run: bash scripts/init-sprintr.sh
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
@@ -453,7 +470,9 @@ jobs:
           # Bake the same version into the packaged binary so `pond --version`
           # matches the deb version.
           WATERTOWN_VERSION: ${{ needs.version.outputs.version }}
-        run: cargo deb -p cmd --deb-version "${{ needs.version.outputs.version }}"
+        run: |
+          cargo build --locked --release -p cmd --bin pond --features sprintr
+          cargo deb -p cmd --no-build --deb-version "${{ needs.version.outputs.version }}"
 
       - name: Verify binary glibc requirement is bookworm-compatible
         run: |
@@ -485,6 +504,7 @@ jobs:
           EXPECTED="pond ${{ needs.version.outputs.version }}"
           podman run --rm \
             -v "$PWD/target/debian:/debs:ro" \
+            -v "$PWD/scripts/check-sprintr-package.sh:/check-sprintr.sh:ro" \
             -e "DEB=/debs/${DEB}" \
             -e "EXPECTED=${EXPECTED}" \
             debian:bookworm-slim \
@@ -497,6 +517,7 @@ jobs:
                 echo "Expected ${EXPECTED}, got ${ACTUAL}" >&2
                 exit 1
               fi
+              sh /check-sprintr.sh
             '
 
       - name: Extract metadata

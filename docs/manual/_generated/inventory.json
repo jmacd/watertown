@@ -8830,6 +8830,7 @@
     "shortcode:explore",
     "shortcode:figure",
     "shortcode:log_viewer",
+    "shortcode:monitor_status",
     "shortcode:nav_list",
     "shortcode:overlay_chart",
     "shortcode:pond_status_grid",

@@ -32,10 +32,6 @@ pub fn pond_session_with_batch_size(batch_size: usize) -> Result<SessionContext>
     with_config(pond_config().with_batch_size(batch_size))
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "root query session installs the production memory pool and cache manager"
-)]
 fn with_config(config: SessionConfig) -> Result<SessionContext> {
     let limit_mb = match std::env::var("POND_MEMORY_LIMIT_MB") {
         Err(std::env::VarError::NotPresent) => 512,
@@ -61,6 +57,8 @@ fn with_config(config: SessionConfig) -> Result<SessionContext> {
     let cache = CacheManagerConfig::default()
         .with_file_statistics_cache_limit(32 * 1024 * 1024)
         .with_list_files_cache_limit(32 * 1024 * 1024);
+    #[cfg(feature = "sprintr")]
+    let cache = crate::recording_cache::observe(cache);
     let runtime = RuntimeEnvBuilder::new()
         .with_cache_manager(cache)
         .with_memory_pool(Arc::new(FairSpillPool::new(bytes)))
@@ -69,16 +67,33 @@ fn with_config(config: SessionConfig) -> Result<SessionContext> {
         "DataFusion session: FairSpillPool {limit_mb} MiB, {} target partitions",
         config.target_partitions()
     );
-    Ok(SessionContext::new_with_config_rt(config, runtime))
+    Ok(session(config, runtime))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "construct root and isolated sessions with their designated config and runtime"
+)]
+fn session(
+    config: SessionConfig,
+    runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+) -> SessionContext {
+    #[cfg(feature = "sprintr")]
+    if crate::recording::active() {
+        let state = datafusion::execution::SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .with_physical_optimizer_rule(Arc::new(crate::recording_plan::ObservePlan))
+            .build();
+        return SessionContext::new_with_state(state);
+    }
+    SessionContext::new_with_config_rt(config, runtime)
 }
 
 /// Fresh catalog for temporary names, with the parent's planner options,
 /// memory pool, caches and object-store registrations.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "child sessions must inherit their parent's entire config and runtime"
-)]
 #[must_use]
 pub fn isolated(parent: &SessionContext) -> SessionContext {
-    SessionContext::new_with_config_rt(parent.state().config().clone(), parent.runtime_env())
+    session(parent.state().config().clone(), parent.runtime_env())
 }

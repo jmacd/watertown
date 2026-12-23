@@ -25,6 +25,13 @@ use tinyfs::PersistenceLayer;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+struct ResolvedGet<'a> {
+    file_id: tinyfs::FileID,
+    info: tinyfs::FileVersionInfo,
+    resolved: Option<Box<dyn tinyfs::ResolvedFileVersion + 'a>>,
+    meta: ObjectMeta,
+}
+
 fn object_meta(
     location: ObjectPath,
     info: &tinyfs::FileVersionInfo,
@@ -59,42 +66,231 @@ fn object_meta(
 pub struct TinyFsObjectStore<P: PersistenceLayer> {
     /// Persistence layer for dynamic file discovery and version access
     persistence: P,
+    #[cfg(feature = "sprintr")]
+    trace: Arc<crate::recording_io::StoreTrace>,
 }
 
 impl<P: PersistenceLayer> TinyFsObjectStore<P> {
     /// Create a new TinyFS ObjectStore from any PersistenceLayer
     #[must_use]
     pub fn new(persistence: P) -> Self {
-        Self { persistence }
+        Self {
+            persistence,
+            #[cfg(feature = "sprintr")]
+            trace: Arc::default(),
+        }
     }
 
-    /// Extract node ID from ObjectStore path
-    ///
-    /// Expected formats:
-    /// Parse versioned path to extract series_id and version number using canonical parser
-    /// Returns (series_key, version_number) where series_key is for registry lookup
-    fn parse_versioned_path(
+    async fn resolve_get(
         &self,
-        path: &ObjectPath,
-    ) -> ObjectStoreResult<(String, Option<tinyfs::RecordName>)> {
-        let path_str = path.as_ref();
+        location: &ObjectPath,
+        options: &GetOptions,
+        parsed: Result<TinyFsPath, String>,
+    ) -> ObjectStoreResult<ResolvedGet<'_>> {
+        let parsed_path = parsed.map_err(|err| object_store::Error::Generic {
+            store: "TinyFS",
+            source: err.into(),
+        })?;
+        let version_num = parsed_path.version;
+        debug!("ObjectStore get_opts called for location: {location}, version: {version_num:?}");
+        let head = options.head;
+        let range = format!("{:?}", options.range);
+        let if_match = format!("{:?}", options.if_match);
+        let if_none_match = format!("{:?}", options.if_none_match);
+        debug!(
+            "ObjectStore get_opts options: head={head}, range={range}, if_match={if_match}, if_none_match={if_none_match}"
+        );
 
-        // Use canonical parser for consistency
-        match parse_tinyfs_path(path_str, self.persistence.pond_uuid()) {
-            Ok(parsed) => {
-                // Create series key using FileID components
-                let series_key = format!(
-                    "node/{}/part/{}",
-                    parsed.file_id.node_id(),
-                    parsed.file_id.part_id()
-                );
-                Ok((series_key, parsed.version))
+        // HEAD and conditional requests must check metadata before reading even
+        // inline content. Ordinary exact-version reads can reuse one resolution.
+        let resolved = if let Some(version) = version_num
+            && !options.head
+            && options.if_match.is_none()
+            && options.if_none_match.is_none()
+            && options.if_modified_since.is_none()
+            && options.if_unmodified_since.is_none()
+        {
+            Some(
+                self.persistence
+                    .resolve_file_version(parsed_path.file_id, version)
+                    .await
+                    .map_err(|error| object_store::Error::Generic {
+                        store: "TinyFS",
+                        source: format!("Failed to resolve file version {version}: {error}").into(),
+                    })?
+                    .ok_or_else(|| object_store::Error::NotFound {
+                        path: location.to_string(),
+                        source: "No file versions found".into(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let info = if let Some(version) = &resolved {
+            Some(version.info().clone())
+        } else {
+            match version_num {
+                Some(version) => self
+                    .persistence
+                    .file_version_info(parsed_path.file_id, version)
+                    .await
+                    .map_err(|e| object_store::Error::Generic {
+                        store: "TinyFS",
+                        source: format!("Failed to read file version {version} metadata: {e}")
+                            .into(),
+                    })?,
+                None => self
+                    .persistence
+                    .list_file_versions(parsed_path.file_id)
+                    .await
+                    .map_err(|e| object_store::Error::Generic {
+                        store: "TinyFS",
+                        source: format!("Failed to list file versions: {e}").into(),
+                    })?
+                    .into_iter()
+                    .max_by_key(tinyfs::FileVersionInfo::record_name),
             }
-            Err(err) => Err(object_store::Error::Generic {
-                store: "TinyFS",
-                source: err.into(),
-            }),
         }
+        .ok_or_else(|| object_store::Error::NotFound {
+            path: location.to_string(),
+            source: "No file versions found".into(),
+        })?;
+        if let Some(version) = version_num
+            && info.record_name() != version
+        {
+            return Err(object_store::Error::NotFound {
+                path: location.to_string(),
+                source: format!("Version {version} not found").into(),
+            });
+        }
+
+        Ok(ResolvedGet {
+            file_id: parsed_path.file_id,
+            meta: object_meta(location.clone(), &info)?,
+            info,
+            resolved,
+        })
+    }
+
+    async fn get_body(
+        &self,
+        options: &GetOptions,
+        get: ResolvedGet<'_>,
+    ) -> ObjectStoreResult<GetResult> {
+        let ResolvedGet {
+            file_id,
+            info,
+            resolved,
+            meta: object_meta,
+        } = get;
+        let size = object_meta.size;
+        debug!("ObjectStore file metadata - size: {size}");
+        options.check_preconditions(&object_meta)?;
+
+        // If this is a head request, return metadata only
+        if options.head {
+            return Ok(GetResult {
+                meta: object_meta.clone(),
+                payload: object_store::GetResultPayload::Stream(futures::stream::empty().boxed()),
+                range: 0..object_meta.size,
+                attributes: Default::default(),
+            });
+        }
+
+        let version_to_read = info.record_name();
+        drop(info);
+
+        let response_range = match options.range.as_ref() {
+            Some(range) => range
+                .as_range(size)
+                .map_err(|source| object_store::Error::Generic {
+                    store: "TinyFS",
+                    source: format!("Invalid range for object of size {size}: {source}").into(),
+                })?,
+            None => 0..size,
+        };
+
+        if options.range.is_some() {
+            debug!(
+                "ObjectStore reading version {version_to_read} range {response_range:?} from {}",
+                file_id
+            );
+            let bytes = match resolved {
+                Some(version) => version.read_range(response_range.clone()).await,
+                None => {
+                    self.persistence
+                        .read_file_version_range(file_id, version_to_read, response_range.clone())
+                        .await
+                }
+            }
+            .map_err(|e| object_store::Error::Generic {
+                store: "TinyFS",
+                source: format!(
+                    "Failed to read version {version_to_read} range {response_range:?}: {e}"
+                )
+                .into(),
+            })?;
+            utilities::pond_trace_event!(
+                "read {} bytes from {} at {} of {}",
+                utilities::recording::bytes_read = bytes.len() as u64,
+                utilities::recording::object =
+                    utilities::recording::detail(object_meta.location.as_ref()),
+                utilities::recording::byte_offset = response_range.start,
+                utilities::recording::object_size = size
+            );
+            return Ok(GetResult {
+                meta: object_meta,
+                payload: object_store::GetResultPayload::Stream(
+                    futures::stream::once(async move { Ok(bytes) }).boxed(),
+                ),
+                range: response_range,
+                attributes: Default::default(),
+            });
+        }
+
+        let mut reader = match resolved {
+            Some(version) => version.open().await,
+            None => {
+                self.persistence
+                    .open_file_version(file_id, version_to_read)
+                    .await
+            }
+        }
+        .map_err(|e| object_store::Error::Generic {
+            store: "TinyFS",
+            source: format!("Failed to open version {}: {}", version_to_read, e).into(),
+        })?;
+
+        _ = reader
+            .seek(std::io::SeekFrom::Start(response_range.start))
+            .await
+            .map_err(|e| object_store::Error::Generic {
+                store: "TinyFS",
+                source: format!(
+                    "Failed to seek version {version_to_read} to {}: {e}",
+                    response_range.start
+                )
+                .into(),
+            })?;
+
+        let bytes_to_read = response_range.end - response_range.start;
+        let stream = ReaderStream::new(reader.take(bytes_to_read)).map_err(move |e| {
+            object_store::Error::Generic {
+                store: "TinyFS",
+                source: format!("Failed to stream version {version_to_read}: {e}").into(),
+            }
+        });
+
+        debug!(
+            "ObjectStore streaming version {version_to_read}, range {response_range:?}, logical size {size}"
+        );
+
+        Ok(GetResult {
+            meta: object_meta.clone(),
+            payload: object_store::GetResultPayload::Stream(stream.boxed()),
+            range: response_range,
+            attributes: Default::default(),
+        })
     }
 }
 
@@ -149,196 +345,54 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         location: &ObjectPath,
         options: GetOptions,
     ) -> ObjectStoreResult<GetResult> {
-        let path = location.as_ref();
-        debug!("ObjectStore get_opts called for path: {path}");
-        let (series_key, version_num) = self.parse_versioned_path(location)?;
-        debug!(
-            "ObjectStore get_opts called for location: {location}, series_key: {series_key}, version: {version_num:?}"
+        let parsed = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid());
+        #[cfg(feature = "sprintr")]
+        if utilities::recording::active() {
+            let address = parsed.as_ref().ok();
+            if let Some(mut request) = self.trace.get(
+                address.map(|p| p.file_id),
+                address.and_then(|p| p.version),
+                location.as_ref(),
+                &options,
+            ) {
+                let get = request
+                    .run(self.resolve_get(location, &options, parsed))
+                    .await?;
+                request.resolved(&self.trace, get.file_id, &get.info, &get.meta);
+                let result = request.run(self.get_body(&options, get)).await?;
+                return Ok(request.response(result, options.head, options.range.is_some()));
+            }
+        }
+        let get = self.resolve_get(location, &options, parsed).await?;
+        self.get_body(&options, get).await
+    }
+
+    #[cfg(feature = "sprintr")]
+    async fn get_ranges(
+        &self,
+        location: &ObjectPath,
+        ranges: &[std::ops::Range<u64>],
+    ) -> ObjectStoreResult<Vec<bytes::Bytes>> {
+        use object_store::{OBJECT_STORE_COALESCE_DEFAULT, ObjectStoreExt, coalesce_ranges};
+        // Use ObjectStore's default coalescer; only get_opts accounts for bytes.
+        let fetch = coalesce_ranges(
+            ranges,
+            |range| self.get_range(location, range),
+            OBJECT_STORE_COALESCE_DEFAULT,
         );
-        let head = options.head;
-        let range = format!("{:?}", options.range);
-        let if_match = format!("{:?}", options.if_match);
-        let if_none_match = format!("{:?}", options.if_none_match);
-        debug!(
-            "ObjectStore get_opts options: head={head}, range={range}, if_match={if_match}, if_none_match={if_none_match}"
-        );
-
-        // Parse the path to get node_id and part_id for dynamic discovery
-        let parsed_path = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid())
-            .map_err(|err| object_store::Error::Generic {
-                store: "TinyFS",
-                source: err.into(),
-            })?;
-
-        // HEAD and conditional requests must check metadata before reading even
-        // inline content. Ordinary exact-version reads can reuse one resolution.
-        let resolved = if let Some(version) = version_num
-            && !options.head
-            && options.if_match.is_none()
-            && options.if_none_match.is_none()
-            && options.if_modified_since.is_none()
-            && options.if_unmodified_since.is_none()
-        {
-            Some(
-                self.persistence
-                    .resolve_file_version(parsed_path.file_id, version)
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "TinyFS",
-                        source: format!("Failed to resolve file version {version}: {error}").into(),
-                    })?
-                    .ok_or_else(|| object_store::Error::NotFound {
-                        path: location.to_string(),
-                        source: "No file versions found".into(),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let metadata;
-        let info = if let Some(version) = &resolved {
-            version.info()
-        } else {
-            metadata = match version_num {
-                Some(version) => self
-                    .persistence
-                    .file_version_info(parsed_path.file_id, version)
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "TinyFS",
-                        source: format!("Failed to read file version {version} metadata: {e}")
-                            .into(),
-                    })?,
-                None => self
-                    .persistence
-                    .list_file_versions(parsed_path.file_id)
-                    .await
-                    .map_err(|e| object_store::Error::Generic {
-                        store: "TinyFS",
-                        source: format!("Failed to list file versions: {e}").into(),
-                    })?
-                    .into_iter()
-                    .max_by_key(tinyfs::FileVersionInfo::record_name),
-            }
-            .ok_or_else(|| object_store::Error::NotFound {
-                path: location.to_string(),
-                source: "No file versions found".into(),
-            })?;
-            &metadata
-        };
-
-        let version_to_read = info.record_name();
-        if let Some(version) = version_num
-            && version != version_to_read
-        {
-            return Err(object_store::Error::NotFound {
-                path: location.to_string(),
-                source: format!("Version {version} not found").into(),
-            });
+        if !utilities::recording::active() {
+            return fetch.await;
         }
-
-        let object_meta = object_meta(location.clone(), info)?;
-        let size = object_meta.size;
-        debug!("ObjectStore file metadata - size: {size}");
-        options.check_preconditions(&object_meta)?;
-
-        // If this is a head request, return metadata only
-        if options.head {
-            return Ok(GetResult {
-                meta: object_meta.clone(),
-                payload: object_store::GetResultPayload::Stream(futures::stream::empty().boxed()),
-                range: 0..object_meta.size,
-                attributes: Default::default(),
-            });
+        let address = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid()).ok();
+        match self.trace.batch(
+            address.as_ref().map(|p| p.file_id),
+            address.and_then(|p| p.version),
+            location.as_ref(),
+            ranges,
+        ) {
+            Some(request) => request.batch(fetch).await,
+            None => fetch.await,
         }
-
-        let response_range = match options.range.as_ref() {
-            Some(range) => range
-                .as_range(size)
-                .map_err(|source| object_store::Error::Generic {
-                    store: "TinyFS",
-                    source: format!("Invalid range for object of size {size}: {source}").into(),
-                })?,
-            None => 0..size,
-        };
-
-        if options.range.is_some() {
-            debug!(
-                "ObjectStore reading version {version_to_read} range {response_range:?} from {}",
-                parsed_path.file_id
-            );
-            let bytes = match resolved {
-                Some(version) => version.read_range(response_range.clone()).await,
-                None => {
-                    self.persistence
-                        .read_file_version_range(
-                            parsed_path.file_id,
-                            version_to_read,
-                            response_range.clone(),
-                        )
-                        .await
-                }
-            }
-            .map_err(|e| object_store::Error::Generic {
-                store: "TinyFS",
-                source: format!(
-                    "Failed to read version {version_to_read} range {response_range:?}: {e}"
-                )
-                .into(),
-            })?;
-            return Ok(GetResult {
-                meta: object_meta,
-                payload: object_store::GetResultPayload::Stream(
-                    futures::stream::once(async move { Ok(bytes) }).boxed(),
-                ),
-                range: response_range,
-                attributes: Default::default(),
-            });
-        }
-
-        let mut reader = match resolved {
-            Some(version) => version.open().await,
-            None => {
-                self.persistence
-                    .open_file_version(parsed_path.file_id, version_to_read)
-                    .await
-            }
-        }
-        .map_err(|e| object_store::Error::Generic {
-            store: "TinyFS",
-            source: format!("Failed to open version {}: {}", version_to_read, e).into(),
-        })?;
-
-        _ = reader
-            .seek(std::io::SeekFrom::Start(response_range.start))
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "TinyFS",
-                source: format!(
-                    "Failed to seek version {version_to_read} to {}: {e}",
-                    response_range.start
-                )
-                .into(),
-            })?;
-
-        let bytes_to_read = response_range.end - response_range.start;
-        let stream = ReaderStream::new(reader.take(bytes_to_read)).map_err(move |e| {
-            object_store::Error::Generic {
-                store: "TinyFS",
-                source: format!("Failed to stream version {version_to_read}: {e}").into(),
-            }
-        });
-
-        debug!(
-            "ObjectStore streaming version {version_to_read}, range {response_range:?}, logical size {size}"
-        );
-
-        Ok(GetResult {
-            meta: object_meta.clone(),
-            payload: object_store::GetResultPayload::Stream(stream.boxed()),
-            range: response_range,
-            attributes: Default::default(),
-        })
     }
 
     fn delete_stream(
@@ -372,6 +426,17 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         let prefix_str = prefix.as_ref().map(|p| p.as_ref()).unwrap_or("None");
         debug!("ObjectStore list called with prefix: {prefix_str}");
 
+        #[cfg(feature = "sprintr")]
+        let request = if utilities::recording::active() {
+            let id = prefix
+                .as_deref()
+                .and_then(|p| extract_node_and_part_ids_from_path(p, pond_id));
+            self.trace.list(id, prefix.as_deref())
+        } else {
+            None
+        };
+        #[cfg(feature = "sprintr")]
+        let trace = request.as_ref().map(|_| Arc::clone(&self.trace));
         let stream = async_stream::stream! {
             // Parse the prefix to extract both node_id and part_id for dynamic discovery
             if let Some(ref prefix_str) = prefix {
@@ -401,7 +466,12 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                                 }
 
                                 debug!("ObjectStore yielding ObjectMeta: path={version_path}, size={}", version_info.size);
-                                yield object_meta(ObjectPath::from(version_path), &version_info);
+                                let meta = object_meta(ObjectPath::from(version_path), &version_info);
+                                #[cfg(feature = "sprintr")]
+                                if let (Some(trace), Ok(meta)) = (&trace, &meta) {
+                                    _ = trace.metadata(file_id, &version_info, meta);
+                                }
+                                yield meta;
                             }
                         }
                         Err(e) => {
@@ -420,6 +490,10 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             }
         };
 
+        #[cfg(feature = "sprintr")]
+        if let Some(request) = request {
+            return request.stream(stream.boxed(), |_| {});
+        }
         stream.boxed()
     }
 
@@ -575,6 +649,11 @@ pub fn register_tinyfs_object_store<P: PersistenceLayer + Clone + 'static>(
     _ = ctx
         .runtime_env()
         .register_object_store(&url, object_store.clone());
+    #[cfg(feature = "sprintr")]
+    ctx.state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::clone(&object_store.trace));
 
     debug!("Registered TinyFS ObjectStore with SessionContext - ready for any TinyFS path");
     Ok(object_store)
@@ -794,6 +873,76 @@ mod tests {
 
         let bytes = store.get_range(&path, 30..100).await.unwrap();
         assert_eq!(bytes.as_ref(), &content[30..]);
+    }
+
+    #[cfg(feature = "sprintr")]
+    #[test]
+    fn recorded_reads_keep_coalescing_and_charge_only_returned_bytes() {
+        use utilities::sprintr::{Argument, Logger, Message, span};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let (store, _, path, content) = rt.block_on(test_store());
+            let parent = span!("read file");
+            let body = parent.in_scope(|| {
+                rt.block_on(async {
+                    _ = store.head(&path).await.unwrap();
+                    let parts = store.get_ranges(&path, &[10..12, 14..16]).await.unwrap();
+                    assert_eq!(parts[0].as_ref(), &content[10..12]);
+                    assert_eq!(parts[1].as_ref(), &content[14..16]);
+                    _ = store.get_range(&path, 30..100).await.unwrap();
+                    assert!(store.get_range(&path, 50..60).await.is_err());
+                    drop(store.get(&path).await.unwrap());
+                    store.get(&path).await.unwrap()
+                })
+            });
+            assert_eq!(rt.block_on(body.bytes()).unwrap().as_ref(), content);
+        });
+        let events: Vec<Message> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut intervals = Vec::new();
+        let mut targets = std::collections::HashSet::new();
+        for event in &events {
+            if let [
+                Argument::Unsigned(bytes),
+                Argument::String(_),
+                Argument::Unsigned(offset),
+                Argument::Unsigned(_),
+            ] = event.args.as_slice()
+            {
+                assert!(
+                    event.context["watertown.io.request"]
+                        .external()
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(
+                    event.context["watertown.io.version"]
+                        .external()
+                        .unwrap()
+                        .is_some()
+                );
+                _ = targets.insert(&event.context["watertown.io.target"].entity);
+                intervals.push((*offset, *bytes));
+            }
+        }
+        assert_eq!(targets.len(), 1);
+        assert_eq!(intervals, [(10, 6), (30, 6), (0, 36)]);
+        for status in ["cancelled", "failed"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.args == [Argument::String(status.into())])
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate proposals addressed alert evidence and [Selfmon maintenance costs](#revisiting-selfmon). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon) and [the cost of recording diagnostic evidence](#semantic-instrumentation). |
 
 ## Reading the dates and outcomes
 
@@ -180,18 +180,52 @@ The OTLP retrospective and debt ledger describe one investigation, its repairs a
 
 The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
 
+The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) adds status evidence and a Sitegen renderer on the development branch. Resume with Caspar staging after the Watertown PR merges. Stable alert links and five-minute ingestion remain open.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0107 | 2026-12-03 | [December 2026 cleanup](0107-cleanup-dec-2026/README.md) | Implemented with deferrals |
-| 0108 | 2026-12-15 | [Five-minute water monitoring](0108-five-minute-water-monitoring/README.md) | Proposed |
+| 0108 | 2026-12-15 | [Five-minute water monitoring](0108-five-minute-water-monitoring/README.md) | Partial |
 
 ## Revisiting Selfmon
 
-November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. An opt-in file packer now retains complete objects and leaves historical payload checks to a separate full audit. Container tests cover fixed-tail cost, recovery and corruption detection. Watershop qualification is pending.
+November's work made it cheaper to find series that needed packing. December's measurements showed that a small append still caused maintenance to read and rebuild much of the series. Watershop enabled incremental file packing on December 19 after a successful baseline audit. Median maintenance fell from 317 to 209 seconds in the first warm comparison. Full verification is scheduled separately each day. Longer comparisons as history grows are pending.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0109 | 2026-12-18 | [Incremental pack maintenance](0109-selfmon-incremental-packing/README.md) | Partial |
+
+## Semantic instrumentation
+
+**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-22 UTC.** [Sprintr merged](https://github.com/jmacd/sprintr/pull/4). The [Watertown producer](https://github.com/jmacd/watertown/pull/245) passed local Parquet readback and recorder failure checks. Next, verify the published artifacts and compare two supervised reads on `water-staging` before enabling scheduled capture.
+
+Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, explicit [identity scopes](0110-semantic-instrumentation/semantic-instrumentation-plan.md#which-bank-issued-the-account-number), first-use definitions and explicit sharing.
+
+Watertown would start with statements. The [compiled entity model](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-the-entity-model-with-the-callsites) would support an interactive map and optional change controls for monitored events. [Context-specific sampling](0110-semantic-instrumentation/semantic-instrumentation-plan.md#choose-detail-in-context) would let operators follow selected work and defer retention decisions until an operation finishes.
+
+The [opt-in recorder](0110-semantic-instrumentation/semantic-instrumentation-plan.md#continuous-recording-batch-once-in-the-telemetry-pipeline) sends events from all threads through one channel, batches once and appends to open files through DFE's Parquet writer manager. A future [live diagnostic query](0110-semantic-instrumentation/semantic-instrumentation-plan.md#compile-a-query-into-a-live-diagnostic) could specify which events to capture and how to sample them.
+
+The first [direct OTAP baseline](0110-semantic-instrumentation/README.md#direct-otap-baseline) found no warmed SDK allocations for scalar statements or prepared context. [Preparing entity references at publication](0110-semantic-instrumentation/README.md#published-entity-references) reduced repeated use from eight SDK allocations per call to zero. Bare record references still allocate four times per call.
+
+The [first rollup comparison](0110-semantic-instrumentation/README.md#watertown-rollup-baseline) identified the cost of closing thousands of small files. In the [matched pipeline comparison](0110-semantic-instrumentation/README.md#mixed-thread-parquet-recording), the append took a median 157 ms off, 181 ms with the pipeline and 794 ms with synchronous recording. The pipeline published four files for 2,749 events.
+
+The [caller stack comparison](0110-semantic-instrumentation/README.md#caller-stacks-and-event-handoff) measured the added cost of ten frames separately. The pipeline kept the same event and file counts at both depths. Native caller capture remains configurable independently of the writer.
+
+The [contention comparison](0110-semantic-instrumentation/README.md#producer-contention) found that four workers copying through the shared writer took 720 ns/event versus 173 ns/event with independent writers. A scheduled one-row append recorded 3,998 events with 1.64 ms of summed lock wait and no rejected events.
+
+With [independent producers](0110-semantic-instrumentation/README.md#independent-producers), threads log an entity once and share its accepted reference. Four-worker burst throughput through one queue rose 3.4 times. Small rollup and materialization timings were similar with either encoder.
+
+`pond` retains [two recording forms](0110-semantic-instrumentation/README.md#two-recording-forms): threaded OTAP Parquet by default when recording is requested, and legible Sprintr JSON Lines for replay or embedding in another log. Both captured 2,749 append events. At ten frames the JSON file used 3,253,440 bytes versus 471,732 bytes across the four Parquet files.
+
+The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressure) exposed rejections even with a running consumer. [Debug recordings](0110-semantic-instrumentation/README.md#blocking-debug-recordings) now wait for row and payload capacity. All six local pressure cases drained every event. Sampling and nonblocking drops remain separate future work.
+
+[Recorder failures](0110-semantic-instrumentation/README.md#recording-failures) leave the command result intact. Partial output carries an `INCOMPLETE` marker when storage permits, independently of whether the command succeeded.
+
+The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr on the development branch. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
 
 ## Current references
 

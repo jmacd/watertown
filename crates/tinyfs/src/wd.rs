@@ -673,7 +673,7 @@ impl WD {
     ) -> Result<Pin<Box<dyn crate::file::AsyncReadSeek>>> {
         let (_, lookup) = self.resolve_path(path).await?;
         match lookup {
-            Lookup::Found(node) => node.as_file().await?.async_reader_bounded(bounds).await,
+            Lookup::Found(node) => node.open_reader_bounded(bounds).await,
             Lookup::NotFound(full_path, _) => Err(Error::not_found(&full_path)),
             Lookup::Empty(_) => Err(Error::empty_path()),
         }

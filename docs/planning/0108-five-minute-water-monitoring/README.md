@@ -1,20 +1,31 @@
 # 0108 - Five-minute water monitoring
 
-**Proposed** · First record: 2026-12-15 (UTC)
+**Partial** · First record: 2026-12-15 (UTC)
 
 An operator opening a pressure alert after the pressure recovers needs to see both the drop and the recovery. A report that only shows the latest state loses the evidence for the original alarm.
 
-This is part two of [post-commit monitoring](../0102-post-commit-monitoring/README.md). The existing five-minute job reevaluates the last committed data. The new proposal would schedule [log ingestion](../0053-logfile-ingest/README.md) every five minutes and preserve the readings behind each alert without accelerating [site export](../0083-site-export-memory/README.md).
+This is part two of [post-commit monitoring](../0102-post-commit-monitoring/README.md). The existing five-minute job reevaluates the last committed data. The [original proposal](five-minute-water-monitoring-plan.md) would schedule [log ingestion](../0053-logfile-ingest/README.md) every five minutes and preserve the readings behind each alert without accelerating [site export](../0083-site-export-memory/README.md).
 
 **At handoff:** [`d00c1aff`][d00c1aff] added the plan. The next merge, [`ad2a76ae`][ad2a76ae], changed dependencies and chart assets. [Watershop still scheduled water ingestion hourly](https://github.com/jmacd/caspar.water/blob/5b9bedd/terraform/station/watershop/watershop.tf#L51-L68). Neither the new cadence nor the evidence view was implemented. The [December cleanup](../0107-cleanup-dec-2026/README.md) tracked the separate problem of delivering the latest reports to the public site.
+
+**2026-12-22 — [Pressure alert delivery](pressure-alert-delivery-plan.md).** For the first release, assume Watershop can remain the single point of failure for fresh readings. During an outage, show the last observation time and the gap, preserve existing alert evidence and catch up on restart. Defer an independent gateway feed unless live pressure detection during outages becomes a requirement.
+
+## First implementation
+
+**2026-12-22 UTC, development branch.** [Status evidence](https://github.com/jmacd/watertown/commit/1a4d59817e64b905f76fdf3de2ed09f2dc591337) explains each decision. [One-hour pressure history](https://github.com/jmacd/watertown/commit/c4482799fc178e0fb01e014b7af7045d42e724f1) supplies display points without changing the five-minute mean. The [Sitegen shortcode](https://github.com/jmacd/watertown/commit/24167b79601aa9775414b9e420451989a795ccb9) renders these reports and older version 4 summaries.
+
+[Experiment 216](../../../testsuite/tests/216-monitor-status-site.sh) builds the page once and generates the reports from synthetic observations. Its [browser companion](../../../testsuite/browser/tests/216-browser-monitor-status.mjs) checks all eight tiles and replaces the pressure report without reloading the page.
+
+**Pause here.** [Resume after the Watertown PR merges](pressure-alert-delivery-plan.md#handoff-resume-after-the-watertown-monitoring-pr-merges) with the Caspar staging migration. Live adoption, retained alarm evidence, notifications and the ingestion cadence are separate follow-ups.
 
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
 | [five-minute-water-monitoring-plan.md](five-minute-water-monitoring-plan.md) | [2026-12-15 · `d00c1aff`](https://github.com/jmacd/watertown/blob/d00c1aff1a6b695f5ba6a6d4a4a6478ab4d5ec95/docs/five-minute-water-monitoring-plan.md) | [jmacd/watertown#240][pr240] on 2026-12-16 |
+| [pressure-alert-delivery-plan.md](pressure-alert-delivery-plan.md) | [2026-12-22 · `8aab217a`](https://github.com/jmacd/watertown/commit/8aab217a655245e7fe5b645f746ea0f1d6be7e90) | Pending |
 
-Related: [0085 Incremental log prefix verification](../0085-logfile-prefix/README.md)
+Related: [0085 Incremental log prefix verification](../0085-logfile-prefix/README.md) · [0100 Low-cost publication and recovery](../0100-low-cost-publication/README.md)
 
 Previous: [0107 December 2026 cleanup](../0107-cleanup-dec-2026/README.md) · [Planning history](../README.md#december-cleanup-and-a-new-proposal) · Next: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md)
 
