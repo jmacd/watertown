@@ -23,6 +23,7 @@ labels: {}                   # Default: no display-name overrides.
 metric_registry: {}          # Default: no metric instrument-kind overrides.
 metric_captions: {}          # Default: no chart-caption overrides.
 reports: {}                  # Default: no named reports.
+matrix: null                 # Default: no build-time tabular data.
 theme: {}                    # Default: built-in CSS variables.
 subsites: []                 # Default: no imported subsites.
 analytics: null              # Default: no reported page-view instrumentation.

@@ -7,6 +7,7 @@ describes the current interfaces on `main`. For a different revision, use the
 
 | I want to... | Start here |
 |---|---|
+| Design a report from several sources | [Meter readings and accounting postings](manual/guides/timeseries-site.md#electricity-cost-per-1000-gallons) and [where to extend Watertown](manual/guides/architecture.md#before-extending-the-platform) |
 | Try a query without a service | [Create and inspect timeseries](manual/guides/timeseries.md) |
 | Build a site or investigate a missing chart | [Timeseries site](manual/guides/timeseries-site.md) |
 | Choose a backup, replica or import | [Operations](manual/guides/operations.md) |

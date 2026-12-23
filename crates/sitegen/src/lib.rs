@@ -20,6 +20,7 @@ mod email;
 mod factory;
 mod layouts;
 pub mod markdown;
+mod matrix;
 mod monitor;
 pub mod partitions;
 pub mod report;
@@ -52,6 +53,7 @@ pub fn documentation_shortcodes() -> Vec<String> {
     let mut shortcodes = shortcodes::register_shortcodes(std::sync::Arc::new(
         shortcodes::ShortcodeContext::default(),
     ));
+    matrix::register(&mut shortcodes, Default::default());
     documentation::register_source(
         &mut shortcodes,
         config::DocumentationConfig {

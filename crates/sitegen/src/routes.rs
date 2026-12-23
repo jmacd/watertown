@@ -481,6 +481,7 @@ mod tests {
                 timestamp_column: "timestamp".to_string(),
             }],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![RouteConfig {
                 name: "home".to_string(),
                 route_type: RouteType::Static,
@@ -681,6 +682,7 @@ mod tests {
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![RouteConfig {
                 name: "home".to_string(),
                 route_type: RouteType::Static,

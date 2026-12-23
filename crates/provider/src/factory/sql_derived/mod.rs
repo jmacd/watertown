@@ -775,11 +775,6 @@ impl SqlDerivedFile {
         }
     }
 
-    /// Build a `scheme://path` URL string for a resolved node.
-    fn node_file_url(scheme: &str, node_path: &tinyfs::NodePath) -> String {
-        format!("{}://{}", scheme, node_path.path().display())
-    }
-
     /// Keep scans in the caller's plan rather than collecting the union while planning.
     fn union_providers(
         ctx: &datafusion::prelude::SessionContext,
@@ -803,94 +798,28 @@ impl SqlDerivedFile {
     async fn build_format_provider_table(
         &self,
         pattern_name: &str,
-        scheme: &str,
+        pattern: &crate::Url,
         queryable_files: &[tinyfs::NodePath],
         bounds: tinyfs::SeriesReadBounds,
     ) -> TinyFSResult<Arc<dyn TableProvider>> {
         debug!(
             "[SEARCH] SQL-DERIVED: Pattern '{}' uses format provider '{}' with {} files",
             pattern_name,
-            scheme,
+            pattern.scheme(),
             queryable_files.len()
         );
         let fs = self.context.context.filesystem();
         let fs_arc = Arc::new(fs);
-        let mut provider_api =
-            crate::Provider::with_context(fs_arc, Arc::new(self.context.context.clone()));
-        if let Ok(root) = self.context.root().await {
-            provider_api = provider_api.with_root(root);
-        }
+        let provider_api =
+            crate::Provider::with_context(fs_arc, Arc::new(self.context.context.clone()))
+                .with_root(self.context.root().await?);
         let datafusion_ctx = self.context.context.datafusion_session.as_ref();
-
-        if queryable_files.len() == 1 {
-            // Single file: direct format provider conversion
-            let node_path = &queryable_files[0];
-            let file_url = Self::node_file_url(scheme, node_path);
-
-            match provider_api
-                .create_table_provider_bounded(&file_url, datafusion_ctx, bounds)
-                .await
-            {
-                Ok(table_provider) => {
-                    debug!("[OK] SQL-DERIVED: Format provider created table for single file");
-                    self.apply_provider_wrapper(table_provider)
-                }
-                Err(e) => {
-                    log::error!(
-                        "[ERR] SQL-DERIVED: Format provider failed for '{}': {}",
-                        file_url,
-                        e
-                    );
-                    Err(tinyfs::Error::Other(format!(
-                        "Format provider failed: {}",
-                        e
-                    )))
-                }
-            }
-        } else {
-            // Multiple files: use glob cache if available, else UNION BY NAME
-            let cache_dir = self
-                .context
-                .context
-                .cache_dir()
-                .map(std::path::Path::to_path_buf);
-
-            if let Some(ref cache_dir) = cache_dir {
-                // --- Glob cache path: cache each file, symlink into glob dir, single ListingTable ---
-                let format_provider = crate::FormatRegistry::get_provider(scheme)
-                    .ok_or_else(|| tinyfs::Error::Other(format!("Unknown format: {}", scheme)))?;
-
-                let mut nodes = Vec::with_capacity(queryable_files.len());
-                for node_path in queryable_files {
-                    let file_url_str = Self::node_file_url(scheme, node_path);
-                    let file_url = crate::Url::parse(&file_url_str).map_other()?;
-
-                    nodes.push(
-                        provider_api
-                            .cache_url_contents(&file_url, format_provider.as_ref(), cache_dir)
-                            .await
-                            .map_other()?,
-                    );
-                }
-
-                let set = crate::format_cache::glob_cached_set_bounded(
-                    cache_dir, scheme, &nodes, &bounds,
-                );
-                return self
-                    .apply_provider_wrapper(set.table_provider(datafusion_ctx).await.map_other()?);
-            }
-
-            let mut table_providers = Vec::with_capacity(queryable_files.len());
-            for node_path in queryable_files {
-                let file_url = Self::node_file_url(scheme, node_path);
-                let provider = provider_api
-                    .create_table_provider_bounded(&file_url, datafusion_ctx, bounds)
-                    .await
-                    .map_other_context(format!("Format provider failed for '{file_url}'"))?;
-                table_providers.push(provider);
-            }
-            self.apply_provider_wrapper(Self::union_providers(datafusion_ctx, &table_providers)?)
-        }
+        // Use the same option-preserving URLs and schema checks as `pond cat`.
+        let table = provider_api
+            .create_provider_for_nodes_bounded(pattern, queryable_files, datafusion_ctx, bounds)
+            .await
+            .map_other_context(format!("Format provider failed for '{pattern}'"))?;
+        self.apply_provider_wrapper(table)
     }
 
     /// Build a source TableProvider for a pattern that resolved to exactly one
@@ -1522,7 +1451,7 @@ impl SqlDerivedFile {
     ) -> TinyFSResult<Arc<dyn TableProvider>> {
         let scheme = pattern.scheme();
         let provider = if crate::FormatRegistry::get_provider(scheme).is_some() {
-            self.build_format_provider_table(pattern_name, scheme, files, bounds)
+            self.build_format_provider_table(pattern_name, pattern, files, bounds)
                 .await?
         } else if let [file] = files {
             self.build_single_file_provider(pattern_name, file, context, bounds)
