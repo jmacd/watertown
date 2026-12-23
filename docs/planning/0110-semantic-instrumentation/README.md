@@ -2,10 +2,10 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-**Next: verify the published image.** At handoff (2026-12-22 UTC),
-[jmacd/sprintr#4](https://github.com/jmacd/sprintr/pull/4) had merged and
-[jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) was open.
-Installing the new image alone leaves capture off.
+**Next: verify the installed builds on Watershop.** The first producer
+shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
+Installing the image alone leaves capture off. The [fluent scope API](#fluent-scopes)
+is a separate development change.
 
 ## Progress and next steps
 
@@ -23,9 +23,11 @@ has the procedure and rollout limits.
   Invalid setup and a forced exporter write failure left stdout and exit
   status unchanged and produced `INCOMPLETE`. [Regression cases](#recording-failures)
   also cover SQL errors and a publication conflict after a successful mutation.
-- [ ] **Release.** Record the Watertown merge SHA and link the
-  [build and publication run](https://github.com/jmacd/watertown/actions/workflows/rust-ci.yml)
-  for the image and Debian package.
+- [x] **Release (2026-12-22).** [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245)
+  merged as [`556e944b`](https://github.com/jmacd/watertown/commit/556e944b5189b60165c09a76a7e4d15fb0b2d124).
+  The [publication run](https://github.com/jmacd/watertown/actions/runs/51129511375)
+  published the image and Debian package for amd64 and arm64. The
+  independent dependency audit failed.
 - [ ] **Watershop verification.** Record the actual image digest and
   installed Debian version separately; the two update on different schedules.
   Compare the same synthetic CSV query with capture off and on. Require
@@ -569,10 +571,28 @@ portal and the Selfmon backup remain proposed. Producer
 qualification, adoption in the DFE and independent agent evaluation also
 remain open. No rollout is authorized by this proposal.
 
+### Fluent scopes
+
+**Development branch, 2026-12-23 UTC.** [Sprintr's scope API](https://github.com/jmacd/sprintr/commit/1c8d01e2094688ce9064f0e067076c7191f150d2)
+lets a synchronous function enter a span or role until the guard drops.
+Watertown uses this for blocking tasks and provider observations. Async
+operations and oplog lookups attach a prepared role to the span once,
+then instrument the future. Each poll and cancellation sees the role.
+The span's own endpoints keep their original roles so they do not count
+as additional uses of the entity.
+
+In a local `pond cat` comparison, two CSV files containing 3 and 7 gave
+the same sum (10) with recording off, legible and threaded. Before and
+after the change both writers emitted 92 events. The revised OTAP and
+JSON recordings matched the original JSON counts: 87 operation links,
+45 operator links, 25 provider links and two distinct input providers.
+All 92 OTAP events joined to their definitions across four Parquet files.
+This checks attribution on the example, not release throughput.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
-| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | Pending in [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) |
+| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) on 2026-12-22 |
 
 Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)
