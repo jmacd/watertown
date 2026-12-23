@@ -53,7 +53,6 @@ fn rejected_provider_keeps_the_query_and_marks_partial_output() {
         _ = command
             .env_remove("POND_SPRINTR_DIR")
             .env_remove("POND_SPRINTR_LOG")
-            .env_remove("POND_SPRINTR_BENCH")
             .env("POND_SPRINTR_WRITER", "threaded")
             .env("POND_SPRINTR_STACK_DEPTH", "0")
             .env("RUST_LOG", "warn")
@@ -92,7 +91,6 @@ fn failed_publication_preserves_the_new_pond_and_the_recording() {
         .env("POND_SPRINTR_WRITER", "legible")
         .env("POND_SPRINTR_STACK_DEPTH", "0")
         .env_remove("POND_SPRINTR_LOG")
-        .env_remove("POND_SPRINTR_BENCH")
         .env("RUST_LOG", "warn")
         .args(["init", "--birthplace", "recording-test"])
         .output()

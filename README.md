@@ -190,44 +190,6 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
   --symbols target/debug/pond
 ```
 
-To measure the same cold and append queries on a performance host:
-
-```bash
-cargo build --release --locked -p cmd --bin pond --features sprintr-bench
-cargo build --release --locked --manifest-path sprintr/Cargo.toml --target-dir target -p sprintr-cli
-PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
-  bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
-```
-
-Each rollup phase rotates seven modes through seven rounds on fresh copies
-of the same pond and cache. The unchanged and one-row `pond run` phases use
-five modes, omitting `capture` and `batch`. `off` measures the same binary
-with recording disabled.
-Each enabled mode runs twice per round, with stack depths 0 and 10, alternating
-which depth runs first. Use a host with native stack support.
-
-| Mode | Work included after staging the event |
-|---|---|
-| `capture` | Count only |
-| `copy` | Copy into a reusable event buffer |
-| `queue` | Copy, enqueue, drain on a worker and recycle buffers |
-| `batch` | Build and seal synchronous OTAP batches in memory |
-| `threaded` | Copy, enqueue, batch across threads and publish through DFE |
-| `legible` | Encode Sprintr JSON Lines per thread and publish one file |
-
-Only the benchmark build recognizes `POND_SPRINTR_BENCH` for the first four
-discard modes. None accepts a recording destination. For this small fixture,
-the script requires four Parquet files, checks each record's unique
-execution, thread and sequence address, and replays the legible stream.
-`stack_bytes` counts encoded stack arrays before compression, including
-one byte per empty CBOR array or two bytes per empty JSON array.
-
-The script checks every CSV against the unrecorded answer and writes
-`cold-measurements.csv` and `append-measurements.csv`. Times include
-process startup and final flush, excluding snapshot copies, result checks
-and cleanup. The benchmark discards temporary recordings. Omit `--benchmark`
-to keep the recordings for inspection.
-
 For caller names, keep the exact `pond` binary and its debug information with
 the capture. When native stacks are enabled, `pond` saves the originating process's
 module map before publishing the recording. `--symbols FILE` matches the
