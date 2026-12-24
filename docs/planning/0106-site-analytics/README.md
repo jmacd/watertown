@@ -4,6 +4,8 @@
 
 A dedicated collector ([`e03f2fe0`][e03f2fe0]) and custom rollups ([`41e726ac`][41e726ac]) gave way to Caddy beacons and ordinary pond queries ([`6f1fcb34`][6f1fcb34]). The [staging](https://github.com/jmacd/caspar.water/commit/0171370) and [cloud](https://github.com/jmacd/caspar.water/commit/107ceaa) configurations followed. [`ce28f06d`][ce28f06d] corrected how daily totals were displayed. See the earlier [web log design](../0067-weblog-ingest/README.md).
 
+**2026-12-23 UTC.** The last Noyo staging view aged out of the 30-day window at 00:00 UTC on December 22. The empty export failed every subsequent run. [Sitegen's opt-in empty export](https://github.com/jmacd/watertown/commit/bfe594e816435ba71c49f4aea9eee5b6c6541e01) and the [activity report configuration](https://github.com/jmacd/caspar.water/commit/d77e7f5e719c8dbb2fec140a11b41e47d9b21605) are pending release. The reports can show a successful empty query without treating missing inputs or failed queries as zero traffic.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |

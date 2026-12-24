@@ -235,6 +235,24 @@ provide concrete examples without duplicating their configurations here.
 
 ## Before extending the platform
 
+Start with the [question the report must answer](timeseries-site.md#electricity-cost-per-1000-gallons),
+even if the immediate request is for a local preview. Decide what each
+source row means, which dates and units must agree, and what the reader
+may see. Then find the owner of each operation:
+
+| Responsibility | Where it belongs |
+|---|---|
+| Decode a file into typed rows | A [format provider](../reference/formats/providers.md), whether the file holds instrument readings or journal postings. |
+| Decide which accounts are billable, which meter serves a pump, or which periods are approved | Application policy. Supply those decisions as inputs to the query. |
+| Join, aggregate, compare periods, or calculate a rolling average | A SQL-derived node or an existing reduction factory. |
+| Present a result with links, subtotals, or a chart | Sitegen configuration, Markdown and reusable [shortcodes](../reference/sitegen/shortcodes.md). |
+
+For example, if a report needs signed bars for credits and debits, the
+meaning of a credit belongs to the application. Drawing values on both
+sides of zero is useful for any series. Extend the shared renderer rather
+than generating finished charts in a script that runs before Sitegen.
+The preview launcher can still stage approved inputs and serve the result.
+
 Keep Watertown small. Compose existing infrastructure before adding a service:
 for example, an existing web server can record beacon requests for periodic
 log ingestion without a dedicated analytics server. A new component needs a

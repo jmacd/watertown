@@ -52,6 +52,9 @@ pub struct SiteConfig {
     /// Named reports rendered from the same exported datasets as the site.
     #[serde(default)]
     pub reports: BTreeMap<String, ReportConfig>,
+    /// Build-time tables and charts. Reads a query result without exporting its input.
+    #[serde(default)]
+    pub matrix: Option<crate::matrix::MatrixConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
     #[serde(default)]
@@ -412,6 +415,9 @@ pub struct ExportStage {
     /// are resolved through the format provider registry, allowing raw
     /// data files to be queried via DataFusion.
     pub pattern: String,
+    /// Render the no-data state when a resolved source returns zero rows.
+    #[serde(default)]
+    pub allow_empty: bool,
     /// Target data points per screen width for partition sizing.
     /// Typical value: 1000-2000. Default: 1500.
     /// Controls how parquet files are temporally partitioned per resolution.

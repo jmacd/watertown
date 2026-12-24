@@ -29,10 +29,34 @@ captures, content lists, exports, and configured metadata.
 | `monitor_status` | Required `src` is a same-origin report path starting with `/`. Optional `title` labels the loading and error messages. |
 | `pond_status_grid` | Build-time configured status records and refresh label; no arguments. |
 | `source` | Documentation-only literal inclusion: `path`, optional `region` and `language`, described below. |
+| `data_table` | Build-time pivot of a `matrix` panel, optionally filtered by `series`. |
+| `data_bars` | Signed stacked bars for colored series in a `matrix` panel. |
 
 [Browser behavior](browser.md) explains data assets and coverage boundaries;
 [configuration](configuration.md) supplies stages/routes and
 [frontmatter](frontmatter.md) supplies page metadata.
+
+## Build-time tables and charts
+
+Set `matrix.source` to a queryable URL such as `file:///figures` for a
+SQL-derived table. The query must return text columns `panel`, `period`,
+`series`, and a non-null BIGINT `amount`. An optional nullable BIGINT `trend`
+supplies line points. Use an ordered `matrix.series` list with `key`, `label`
+and optional `color` (`#RRGGBB`), `href` (site-relative), and `subtotal`
+(bold row). Set `matrix.usd_cents: true` to display integer cents as dollars.
+The build reads this small result once without copying the source to the site.
+The rendered values are public. Only use approved aggregate data.
+
+```text
+{{ data_table panel="monthly" heading="Month" layout="columns" order="desc" /}}
+{{ data_bars panel="monthly" trend="total" /}}
+```
+
+Periods sort as text, ascending by default. Tables put one series per row
+unless `layout="columns"`. Charts stack colored series only. Set `series`
+on either shortcode for a single series; the chart then uses that series'
+trend by default. Nulls break the line. A panel requires one amount per
+period and series; missing cells, duplicate cells and unknown series fail.
 
 ## Monitoring tiles
 

@@ -17,6 +17,7 @@ description.workspace = true
 
 [features]
 documentation = ["dep:schemars"]
+sprintr = ["utilities/sprintr"]
 
 [dependencies]
 schemars = { workspace = true, optional = true }

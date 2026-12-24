@@ -16,14 +16,22 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 [Experiment 216](../../../testsuite/tests/216-monitor-status-site.sh) builds the page once and generates the reports from synthetic observations. Its [browser companion](../../../testsuite/browser/tests/216-browser-monitor-status.mjs) checks all eight tiles and replaces the pressure report without reloading the page.
 
-**Pause here.** [Resume after the Watertown PR merges](pressure-alert-delivery-plan.md#handoff-resume-after-the-watertown-monitoring-pr-merges) with the Caspar staging migration. Live adoption, retained alarm evidence, notifications and the ingestion cadence are separate follow-ups.
+**2026-12-22 UTC.** [jmacd/watertown#248](https://github.com/jmacd/watertown/pull/248) merged the report and renderer in [0.325.248](https://github.com/jmacd/watertown/releases/tag/v0.325.248). The [browser job](https://github.com/jmacd/watertown/actions/runs/50989604389/job/157434472323) passed.
+
+**2026-12-23 UTC — [Caspar page migration](https://github.com/jmacd/caspar.water/commit/2f96e73441fd011a702b911d55280b2783f7fa30).** Both pages use `monitor_status` on the Caspar development branch. [Caspar CI](https://github.com/jmacd/caspar.water/actions/runs/51207975182/job/158167175105) rendered both pages and verified that only the operator page requests the four `run.json` outcomes. Staging served Sitegen's assets and evidence for all eight checks, but still served the earlier pages. At 00:23:55 the pressure report contained 36 points in the past hour and none in the five-minute window. Its state was correctly `unknown`.
+
+**2026-12-23 UTC — publication.** After staging verification and [promotion](https://github.com/jmacd/watertown/actions/runs/51270699018), [jmacd/caspar.water#90](https://github.com/jmacd/caspar.water/pull/90) kept Monitoring as the single sensor page. Watershop Selfmon shows job failures. The cloud Caddy route now serves the three live producer reports and four run outcomes delivered over SSH. Their contents matched the cloud copies, while the site build report still matched the published pages.
+
+**2026-12-23 UTC — hourly baseline.** All 313 recent pressure samples examined shared records with well depth, tank level and chlorine. They arrived about 30 seconds apart. At 16:41:33 the public report still evaluated the 15:42:47 readings. Only pressure had aged out of its five-minute window. The next production ingest published healthy pressure at 16:43:53, just after the 16:43:38 transfer. The 16:48:39 transfer delivered the 16:46:46 evaluation of the 16:42:47 readings. All four checks were healthy at evaluation, but the latest sample was already nearly six minutes old at delivery.
+
+**Next:** The [staging trial](https://github.com/jmacd/caspar.water/commit/b16140025a5ab139dab4bd19bcae0d355bfdfdac) is prepared, off by default and not deployed. After merge, compare a day of five-minute ingestion with hourly ingestion using the [trial criteria](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure delivery delay separately. The [alert and recovery example](pressure-alert-delivery-plan.md#first-deliverable-a-tile-and-a-link-with-the-site-builder-stopped), retained evidence and notifications remain open.
 
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
 | [five-minute-water-monitoring-plan.md](five-minute-water-monitoring-plan.md) | [2026-12-15 · `d00c1aff`](https://github.com/jmacd/watertown/blob/d00c1aff1a6b695f5ba6a6d4a4a6478ab4d5ec95/docs/five-minute-water-monitoring-plan.md) | [jmacd/watertown#240][pr240] on 2026-12-16 |
-| [pressure-alert-delivery-plan.md](pressure-alert-delivery-plan.md) | [2026-12-22 · `8aab217a`](https://github.com/jmacd/watertown/commit/8aab217a655245e7fe5b645f746ea0f1d6be7e90) | Pending |
+| [pressure-alert-delivery-plan.md](pressure-alert-delivery-plan.md) | [2026-12-22 · `8aab217a`](https://github.com/jmacd/watertown/commit/8aab217a655245e7fe5b645f746ea0f1d6be7e90) | [jmacd/watertown#248](https://github.com/jmacd/watertown/pull/248) on 2026-12-22 |
 
 Related: [0085 Incremental log prefix verification](../0085-logfile-prefix/README.md) · [0100 Low-cost publication and recovery](../0100-low-cost-publication/README.md)
 

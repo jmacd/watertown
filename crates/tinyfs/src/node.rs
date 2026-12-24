@@ -486,6 +486,17 @@ impl NodePath {
         self.path.clone()
     }
 
+    pub async fn open_reader_bounded(
+        &self,
+        bounds: crate::SeriesReadBounds,
+    ) -> Result<std::pin::Pin<Box<dyn crate::AsyncReadSeek>>> {
+        utilities::pond_file_trace_await!(
+            async { self.as_file().await?.async_reader_bounded(bounds).await },
+            self,
+            "open file reader"
+        )
+    }
+
     #[must_use]
     pub fn join<P: AsRef<Path>>(&self, p: P) -> PathBuf {
         self.path.clone().join(p)
