@@ -7,6 +7,15 @@ doc_id: sitegen:configuration
 
 This page explains site-wide routes, content, exports, navigation, themes, feeds, reports, and subsites. For installation, a minimal configuration, and the complete generated schema, start with the [sitegen factory](../factories/sitegen.md).
 
+## Choose what reaches the browser
+
+For a small result, `matrix.source` lets Sitegen read a queryable table at
+build time and render [tables and signed bars](shortcodes.md#build-time-tables-and-charts).
+For interactive exploration, `exports` supplies [browser-readable Parquet](browser.md).
+In both cases, select the information visitors may see **before** rendering.
+The [pump cost example](../../guides/timeseries-site.md#electricity-cost-per-1000-gallons)
+combines two private inputs without giving the website either original file.
+
 ## Routes and content
 
 Static routes render one Markdown `page`. Template routes expand export
@@ -23,6 +32,11 @@ Export stages resolve queryable paths or format URLs before rendering.
 controls temporal partition sizing, not a row limit. Quick builds
 (`build OUTPUT --quick`) skip exports and subsites and are not publication
 validation. See [export](../export.md) for boundaries and file layout.
+
+Set `allow_empty: true` on an export stage when its query can legitimately
+return zero rows, for example a rolling activity report. Static pages can
+then show the chart's no-data message. The default is `false`. A missing
+required source, failed query or failed write still fails the build.
 
 ## Navigation and themes
 

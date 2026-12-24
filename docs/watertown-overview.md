@@ -1,14 +1,14 @@
 # Watertown in one example
 
+Watertown is an **all-in-one file processing tool**. Its command, `pond`,
+can work directly on local files or organize a recurring process in a
+**pond**. A pond is a directory on the host. Inside it, Watertown provides
+a transactional filesystem where paths name both files and computations.
+
 Suppose a water station writes a rotating log. An operator wants to see the
 latest pressure reading, compare this week with last week, and recover the
 history if the collection machine fails. Those tasks use the same source
 bytes, but they need different outputs and can run at different times.
-
-Watertown is a local-first data lake for workloads like this. Its command,
-`pond`, can query a host file directly or work in a **pond**, a transactional
-filesystem where paths name both stored data and computations. A pond is a
-directory on the host. Paths *inside* it are resolved by Watertown.
 
 ## Follow a reading
 
@@ -31,7 +31,17 @@ directory on the host. Paths *inside* it are resolved by Watertown.
    location. A site pond can import the producer's snapshot read-only.
    A chart export alone cannot restore the pond or its factory definitions.
 
-The station is an illustration. For a runnable example without a sensor or
+## Follow a cost
+
+Now ask what the station spent on electricity per 1,000 gallons pumped.
+The meter and the accounting journal describe the same operation in
+different units. The [hledger format provider](../crates/provider/src/format/hledger/documentation.md)
+reads postings just as the telemetry provider reads measurements. A SQL
+view can bring the two monthly totals together. Sitegen only needs the
+approved result, not the bank records behind it.
+
+The [worked example](manual/guides/timeseries-site.md#electricity-cost-per-1000-gallons)
+shows why the order of those calculations matters. For a runnable example without a sensor or
 cloud account, [query a CSV and create a synthetic series](manual/guides/timeseries.md),
 then [build a site](manual/guides/timeseries-site.md).
 

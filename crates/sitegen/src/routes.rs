@@ -477,10 +477,12 @@ mod tests {
             exports: vec![ExportStage {
                 name: "params".to_string(),
                 pattern: "/reduced/single_param/*/*.series".to_string(),
+                allow_empty: false,
                 target_points: 1500,
                 timestamp_column: "timestamp".to_string(),
             }],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![RouteConfig {
                 name: "home".to_string(),
                 route_type: RouteType::Static,
@@ -681,6 +683,7 @@ mod tests {
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![RouteConfig {
                 name: "home".to_string(),
                 route_type: RouteType::Static,

@@ -470,6 +470,7 @@ async fn build_site_from_root(
             .ok_or_else(|| format!("File not in cache: {}", path))
     };
 
+    let matrix = crate::matrix::load(config.matrix.as_ref(), root, provider_ctx).await?;
     generate_site(
         config,
         &exports,
@@ -479,6 +480,7 @@ async fn build_site_from_root(
         root_base_url,
         pond_statuses,
         &generated_at,
+        matrix,
     )
     .map_other()?;
 
@@ -681,6 +683,19 @@ fn resolve_explore_datasets(
     resolved
 }
 
+fn check_export_result(
+    stage: &crate::config::ExportStage,
+    source: &str,
+    files: &[(Vec<String>, provider::export::ExportOutput)],
+) -> tinyfs::Result<()> {
+    if files.is_empty() && !stage.allow_empty {
+        return Err(tinyfs::Error::Other(format!(
+            "No files were exported for: {source}"
+        )));
+    }
+    Ok(())
+}
+
 /// Export via format-provider URL pattern (e.g., `jsonlogs:///path/*.jsonl`).
 ///
 /// Uses the provider API to expand the pattern, create table providers
@@ -792,6 +807,7 @@ async fn run_format_provider_export(
         )
         .await
         .map_other_context(format!("export '{}'", path_str))?;
+        check_export_result(stage, &path_str, &export_outputs)?;
 
         for field in &schema.fields {
             columns.insert(field.name.clone());
@@ -1749,6 +1765,7 @@ async fn run_queryable_file_export(
         .map_err(|e| {
             tinyfs::Error::Other(format!("export_series_to_parquet '{}': {}", path_str, e))
         })?;
+        check_export_result(stage, &path_str, &export_outputs)?;
 
         for field in &schema.fields {
             columns.insert(field.name.clone());
@@ -2419,6 +2436,7 @@ fn generate_site(
     root_base_url: &str,
     pond_statuses: Option<Vec<PondStatus>>,
     generated_at: &str,
+    matrix: Arc<crate::matrix::Matrix>,
 ) -> Result<(), GenerateError> {
     // Compute feed URL if site_url is configured
     let feed_url = if config.site.site_url.is_some() {
@@ -2573,6 +2591,7 @@ fn generate_site(
 
         // Rewrite {{ $0 }} -> {{ cap0 }}, nav-list -> nav_list, etc.
         let mut sc = shortcodes::register_shortcodes(sc_ctx);
+        crate::matrix::register(&mut sc, matrix.clone());
         let content_html = if let Some(documentation) = &config.documentation {
             let mut sources = BTreeMap::new();
             for path in documentation::source_paths(&body, documentation).map_err(GenerateError)? {
@@ -3578,6 +3597,7 @@ labels:
             "/",
             None,
             "first",
+            Default::default(),
         )
         .unwrap();
         let catalog_path = output.path().join(analytics::CATALOG_PATH);
@@ -3656,6 +3676,7 @@ labels:
             "/",
             None,
             "later",
+            Default::default(),
         )
         .unwrap();
         assert_eq!(before, std::fs::read(&catalog_path).unwrap());
@@ -3672,6 +3693,7 @@ labels:
             "/",
             None,
             "",
+            Default::default(),
         )
         .unwrap();
         config.analytics = None;
@@ -3685,6 +3707,7 @@ labels:
             "/",
             None,
             "",
+            Default::default(),
         )
         .unwrap();
         for path in ["index.html", "water.html", "sites/BDock.html"] {
@@ -3734,6 +3757,7 @@ routes:
                 "/",
                 None,
                 "",
+                Default::default(),
             )
             .unwrap();
             let html = std::fs::read_to_string(output.path().join("a\"&</index.html")).unwrap();
@@ -3877,6 +3901,7 @@ routes:
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![],
             partials: BTreeMap::new(),
             static_assets: vec![],
@@ -4011,6 +4036,7 @@ routes:
             content: vec![],
             exports: vec![],
             reports: BTreeMap::new(),
+            matrix: None,
             routes: vec![],
             partials: BTreeMap::new(),
             static_assets: vec![],
@@ -4050,6 +4076,7 @@ routes:
                 .unwrap();
         assert!(files.is_empty());
         config.exports[0].pattern = "csv:///required.csv".into();
+        config.exports[0].allow_empty = true;
         let error =
             run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
                 .await

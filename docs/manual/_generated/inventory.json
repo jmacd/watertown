@@ -6988,6 +6988,11 @@
           "additionalProperties": false,
           "description": "An export stage: runs `pond export` internally to produce data files\nthat become template context.\n\n# Automatic Temporal Partitioning\n\nParquet files are split into Hive-style temporal partitions automatically.\nThe system discovers resolutions from the matched files (e.g., `res=1h`,\n`res=24h`) and computes the right partition level for each resolution\nso that any viewport loads at most 2 files.\n\n`target_points` controls the trade-off: higher values mean finer partitions\n(more data per file, fewer files). Default is 1500, matching a typical\nscreen width in pixels.",
           "properties": {
+            "allow_empty": {
+              "default": false,
+              "description": "Render the no-data state when a resolved source returns zero rows.",
+              "type": "boolean"
+            },
             "name": {
               "description": "Name referenced by routes (e.g., \"params\", \"sites\")",
               "type": "string"
@@ -7041,6 +7046,29 @@
               "type": "string"
             }
           },
+          "type": "object"
+        },
+        "MatrixConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "series": {
+              "items": {
+                "$ref": "#/$defs/Series"
+              },
+              "type": "array"
+            },
+            "source": {
+              "type": "string"
+            },
+            "usd_cents": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "source",
+            "series"
+          ],
           "type": "object"
         },
         "ReportConfig": {
@@ -7218,6 +7246,38 @@
             "content"
           ],
           "type": "string"
+        },
+        "Series": {
+          "additionalProperties": false,
+          "properties": {
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "href": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "subtotal": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "key",
+            "label"
+          ],
+          "type": "object"
         },
         "SidebarChild": {
           "additionalProperties": false,
@@ -7529,6 +7589,18 @@
           "default": {},
           "description": "Optional display-name overrides for template-route capture values.\nKeyed by the raw capture string (the `$0`/`$1` value taken from the\nexport path, e.g. `DO`), with the friendly label as the value\n(e.g. `Dissolved Oxygen`).  Applied when a capture is rendered as a\npage title or heading via `{{ $0 }}`; URL slugs keep the raw value so\nlinks are unaffected.  Missing keys fall back to the raw capture.",
           "type": "object"
+        },
+        "matrix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MatrixConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Build-time tables and charts. Reads a query result without exporting its input."
         },
         "metric_captions": {
           "additionalProperties": {
@@ -8598,6 +8670,19 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "marker_tag": {
+          "default": null,
+          "description": "Permit a posting-free transaction only with this nonempty transaction tag.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "posting_dates": {
+          "default": false,
+          "description": "Use an explicit ISO `date:` posting tag as the row date.",
+          "type": "boolean"
         }
       },
       "title": "Options",
@@ -8745,6 +8830,8 @@
     "shortcode:cap9",
     "shortcode:chart",
     "shortcode:content_nav",
+    "shortcode:data_bars",
+    "shortcode:data_table",
     "shortcode:explore",
     "shortcode:figure",
     "shortcode:log_viewer",

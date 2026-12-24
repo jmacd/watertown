@@ -224,7 +224,7 @@ pub fn merge_export_sets(base: ExportSet, other: ExportSet) -> ExportSet {
 /// DataFusion table, runs `COPY TO ... PARTITIONED BY`, scans the output
 /// directory, and extracts temporal bounds from the Hive partition paths.
 ///
-/// Returns `(Vec<(captures, ExportOutput)>, TemplateSchema)`.
+/// A successful zero-row query returns no files and its source schema.
 pub async fn export_series_to_parquet(
     root: &tinyfs::WD,
     pond_path: &str,
@@ -420,7 +420,7 @@ pub async fn export_table_provider_to_parquet(
     let registration = crate::TemporaryTable::register(ctx, &unique_table_name, table_provider)
         .map_err(|e| anyhow::anyhow!("Failed to register table: {}", e))?;
 
-    if !can_reuse {
+    let (results, manifest, reused, written) = if !can_reuse {
         let (results, manifest) = full_rewrite_partitioned(
             ctx,
             &unique_table_name,
@@ -431,41 +431,30 @@ pub async fn export_table_provider_to_parquet(
             captures,
             source_label,
             hint,
-            source_schema,
+            source_schema.clone(),
         )
         .await?;
-
-        registration.finish()?;
-        write_series_manifest(&manifest_path, &manifest)?;
-        provider_ctx.record_export_outcome(1, 0, results.len());
-
-        if results.is_empty() {
-            return Err(anyhow::anyhow!(
-                "No files were exported for: {}",
-                source_label
-            ));
-        }
-        let schema = read_parquet_schema(export_dir)?;
-        return Ok((results, schema));
-    }
-
-    let (results, manifest, reused, written) = reconcile_partitioned(
-        ctx,
-        &unique_table_name,
-        temporal_parts,
-        timestamp_column,
-        export_dir,
-        base_output_dir,
-        captures,
-        source_label,
-        hint.expect("reconcile requires an export hint"),
-        seed_manifest
-            .as_ref()
-            .expect("reconcile requires a seed manifest"),
-        reuse_before.expect("reconcile requires a changed-since watermark"),
-        source_schema,
-    )
-    .await?;
+        let written = results.len();
+        (results, manifest, 0, written)
+    } else {
+        reconcile_partitioned(
+            ctx,
+            &unique_table_name,
+            temporal_parts,
+            timestamp_column,
+            export_dir,
+            base_output_dir,
+            captures,
+            source_label,
+            hint.expect("reconcile requires an export hint"),
+            seed_manifest
+                .as_ref()
+                .expect("reconcile requires a seed manifest"),
+            reuse_before.expect("reconcile requires a changed-since watermark"),
+            source_schema.clone(),
+        )
+        .await?
+    };
 
     registration.finish()?;
 
@@ -480,14 +469,11 @@ pub async fn export_table_provider_to_parquet(
         written
     );
 
-    let schema = read_parquet_schema(export_dir)?;
-
-    if results.is_empty() {
-        return Err(anyhow::anyhow!(
-            "No files were exported for: {}",
-            source_label
-        ));
-    }
+    let schema = if results.is_empty() {
+        transform_arrow_to_template_schema(&source_schema)?
+    } else {
+        read_parquet_schema(export_dir)?
+    };
 
     Ok((results, schema))
 }
@@ -555,7 +541,7 @@ async fn reconcile_partitioned(
         }
     }
 
-    stream_partitioned_export(
+    let wrote_rows = stream_partitioned_export(
         ctx,
         table,
         temporal_parts,
@@ -568,6 +554,10 @@ async fn reconcile_partitioned(
     .await?;
 
     let produced = discover_exported_files(export_dir, base_output_dir)?;
+    anyhow::ensure!(
+        !produced.is_empty() || (!wrote_rows && reusable_by_file.is_empty()),
+        "Missing export partitions for '{source_label}'"
+    );
     let mut manifest = SeriesExportManifest {
         digest: Some(hint.digest.clone()),
         partitions: Vec::with_capacity(produced.len()),
@@ -615,7 +605,7 @@ async fn full_rewrite_partitioned(
     hint: Option<&tinyfs::ExportHint>,
     source_schema: arrow::datatypes::SchemaRef,
 ) -> Result<(Vec<(Vec<String>, ExportOutput)>, SeriesExportManifest)> {
-    stream_partitioned_export(
+    let wrote_rows = stream_partitioned_export(
         ctx,
         table,
         temporal_parts,
@@ -628,6 +618,10 @@ async fn full_rewrite_partitioned(
     .await?;
 
     let produced = discover_exported_files(export_dir, base_output_dir)?;
+    anyhow::ensure!(
+        !produced.is_empty() || !wrote_rows,
+        "Missing export partitions for '{source_label}'"
+    );
     let mut manifest = SeriesExportManifest {
         digest: hint.map(|h| h.digest.clone()),
         partitions: Vec::new(),
@@ -664,7 +658,7 @@ async fn stream_partitioned_export(
     source_label: &str,
     source_schema: arrow::datatypes::SchemaRef,
     event_time_lo: Option<i64>,
-) -> Result<()> {
+) -> Result<bool> {
     let partition_aliases = temporal_parts
         .iter()
         .enumerate()
@@ -766,8 +760,9 @@ async fn stream_partitioned_export(
 
     if let Some(writer) = active {
         writer.finish(source_label)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn partition_tuple(
@@ -1845,6 +1840,42 @@ mod tests {
         assert_eq!(metrics.export_source_executions, 1);
         assert_eq!(metrics.export_partitions_reused, 2);
         assert_eq!(metrics.export_partitions_written, 2);
+    }
+
+    #[tokio::test]
+    async fn empty_reconciliation_removes_the_last_partition_and_preserves_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("counts");
+        let ctx = create_provider_context();
+        let day = ts(2026, 11, 22);
+        for (digest, rows, change) in [
+            ("first", vec![(day, 1.0)], tinyfs::ExportChange::Everything),
+            ("expired", vec![], tinyfs::ExportChange::Since(day)),
+        ] {
+            let (files, schema) = export_table_provider_to_parquet(
+                mem_table(&rows),
+                "counts",
+                &dir,
+                &["year".into()],
+                &[],
+                tmp.path(),
+                &ctx,
+                "timestamp",
+                Some(&tinyfs::ExportHint {
+                    digest: digest.into(),
+                    change,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(files.len(), rows.len());
+            assert_eq!(schema.fields[0].name, "value");
+        }
+        assert!(!dir.join("year=2026/data.parquet").exists());
+        let manifest = read_series_manifest(&dir.join(MANIFEST_FILE))
+            .unwrap()
+            .unwrap();
+        assert!(manifest.partitions.is_empty());
     }
 
     #[tokio::test]
