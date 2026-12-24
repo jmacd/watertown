@@ -17,6 +17,7 @@ use crate::sandbox::run_sandboxed;
 use crate::stage::{
     diff_outputs, parse_output_spec, pond_path_to_relative, relative_to_pond_path, snapshot_outputs,
 };
+use provider::registry::FactoryError;
 use provider::series_append::{self, PondSeriesState};
 use provider::{ExecutionContext, FactoryContext, register_executable_factory};
 use serde_json::Value;
@@ -24,6 +25,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tinyfs::Result as TinyFSResult;
 use tinyfs::ResultExt;
+
+mod failure;
 
 fn validate_config(config: &[u8]) -> TinyFSResult<Value> {
     validate_exec_config(config)
@@ -260,7 +263,7 @@ fn compute_series_diff(
     cfg: &ExecConfig,
     staging: &Path,
     states: &BTreeMap<PathBuf, PondSeriesState>,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>, tinyfs::Error> {
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, FactoryError> {
     let fresh = PondSeriesState {
         blake3: String::new(),
         cumulative_size: 0,
@@ -274,12 +277,9 @@ fn compute_series_diff(
 
         let (matches, host_hash) = series_append::verify_prefix_matches(&host_path, state)?;
         if !matches {
-            return Err(tinyfs::Error::Other(format!(
-                "exec: program '{}' rewrote, truncated, or deleted append-only series \
-                 output '{pond_path}' instead of only appending to it (expected blake3={}, \
-                 got blake3={host_hash}); pond is unchanged",
-                cfg.program, state.blake3
-            )));
+            return Err(
+                failure::rewritten(&cfg.program, pond_path, &state.blake3, &host_hash).into(),
+            );
         }
 
         let suffix = series_append::read_new_suffix(&host_path, state.cumulative_size)?;
@@ -306,11 +306,29 @@ async fn commit_series_outputs(
     Ok(())
 }
 
+/// Direct TinyFS callers retain the original error type. The registry
+/// accepts the underlying diagnostic without first rendering it.
 pub async fn execute(
     config: Value,
     context: FactoryContext,
     ctx: ExecutionContext,
 ) -> Result<(), tinyfs::Error> {
+    execute_registered(config, context, ctx)
+        .await
+        .map_err(|error| match error.downcast::<tinyfs::Error>() {
+            Ok(error) => *error,
+            Err(error) => tinyfs::Error::Other(match error.source() {
+                Some(cause) => format!("{error}: {cause}"),
+                None => error.to_string(),
+            }),
+        })
+}
+
+async fn execute_registered(
+    config: Value,
+    context: FactoryContext,
+    ctx: ExecutionContext,
+) -> Result<(), FactoryError> {
     let mut cfg: ExecConfig =
         serde_json::from_value(config).map_other_context("exec: invalid config")?;
     cfg.args.extend(ctx.args().iter().cloned());
@@ -328,22 +346,15 @@ pub async fn execute(
 
     let status = run_sandboxed(&cfg, staging.path(), ctx.host_root())
         .await
-        .map_err(|e| tinyfs::Error::Other(format!("exec: sandbox failed: {e}")))?;
+        .map_err(failure::sandbox)?;
     if !status.success() {
-        return Err(tinyfs::Error::Other(format!(
-            "exec: program '{}' exited with {status}; pond is unchanged",
-            cfg.program
-        )));
+        return Err(failure::exit(&cfg.program, status).into());
     }
 
     let diff = diff_outputs(staging.path(), &output_specs, &before)
         .map_other_context("exec: diff outputs after run")?;
     if !diff.deleted.is_empty() {
-        return Err(tinyfs::Error::Other(format!(
-            "exec: program '{}' deleted declared output path(s) {:?}; deletions are not \
-             supported in v1, pond is unchanged",
-            cfg.program, diff.deleted
-        )));
+        return Err(failure::deleted(&cfg.program, &diff.deleted).into());
     }
     let series_diff = compute_series_diff(&cfg, staging.path(), &series_states)?;
 
@@ -363,5 +374,5 @@ register_executable_factory!(
     description: "Run an external program against declared pond paths inside a sandbox, committing its declared outputs as one transaction",
     validate: validate_config,
     initialize: initialize,
-    execute: execute
+    execute: execute_registered
 );

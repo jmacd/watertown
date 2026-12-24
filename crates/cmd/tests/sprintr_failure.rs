@@ -5,6 +5,56 @@
 use sprintr_prototype::{Logger, buffer::HeapBuffer, span};
 use std::{fs, io, process::Command};
 
+/// A missing host input rejects the request before launching a process,
+/// even on hosts without bubblewrap.
+#[test]
+fn exec_rejection_reaches_the_run_outcome_through_the_registry() {
+    use sprintr_prototype::{Argument, Definition, Message};
+
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("capture");
+    fs::write(
+        root.path().join("exec.yaml"),
+        "program: /bin/cat\ninputs: []\nhost_inputs:\n  - source: /missing\n    target: /inbox\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pond"))
+        .env("POND_SPRINTR_DIR", &dest)
+        .env("POND_SPRINTR_WRITER", "legible")
+        .env("POND_SPRINTR_STACK_DEPTH", "0")
+        .env_remove("POND_SPRINTR_LOG")
+        .args(["run", "-d"])
+        .arg(root.path())
+        .arg("host+exec:///exec.yaml")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dest.join("INCOMPLETE").exists());
+    let events: Vec<Message> =
+        serde_json::Deserializer::from_reader(fs::File::open(dest.join("sprintr.jsonl")).unwrap())
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let report = events
+        .iter()
+        .find_map(|e| e.context.get("watertown.run.outcome.error"))
+        .unwrap();
+    let definition = |target: &str| {
+        let key = target.split_once("#/defs/").unwrap().1;
+        events
+            .iter()
+            .find_map(|e| match e.defs.get(key) {
+                Some(Definition::Entity(fields)) => Some((&e.args, fields)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (wrapper, fields) = definition(&report.entity);
+    assert_eq!(wrapper.as_slice(), [Argument::String("exec".into())]);
+    let (rejection, _) = definition(fields["exception.cause"]["$ref"].as_str().unwrap());
+    assert_eq!(rejection[0], Argument::String("/missing".into()));
+}
+
 /// A rejected operation start must still poll the original future exactly once.
 #[test]
 fn missing_span_does_not_replace_the_application_result() {
