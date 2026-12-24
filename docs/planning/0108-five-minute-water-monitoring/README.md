@@ -4,7 +4,7 @@
 
 An operator opening a pressure alert after the pressure recovers needs to see both the drop and the recovery. A report that only shows the latest state loses the evidence for the original alarm.
 
-This is part two of [post-commit monitoring](../0102-post-commit-monitoring/README.md). The existing five-minute job reevaluates the last committed data. The [original proposal](five-minute-water-monitoring-plan.md) would schedule [log ingestion](../0053-logfile-ingest/README.md) every five minutes and preserve the readings behind each alert without accelerating [site export](../0083-site-export-memory/README.md).
+This is part two of [post-commit monitoring](../0102-post-commit-monitoring/README.md). The [original proposal](five-minute-water-monitoring-plan.md) pairs five-minute [log ingestion](../0053-logfile-ingest/README.md) with preserving the readings behind each alert. The [Watershop trial](#watershop-staging-trial) is running on staging. Production still ingests hourly. Both sites refresh the monitoring tiles independently of the three-hour [site build](../0083-site-export-memory/README.md).
 
 **At handoff:** [`d00c1aff`][d00c1aff] added the plan. The next merge, [`ad2a76ae`][ad2a76ae], changed dependencies and chart assets. [Watershop still scheduled water ingestion hourly](https://github.com/jmacd/caspar.water/blob/5b9bedd/terraform/station/watershop/watershop.tf#L51-L68). Neither the new cadence nor the evidence view was implemented. The [December cleanup](../0107-cleanup-dec-2026/README.md) tracked the separate problem of delivering the latest reports to the public site.
 
@@ -24,7 +24,25 @@ This is part two of [post-commit monitoring](../0102-post-commit-monitoring/READ
 
 **2026-12-23 UTC — hourly baseline.** All 313 recent pressure samples examined shared records with well depth, tank level and chlorine. They arrived about 30 seconds apart. At 16:41:33 the public report still evaluated the 15:42:47 readings. Only pressure had aged out of its five-minute window. The next production ingest published healthy pressure at 16:43:53, just after the 16:43:38 transfer. The 16:48:39 transfer delivered the 16:46:46 evaluation of the 16:42:47 readings. All four checks were healthy at evaluation, but the latest sample was already nearly six minutes old at delivery.
 
-**Next:** The [staging trial](https://github.com/jmacd/caspar.water/commit/b16140025a5ab139dab4bd19bcae0d355bfdfdac) is prepared, off by default and not deployed. After merge, compare a day of five-minute ingestion with hourly ingestion using the [trial criteria](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure delivery delay separately. The [alert and recovery example](pressure-alert-delivery-plan.md#first-deliverable-a-tile-and-a-link-with-the-site-builder-stopped), retained evidence and notifications remain open.
+## Watershop staging trial
+
+**2026-12-24 UTC.** Watershop enabled [five-minute ingestion](https://github.com/jmacd/caspar.water/commit/b16140025a5ab139dab4bd19bcae0d355bfdfdac) on `water-staging` at 18:05:54. [jmacd/caspar.water#92](https://github.com/jmacd/caspar.water/pull/92) merged at 20:10:57. The [trial setting](https://github.com/jmacd/caspar.water/blob/f9a8b24af4dcda91ebc2b9c8bb5c9a321ba2e001/README.operations.md#five-minute-water-staging-trial) defaults to off.
+
+The writer ingests the whole water feed and publishes `status.json` after commit. The separate read-only job reevaluates the last commit during idle periods. Image refresh and maintenance run hourly. The writer and maintenance take the same exclusive lock; monitor and Selfmon readers share it so vacuum waits for them.
+
+Through 20:12:37 UTC, the service journal recorded 26 successful ingests, 26 monitor publications and 26 MinIO pushes. All 24 read-only refreshes and three hourly maintenance runs succeeded. The ingest command averaged 47.2 seconds and took at most 54.5 seconds. The 26 pushes used 5,507 operations and 7,955,901 bytes. At 288 pushes per day that rate projects to about 61,000 operations against the staging limit of 100,000. The full-day comparison is still pending.
+
+At the same check, the two water reports showed why the ingestion interval matters:
+
+| December 24 (UTC) | Last pressure reading | Evaluated | Samples in five-minute window | Decision |
+|---|---|---|---:|---|
+| Staging | 20:10:55 | 20:11:28 | 9 | Healthy |
+| Production | 19:26:55 | 20:07:48 | 0 | Unknown |
+
+## Next steps
+
+1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Check observation-to-publication delay, gaps, overlapping runs, CPU, I/O and backup costs. Measure the additional SSH delivery delay separately before deciding on production cadence.
+2. Prove the [alert and recovery example](pressure-alert-delivery-plan.md#first-deliverable-a-tile-and-a-link-with-the-site-builder-stopped) with the site builder stopped. Save the 10:05 decision and its samples, verify the stable link before releasing a simulated notification, and open it at 10:12 after the 10:10 recovery. A gap must leave the original alarm open. Real SMS awaits [recovery and delivery checks](pressure-alert-delivery-plan.md#prove-recovery-before-sending-messages).
 
 ## Original documents
 

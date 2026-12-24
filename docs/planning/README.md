@@ -180,9 +180,9 @@ The [analytics follow-up](0106-site-analytics/README.md) distinguishes an empty 
 
 The OTLP retrospective and debt ledger describe one investigation, its repairs and the work still outstanding at the time. The ledger is a December snapshot, not a running list of new work.
 
-The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
+The [first monitoring effort](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) aims to ingest new observations every five minutes and keep the readings behind an alert even after recovery.
 
-The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page now reads the live reports delivered over SSH. The five-minute staging trial is prepared but disabled. Stable alert links remain open.
+The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page reads live reports delivered over SSH. The [five-minute staging trial](0108-five-minute-water-monitoring/README.md#watershop-staging-trial) started December 24. All 26 initial ingests succeeded. Production remains hourly pending a full-day comparison. Retained alarm evidence and stable alert links remain open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
