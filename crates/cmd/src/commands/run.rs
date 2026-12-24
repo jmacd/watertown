@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use futures::TryFutureExt;
 use log::{debug, error};
 use provider::FactoryRegistry;
-use provider::registry::ExecutionContext;
+use provider::registry::{ExecutionContext, FactoryError};
 use sprintr_prototype::{because, reason};
 use tokio::io::AsyncReadExt;
 use utilities::{env_substitution, recording::file_path};
@@ -244,7 +244,7 @@ struct Invocation {
 impl Invocation {
     async fn execute(self) -> Result<()> {
         let name = &self.factory_name;
-        FactoryRegistry::execute::<tlogfs::TLogFSError>(
+        FactoryRegistry::execute::<FactoryError>(
             name,
             &self.config_bytes,
             self.factory_context,
@@ -254,7 +254,7 @@ impl Invocation {
         .await
         .inspect_err(|error| {
             error!("Factory '{name}' execution error: {error}");
-            if let Some(source) = std::error::Error::source(error) {
+            if let Some(source) = error.source() {
                 error!("Caused by: {source}");
             }
         })
