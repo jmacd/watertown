@@ -225,6 +225,8 @@ The [`pond run` lifecycle](0110-semantic-instrumentation/README.md#following-a-p
 
 On the development branch, [every `pond` build includes Sprintr](0110-semantic-instrumentation/README.md#runtime-recording). Recording remains opt-in at runtime. Watertown keeps the recording examples and leaves producer benchmarks to Sprintr.
 
+[Testsuite recordings](0110-semantic-instrumentation/README.md#testsuite-recordings) keep one OTAP capture per `pond` process for post-run inspection. Three local fixtures produced ten captures with 5,730 events.
+
 The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
 
 | No. | First record | Effort | Outcome |

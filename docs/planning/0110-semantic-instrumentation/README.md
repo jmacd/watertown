@@ -5,8 +5,8 @@
 **Next: verify the installed builds on Watershop.** The first producer
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
 Installing the image alone leaves capture off. [Runtime recording](#runtime-recording),
-[fluent scopes](#fluent-scopes) and the [recorded `pond run` lifecycle](#following-a-pond-run)
-are development changes.
+[fluent scopes](#fluent-scopes), the [recorded `pond run` lifecycle](#following-a-pond-run)
+and [testsuite recordings](#testsuite-recordings) are development changes.
 
 ## Progress and next steps
 
@@ -624,6 +624,20 @@ and its discard writers are retired from Watertown. The results above
 refer to their original revisions. [Producer benchmarks](https://github.com/jmacd/sprintr/blob/ff866d00dc44e0c60cadb99b69a824db995f270e/GUIDE.md#direct-otap-producer-baseline)
 belong to Sprintr. Watertown keeps the [two-query example](../../../scripts/record-rollup.sh)
 for inspecting actual recordings.
+
+### Testsuite recordings
+
+**Development branch, 2026-12-24 UTC.** The [suite runner](../../../testsuite/README.md#inspect-sprintr-recordings)
+groups recordings by test and invocation, separate from reusable site
+output. The CI jobs retain the public test captures for three days.
+Inspect the records before choosing new instrumentation or performance
+thresholds. The service spool keeps its restricted profile and limits.
+
+Local runs of 001, 057 and 100 produced ten recordings. All 5,730 OTAP
+events joined to their statement definitions. In 001, `pond init` recorded
+24 events and the first `pond list /` recorded 449. Of those 449 events,
+152 reported DataFusion metrics and 48 started operator partitions.
+Event volume alone does not establish unnecessary work.
 
 ## Original documents
 
