@@ -10,9 +10,11 @@ use futures::TryFutureExt;
 use log::{debug, error};
 use provider::FactoryRegistry;
 use provider::registry::ExecutionContext;
+use sprintr_prototype::{because, reason};
 use tokio::io::AsyncReadExt;
-use utilities::env_substitution;
+use utilities::{env_substitution, recording::file_path};
 
+use super::run_summary::recording::factory;
 use super::run_summary::{self, RunPhases, RunWork};
 
 /// Execute a run configuration
@@ -110,13 +112,16 @@ async fn run_host_command(
             .await?
             .async_reader_path(host_path)
             .await
-            .with_context(|| format!("Failed to open host file: {}", host_path))?;
+            .map_err(because!(
+                "Failed to open host file: {}",
+                file_path = host_path
+            ))?;
 
         let mut buffer = Vec::new();
-        _ = reader
-            .read_to_end(&mut buffer)
-            .await
-            .with_context(|| format!("Failed to read host file: {}", host_path))?;
+        _ = reader.read_to_end(&mut buffer).await.map_err(because!(
+            "Failed to read host file: {}",
+            file_path = host_path
+        ))?;
         buffer
     };
 
@@ -143,10 +148,10 @@ async fn run_host_command(
     // Resolve the config node's FileID for the factory context.
     // On the host filesystem the FileID is deterministic from the path.
     let root = tx.root().await?;
-    let (_parent_wd, lookup_result) = root
-        .resolve_path(host_path)
-        .await
-        .with_context(|| format!("Failed to resolve host path: {}", host_path))?;
+    let (_parent_wd, lookup_result) = root.resolve_path(host_path).await.map_err(because!(
+        "Failed to resolve host path: {}",
+        file_path = host_path
+    ))?;
 
     let node_id = match lookup_result {
         tinyfs::Lookup::Found(node) => node.id(),
@@ -214,8 +219,7 @@ async fn run_pond_command(
     })
     .await;
     if let Err(error) = result {
-        phases.aborting();
-        return Err(tx.abort(&error).in_span("abort transaction").await.into());
+        return Err(phases.abort(tx, error).await);
     }
 
     phases.enter("local_commit");
@@ -254,7 +258,11 @@ impl Invocation {
                 error!("Caused by: {source}");
             }
         })
-        .with_context(|| format!("Execution failed for factory '{name}'"))
+        .map_err(because!(
+            "Execution failed for factory '{}'",
+            factory = name
+        ))?;
+        Ok(())
     }
 }
 
@@ -270,18 +278,20 @@ async fn prepare_factory(
     let root = tx.root().await?;
 
     // Get the node ID for the config file
-    let (parent_wd, lookup_result) = root
-        .resolve_path(config_path)
-        .await
-        .with_context(|| format!("Failed to resolve path: {}", config_path))?;
+    let (parent_wd, lookup_result) = root.resolve_path(config_path).await.map_err(because!(
+        "Failed to resolve path: {}",
+        file_path = config_path
+    ))?;
 
     let config_node = match lookup_result {
         tinyfs::Lookup::Found(node) => node,
         tinyfs::Lookup::NotFound(_, _) => {
-            return Err(anyhow!("Configuration file not found: {}", config_path));
+            return Err(
+                reason!("Configuration file not found: {}", file_path = config_path).into(),
+            );
         }
         tinyfs::Lookup::Empty(_) => {
-            return Err(anyhow!("Invalid path: {}", config_path));
+            return Err(reason!("Invalid path: {}", file_path = config_path).into());
         }
     };
 
@@ -329,13 +339,13 @@ async fn prepare_factory(
         let mut reader = root
             .async_reader_path(config_path)
             .await
-            .with_context(|| format!("Failed to open file: {}", config_path))?;
+            .map_err(because!("Failed to open file: {}", file_path = config_path))?;
 
         let mut buffer = Vec::new();
         _ = reader
             .read_to_end(&mut buffer)
             .await
-            .with_context(|| format!("Failed to read file: {}", config_path))?;
+            .map_err(because!("Failed to read file: {}", file_path = config_path))?;
         buffer
     };
 

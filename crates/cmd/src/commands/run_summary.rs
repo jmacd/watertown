@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-mod recording;
+pub(crate) mod recording;
 
 pub(super) use recording::{completed_transaction, observe};
 
@@ -63,9 +63,16 @@ impl RunPhases {
         recording::transaction(tx);
     }
 
-    pub(super) fn aborting(&mut self) {
+    pub(super) async fn abort(
+        &mut self,
+        tx: steward::Transaction<'_>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
         utilities::pond_trace_event!("aborting after {} failed", recording::phase = self.phase);
         self.enter("abort");
+        let status = tx.abort(&error).in_span("abort transaction").await;
+        recording::aborted(error);
+        status.into()
     }
 
     pub(super) fn local_complete(&mut self) {

@@ -93,6 +93,12 @@ overwriting anything. If publication fails, the diagnostic names the
 hidden staging directory that still holds the recording. Never retry
 a mutation just to recover its log.
 
+For `pond run`, filter `watertown.run.outcome` by `ok` or `err`. In a
+detailed recording, follow `watertown.run.outcome.error` to the failure
+and `exception.cause` to its source. These diagnostics can include file
+paths and factory names. Automatic service recordings keep only the
+status for this field.
+
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
 another log. Keep the objects in stream order so readers see definitions

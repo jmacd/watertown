@@ -206,6 +206,7 @@ impl Capture {
         super::set_join_set_tracer(&super::DataFusionTasks)?;
         if matches!(self.profile, Profile::Service) {
             utilities::recording::restrict_details();
+            crate::commands::run_summary::recording::outcome.restrict_to_status();
         }
         super::start_threaded(&directory)
     }
