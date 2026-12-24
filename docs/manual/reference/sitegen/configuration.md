@@ -33,6 +33,11 @@ controls temporal partition sizing, not a row limit. Quick builds
 (`build OUTPUT --quick`) skip exports and subsites and are not publication
 validation. See [export](../export.md) for boundaries and file layout.
 
+Set `allow_empty: true` on an export stage when its query can legitimately
+return zero rows, for example a rolling activity report. Static pages can
+then show the chart's no-data message. The default is `false`. A missing
+required source, failed query or failed write still fails the build.
+
 ## Navigation and themes
 
 `partials.sidebar` selects a Markdown partial; `sidebar` orders the entries

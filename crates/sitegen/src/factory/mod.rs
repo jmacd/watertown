@@ -683,6 +683,19 @@ fn resolve_explore_datasets(
     resolved
 }
 
+fn check_export_result(
+    stage: &crate::config::ExportStage,
+    source: &str,
+    files: &[(Vec<String>, provider::export::ExportOutput)],
+) -> tinyfs::Result<()> {
+    if files.is_empty() && !stage.allow_empty {
+        return Err(tinyfs::Error::Other(format!(
+            "No files were exported for: {source}"
+        )));
+    }
+    Ok(())
+}
+
 /// Export via format-provider URL pattern (e.g., `jsonlogs:///path/*.jsonl`).
 ///
 /// Uses the provider API to expand the pattern, create table providers
@@ -794,6 +807,7 @@ async fn run_format_provider_export(
         )
         .await
         .map_other_context(format!("export '{}'", path_str))?;
+        check_export_result(stage, &path_str, &export_outputs)?;
 
         for field in &schema.fields {
             columns.insert(field.name.clone());
@@ -1751,6 +1765,7 @@ async fn run_queryable_file_export(
         .map_err(|e| {
             tinyfs::Error::Other(format!("export_series_to_parquet '{}': {}", path_str, e))
         })?;
+        check_export_result(stage, &path_str, &export_outputs)?;
 
         for field in &schema.fields {
             columns.insert(field.name.clone());
@@ -4061,6 +4076,7 @@ routes:
                 .unwrap();
         assert!(files.is_empty());
         config.exports[0].pattern = "csv:///required.csv".into();
+        config.exports[0].allow_empty = true;
         let error =
             run_format_provider_export(&config.exports[0], &root, &ctx, output.path(), &config)
                 .await

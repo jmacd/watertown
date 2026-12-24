@@ -477,6 +477,7 @@ mod tests {
             exports: vec![ExportStage {
                 name: "params".to_string(),
                 pattern: "/reduced/single_param/*/*.series".to_string(),
+                allow_empty: false,
                 target_points: 1500,
                 timestamp_column: "timestamp".to_string(),
             }],
