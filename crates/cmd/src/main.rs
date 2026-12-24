@@ -38,10 +38,17 @@ fn main() -> Result<()> {
     let log_capture = recording::init_logger(stderr);
 
     log::debug!("Main function started");
+    let destination = std::env::var_os("POND_SPRINTR_DIR");
+    #[cfg(unix)]
+    if destination.is_none()
+        && let Some(root) = std::env::var_os("POND_SPRINTR_ROOT")
+    {
+        return recording::spool::record_each(std::path::Path::new(&root), original_args);
+    }
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
-    if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
+    if let Some(dir) = destination {
         return recording::record(std::path::Path::new(&dir), log_capture, || {
             dispatch(cli, original_args)
         });

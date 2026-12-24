@@ -50,6 +50,7 @@ fn rejected_provider_keeps_the_query_and_marks_partial_output() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pond"));
         _ = command
             .env_remove("POND_SPRINTR_DIR")
+            .env_remove("POND_SPRINTR_ROOT")
             .env_remove("POND_SPRINTR_LOG")
             .env("POND_SPRINTR_WRITER", "threaded")
             .env("POND_SPRINTR_STACK_DEPTH", "0")
@@ -76,6 +77,62 @@ fn rejected_provider_keeps_the_query_and_marks_partial_output() {
             if name == "good" { "success" } else { "error" }
         );
     }
+}
+
+/// A suite can launch several commands at once, including intentional failures
+/// and calls handled by Clap before dispatch.
+#[cfg(unix)]
+#[test]
+fn grouped_recordings_keep_individual_results() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let root = tempfile::tempdir().unwrap();
+    let captures = root.path().join("captures");
+    fs::create_dir(&captures).unwrap();
+    fs::set_permissions(&captures, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pond"))
+            .env_remove("POND_SPRINTR_DIR")
+            .env("POND_SPRINTR_ROOT", &captures)
+            .env("POND", root.path().join("absent"))
+            .env("RUST_LOG", "warn")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let help = launch(&["copy", "--help"]);
+    let invalid = launch(&["not-a-command"]);
+    let failed = launch(&["list", "/"]);
+    let output = help.wait_with_output().unwrap();
+    assert!(output.status.success() && !output.stdout.is_empty());
+    assert_eq!(invalid.wait_with_output().unwrap().status.code(), Some(2));
+    assert_eq!(failed.wait_with_output().unwrap().status.code(), Some(1));
+
+    let mut outcomes = Vec::new();
+    for entry in fs::read_dir(&captures).unwrap() {
+        let dir = entry.unwrap().path();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["complete"], true);
+        assert!(manifest["events"].as_u64().unwrap() > 0);
+        assert!(dir.join("capture/logs").is_dir());
+        outcomes.push((
+            manifest["argv"][1].as_str().unwrap().to_owned(),
+            manifest["command_outcome"].as_str().unwrap().to_owned(),
+        ));
+    }
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [
+            ("copy".into(), "success".into()),
+            ("list".into(), "error".into()),
+            ("not-a-command".into(), "error".into()),
+        ]
+    );
 }
 
 /// The command itself claims the destination between staging and publication.

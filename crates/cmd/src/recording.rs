@@ -150,11 +150,11 @@ fn configure() -> Result<usize> {
     Ok(depth)
 }
 
-fn execute(
+fn execute<T>(
     recorder: Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> Result<()>,
-) -> (Result<()>, Result<()>) {
+    work: impl FnOnce() -> T,
+) -> (T, Result<()>) {
     let recorder = match recorder {
         Ok(recorder) => recorder,
         Err(error) => return (work(), Err(error.context("start recording"))),

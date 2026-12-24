@@ -65,7 +65,15 @@ Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
-`POND_SPRINTR_WRITER` chooses the form of a recording:
+For a series of commands on Unix, set `POND_SPRINTR_ROOT` to an existing
+directory with mode `0700`. Each invocation writes a unique directory
+with `manifest.json` and `capture/`. This is how the [test runner](testsuite/README.md#inspect-sprintr-recordings)
+keeps recordings. The manifest includes the full command line. The caller
+manages retention. `POND_SPRINTR_DIR` takes precedence over this setting;
+both take precedence over automatic service recording.
+
+`POND_SPRINTR_ROOT` always uses threaded Parquet with stacks disabled.
+For a single `POND_SPRINTR_DIR` recording, `POND_SPRINTR_WRITER` selects:
 
 | Writer | Output |
 |---|---|

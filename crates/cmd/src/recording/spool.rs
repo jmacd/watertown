@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! A private, pre-provisioned instance directory opts in to automatic capture.
+//! Closed recordings in a restricted service spool or a caller-owned run directory.
 
 use crate::common::{TargetContext, classify_target};
 use anyhow::{Context as _, Result, ensure};
+use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
 use cmd::cli::{Cli, Commands};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use std::{
@@ -22,9 +23,93 @@ const MAX_BYTES: u64 = 1 << 30;
 
 pub(crate) struct Capture {
     instance: String,
-    command: &'static str,
+    command: String,
+    profile: Profile,
     staging: TempDir,
     destination: PathBuf,
+}
+
+enum Profile {
+    Service,
+    Detailed { argv: Vec<String> },
+}
+
+/// One directory per invocation, even for concurrent calls and expected failures.
+/// The caller owns retention; this is independent of the service spool and its limits.
+pub(crate) fn record_each(root: &Path, args: Vec<String>) -> Result<()> {
+    let parsed = Cli::command()
+        .try_get_matches_from(&args)
+        .and_then(|mut matches| {
+            let command = matches.subcommand_name().unwrap_or("pond").to_owned();
+            Cli::from_arg_matches_mut(&mut matches).map(|cli| (command, cli))
+        });
+    match parsed {
+        Ok((command, cli)) => {
+            log::debug!("CLI parsed successfully");
+            let capture = per_command(root, command, &args);
+            let work = || crate::dispatch(cli, args);
+            match capture {
+                Some(capture) => capture.run(work),
+                None => work(),
+            }
+        }
+        Err(error) => {
+            // Clap normally exits during parsing. Close the recording before it
+            // prints help, version information or the original usage diagnostic.
+            let command = match error.kind() {
+                ErrorKind::DisplayHelp => "help",
+                ErrorKind::DisplayVersion => "version",
+                _ => "usage",
+            };
+            if let Some(capture) = per_command(root, command.to_owned(), &args) {
+                capture.record(|| (), |_| error.exit_code() == 0);
+            }
+            error.exit()
+        }
+    }
+}
+
+fn per_command(root: &Path, command: String, args: &[String]) -> Option<Capture> {
+    let prepare = || -> Result<Capture> {
+        private_directory(root)?;
+        let started = chrono::Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+        let guid = utilities::recording::execution_guid();
+        let destination = root.join(format!("{started}-{command}-{guid:032x}"));
+        Ok(Capture {
+            instance: root
+                .file_name()
+                .context("missing recording group")?
+                .to_string_lossy()
+                .into_owned(),
+            command,
+            profile: Profile::Detailed {
+                argv: args.to_vec(),
+            },
+            staging: super::stage(&destination)?,
+            destination,
+        })
+    };
+    match prepare() {
+        Ok(capture) => Some(capture),
+        Err(error) => {
+            log::warn!(
+                "cannot record Sprintr invocation under {}: {error:#}",
+                root.display()
+            );
+            None
+        }
+    }
+}
+
+fn private_directory(dir: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a private directory (0700)",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare(cli: &Cli) -> Option<Capture> {
@@ -55,15 +140,10 @@ fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<
         "invalid POND_INSTANCE"
     );
     let dir = root.join(instance);
-    let metadata = match fs::symlink_metadata(&dir) {
+    match private_directory(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result.with_context(|| format!("inspect {}", dir.display()))?,
-    };
-    ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700,
-        "{} must be a private directory (0700)",
-        dir.display()
-    );
+    }
 
     // Serialize only admission. Count in-flight and abandoned staging
     // directories too; producers never delete another invocation's files.
@@ -93,7 +173,8 @@ fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<
     let staging = super::stage(&destination)?;
     Ok(Some(Capture {
         instance: instance.to_owned(),
-        command,
+        command: command.to_owned(),
+        profile: Profile::Service,
         staging,
         destination,
     }))
@@ -123,17 +204,29 @@ impl Capture {
         fs::create_dir(&directory)?;
         sprintr_prototype::set_stack_limit(0)?;
         super::set_join_set_tracer(&super::DataFusionTasks)?;
-        utilities::recording::restrict_details();
+        if matches!(self.profile, Profile::Service) {
+            utilities::recording::restrict_details();
+        }
         super::start_threaded(&directory)
     }
 
     pub(crate) fn run(self, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.record(work, Result::is_ok)
+    }
+
+    fn record<T>(self, work: impl FnOnce() -> T, succeeded: impl FnOnce(&T) -> bool) -> T {
         let started = chrono::Utc::now();
         let timer = Instant::now();
-        let (command, finish) = super::execute(self.start(), None, work);
+        let (command, finish) = super::execute(self.start(), None, || {
+            if matches!(self.profile, Profile::Detailed { .. }) {
+                utilities::pond_trace_event!("pond {:s}", self.command);
+            }
+            work()
+        });
         let elapsed = timer.elapsed();
-        let status = finish.and_then(|()| self.write_manifest(started, elapsed, command.is_ok()));
-        super::publish(self.staging, &self.destination, status, command.is_ok());
+        let ok = succeeded(&command);
+        let status = finish.and_then(|()| self.write_manifest(started, elapsed, ok));
+        super::publish(self.staging, &self.destination, status, ok);
         command
     }
 
@@ -168,7 +261,7 @@ impl Capture {
             Ok(())
         })?;
         ensure!(events > 0, "empty automatic recording");
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "format": "watertown.sprintr.v1",
             "complete": true,
             "instance": self.instance,
@@ -185,6 +278,9 @@ impl Capture {
             "events": events,
             "files": files,
         });
+        if let Profile::Detailed { argv } = &self.profile {
+            manifest["argv"] = serde_json::to_value(argv)?;
+        }
         let temp = root.join(".manifest.tmp");
         serde_json::to_writer(fs::File::create_new(&temp)?, &manifest)?;
         fs::rename(temp, root.join("manifest.json"))?;
