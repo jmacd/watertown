@@ -113,24 +113,14 @@ stop_vite
 # ── Subdir site: generate, serve, run 210 ────────────────────
 
 SUBDIR_OUTPUT="/tmp/test-output-subdir"
-rm -rf "${SUBDIR_OUTPUT}"
-mkdir -p "${SUBDIR_OUTPUT}"
 
 echo ""
 echo "=== Generating subdir site (base_url: /myapp/) ==="
-docker run --rm \
-    -e POND=/pond \
-    -e RUST_LOG=info \
-    -v "${SUBDIR_OUTPUT}:/output" \
-    -v "${TESTSUITE_DIR}/tests/205-sitegen-base-url.sh:/test/run.sh:ro" \
-    -v "${TESTSUITE_DIR}/testdata:/data:ro" \
-    watertown-test:latest \
-    -c "/bin/bash /test/run.sh && cp -r /tmp/sitegen-subdir/* /output/" > /tmp/test-202-subdir.log 2>&1
+bash "${TESTSUITE_DIR}/run-test.sh" "${RUN_TEST_EXTRA_ARGS[@]}" --output "${SUBDIR_OUTPUT}" 205
 
 if [[ ! -f "${SUBDIR_OUTPUT}/index.html" ]]; then
     echo "ERROR: Subdir site generation failed — no index.html"
-    echo "Log:"
-    tail -20 /tmp/test-202-subdir.log
+    echo "Log: /tmp/test-205-sitegen-base-url.log"
     exit 1
 fi
 echo "  ✓ Subdir site generated"
