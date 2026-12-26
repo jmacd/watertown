@@ -37,7 +37,7 @@ jobs:
         run: cargo install cargo-deb
       
       - name: Build release binary
-        run: cargo build --locked --release --bin pond --features sprintr
+        run: cargo build --locked --release --bin pond
       
       - name: Build .deb package
         run: |

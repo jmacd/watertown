@@ -609,10 +609,11 @@ Everything below is proposed unless identified as existing.
 
 #### 1. Ship a capable binary before enabling capture
 
-On the development branch the [container build](../../../Dockerfile#L22),
-[Debian package job](../../../.github/workflows/rust-ci.yml#L465-L472)
-and [tagged binary and package](../../../.github/workflows/slsa-provenance.yml#L39-L45)
-select `sprintr`, without `sprintr-bench`. The [package check](../../../scripts/check-sprintr-package.sh)
+The [original release builds](https://github.com/jmacd/watertown/blob/556e944b5189b60165c09a76a7e4d15fb0b2d124/Dockerfile#L22)
+selected recording explicitly. With [runtime recording](README.md#runtime-recording),
+the [container](../../../Dockerfile#L22), [Debian package](../../../.github/workflows/rust-ci.yml#L465)
+and [tagged binary](../../../.github/workflows/slsa-provenance.yml#L40) use the
+ordinary build. The [package check](../../../scripts/check-sprintr-package.sh)
 exercises `maintain --dry-run` with and without a private directory, a
 failed `run` and an explicit legible recording in disposable containers.
 Retain matching build IDs and trusted symbol files separately from the logs.

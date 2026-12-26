@@ -92,16 +92,7 @@ jobs:
           fi
       
       - name: Run tests
-        run: cargo test --workspace
-
-      - name: Check recorded partition stream lifecycle
-        run: cargo test --locked -p utilities --features sprintr recording_plan::tests
-
-      - name: Check automatic recording admission
-        run: cargo test --locked -p cmd --features sprintr --bin pond recording::spool::tests
-
-      - name: Check command results after recorder failure
-        run: cargo test --locked -p cmd --features sprintr --test sprintr_failure
+        run: cargo test --locked --workspace
 
       - name: Validate typed documentation and build same-revision renderer
         run: |
@@ -114,11 +105,17 @@ jobs:
           make vendor
           export PATH="$PWD/target/debug:$PWD/testsuite/helpers:$PATH"
           export REPO_ROOT="$PWD" EXAMPLES_ROOT="$PWD/testsuite/examples"
+          source testsuite/recordings.sh
           for test in 057-documentation-csv-example 100-synthetic-timeseries-basic \
             213-sitegen-documentation-pilot 214-documentation-workflows; do
-            bash "testsuite/tests/${test}.sh"
+            (record_test "$test"; bash "testsuite/tests/${test}.sh")
           done
           WATERTOWN_DOCS_REVISION="$GITHUB_SHA" make docs-build
+
+      - name: Retain Sprintr recordings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/retain-sprintr
 
       - name: Upload read-only PR documentation preview
         if: github.event_name == 'pull_request'
@@ -374,6 +371,10 @@ jobs:
           DOCS_EXPECTED_VERSION: ${{ needs.version.outputs.version }}
           WATERTOWN_DOCS_REVISION: ${{ github.sha }}
         run: bash scripts/docs-publish.sh
+      - name: Retain Sprintr recordings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/retain-sprintr
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: ${{ runner.temp }}/manual
@@ -471,7 +472,7 @@ jobs:
           # matches the deb version.
           WATERTOWN_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo build --locked --release -p cmd --bin pond --features sprintr
+          cargo build --locked --release -p cmd --bin pond
           cargo deb -p cmd --no-build --deb-version "${{ needs.version.outputs.version }}"
 
       - name: Verify binary glibc requirement is bookworm-compatible

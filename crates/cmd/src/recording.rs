@@ -6,10 +6,6 @@ use anyhow::{Context as _, Result};
 use datafusion_common_runtime::{JoinSetTracer, set_join_set_tracer};
 use futures::future::BoxFuture;
 use sprintr_otap::recording::{create_tables, start_pipeline};
-#[cfg(feature = "sprintr-bench")]
-use sprintr_otap::{BatchSink, Logger};
-#[cfg(feature = "sprintr-bench")]
-use sprintr_prototype::otap::Sink;
 use sprintr_prototype::{Instrument, ProcessRecording, is_writing, span};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, RwLock};
@@ -117,10 +113,9 @@ impl JoinSetTracer for DataFusionTasks {
         }
         let owner = span!("DataFusion blocking task");
         Box::new(move || {
-            owner.in_scope(|| {
-                record_tokio_id();
-                work()
-            })
+            let _task = owner.enter();
+            record_tokio_id();
+            work()
         })
     }
 }
@@ -139,7 +134,10 @@ const BATCH_ROWS: NonZeroU16 = NonZeroU16::new(1024).expect("nonzero row budget"
 const BATCH_BYTES: NonZeroUsize = NonZeroUsize::new(8 << 20).expect("nonzero batch budget");
 const RECORD_BYTES: NonZeroUsize = NonZeroUsize::new(256 << 10).expect("nonzero record budget");
 
-fn configure_stack() -> Result<usize> {
+fn configure() -> Result<usize> {
+    if let Some(error) = failure() {
+        anyhow::bail!("{error}");
+    }
     let depth = match std::env::var("POND_SPRINTR_STACK_DEPTH") {
         Ok(value) => value
             .parse::<usize>()
@@ -148,41 +146,15 @@ fn configure_stack() -> Result<usize> {
         Err(error) => return Err(error).context("invalid POND_SPRINTR_STACK_DEPTH"),
     };
     sprintr_prototype::set_stack_limit(depth).context("invalid POND_SPRINTR_STACK_DEPTH")?;
-    Ok(depth)
-}
-
-#[cfg(feature = "sprintr-bench")]
-fn batch_sink(
-    publish: impl FnMut(&sprintr_otap::Logs) -> std::io::Result<()> + Send + 'static,
-) -> Result<impl Sink + Send> {
-    Ok(BatchSink::new(
-        utilities::recording::execution_guid(),
-        SCOPE.into(),
-        BATCH_ROWS,
-        BATCH_BYTES,
-        publish,
-    )?)
-}
-
-fn configure() -> Result<usize> {
-    if let Some(error) = failure() {
-        anyhow::bail!("{error}");
-    }
-    let depth = configure_stack()?;
-    #[cfg(feature = "sprintr-bench")]
-    if let Some(value) = std::env::var_os("POND_SPRINTR_PROFILE") {
-        anyhow::ensure!(value == "1", "set POND_SPRINTR_PROFILE=1 or leave it unset");
-        sprintr_prototype::otap::profile::enable();
-    }
     set_join_set_tracer(&DataFusionTasks)?;
     Ok(depth)
 }
 
-fn execute(
+fn execute<T>(
     recorder: Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> Result<()>,
-) -> (Result<()>, Result<()>) {
+    work: impl FnOnce() -> T,
+) -> (T, Result<()>) {
     let recorder = match recorder {
         Ok(recorder) => recorder,
         Err(error) => return (work(), Err(error.context("start recording"))),
@@ -352,89 +324,4 @@ pub(super) fn record(
     });
     publish(staging, dest, status, command.is_ok());
     command
-}
-
-#[cfg(feature = "sprintr-bench")]
-pub(super) fn benchmark(mode: &std::ffi::OsStr, work: impl FnOnce() -> Result<()>) -> Result<()> {
-    use sprintr_otap::recording::benchmark::{copy_sink, queue_sink};
-    use sprintr_prototype::otap::LogRow;
-    use std::hint::black_box;
-    use std::io::{self, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Counter<S> {
-        rows: usize,
-        stack_bytes: usize,
-        sink: Option<S>,
-    }
-
-    impl<S: Sink> Sink for Counter<S> {
-        fn accept(&mut self, row: LogRow<'_>) -> io::Result<()> {
-            let stack_bytes = row.stack.len();
-            if let Some(sink) = &mut self.sink {
-                sink.accept(row)?;
-            } else {
-                _ = black_box(&row);
-            }
-            self.rows += 1;
-            self.stack_bytes += stack_bytes;
-            Ok(())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            if let Some(sink) = &mut self.sink {
-                sink.flush()?;
-            }
-            if self.rows != 0 {
-                writeln!(
-                    io::stderr().lock(),
-                    "sprintr_rows={}\nsprintr_stack_bytes={}",
-                    self.rows,
-                    self.stack_bytes
-                )?;
-                self.rows = 0;
-                self.stack_bytes = 0;
-            }
-            Ok(())
-        }
-    }
-
-    fn counted(sink: Option<impl Sink + Send + 'static>) -> Result<ProcessRecording> {
-        let counter = Counter {
-            rows: 0,
-            stack_bytes: 0,
-            sink,
-        };
-        Ok(Logger::new(counter, RECORD_BYTES).start_process()?)
-    }
-
-    let sealed = Arc::new(AtomicUsize::new(0));
-    let start = || {
-        let sink = match mode.to_str() {
-            Some("capture") => None,
-            Some("copy") => return counted(Some(copy_sink())),
-            Some("queue") => return counted(Some(queue_sink(BATCH_BYTES)?)),
-            Some("batch") => {
-                let sealed = Arc::clone(&sealed);
-                Some(batch_sink(move |logs| {
-                    _ = black_box(logs);
-                    _ = sealed.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                })?)
-            }
-            _ => anyhow::bail!("POND_SPRINTR_BENCH must be capture, copy, queue or batch"),
-        };
-        counted(sink)
-    };
-    // Benchmark controls are assertions about the measurement itself.
-    _ = configure()?;
-    let (command, finish) = execute(Ok(start()?), None, work);
-    command?;
-    finish?;
-    writeln!(
-        io::stderr().lock(),
-        "sprintr_batches={}",
-        sealed.load(Ordering::Relaxed)
-    )?;
-    Ok(())
 }

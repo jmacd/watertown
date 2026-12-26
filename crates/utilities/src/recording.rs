@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(feature = "sprintr")]
 sprintr_prototype::attributes! {
     /// Resolution of the output time bucket, in seconds
     pub resolution: u64 = "watertown.rollup.resolution_seconds";
@@ -82,7 +81,6 @@ sprintr_prototype::attributes! {
     pub object_modified: str = "watertown.io.last_modified";
 }
 
-#[cfg(feature = "sprintr")]
 sprintr_prototype::entities! {
     /// One DataFusion TableProvider instance, independent of its catalog aliases
     #[anonymous]
@@ -97,28 +95,23 @@ use std::sync::Arc;
 
 // One process recording per pond invocation. A failed observation disables
 // new instrumentation, never the operation being observed.
-#[cfg(feature = "sprintr")]
 static INCOMPLETE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[cfg(feature = "sprintr")]
 pub fn incomplete(error: impl std::fmt::Display) {
     _ = INCOMPLETE.get_or_init(|| error.to_string());
 }
 
-#[cfg(feature = "sprintr")]
 #[must_use]
 pub fn failure() -> Option<&'static str> {
     INCOMPLETE.get().map(String::as_str)
 }
 
-#[cfg(feature = "sprintr")]
 #[must_use]
 pub fn active() -> bool {
-    failure().is_none() && sprintr_prototype::Context::current().span().is_some()
+    failure().is_none() && sprintr_prototype::Context::has_current_span()
 }
 
 /// Only for recorder operations. Application results must pass through unchanged.
-#[cfg(feature = "sprintr")]
 pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<T> {
     match observation {
         Ok(value) => Some(value),
@@ -129,22 +122,18 @@ pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<
     }
 }
 
-#[cfg(feature = "sprintr")]
 static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Select the unattended profile before starting the process recorder.
-#[cfg(feature = "sprintr")]
 pub fn restrict_details() {
     RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(feature = "sprintr")]
 pub(crate) fn restricted() -> bool {
     RESTRICTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Paths, expressions and error messages may contain user input.
-#[cfg(feature = "sprintr")]
 #[must_use]
 pub fn detail(text: &str) -> &str {
     if restricted() { "[omitted]" } else { text }
@@ -157,25 +146,25 @@ pub fn resolved_provider(
     event_time_lo: Option<i64>,
     version_gt: Option<i64>,
 ) -> Arc<dyn TableProvider> {
-    #[cfg(feature = "sprintr")]
-    if active() {
-        return best_effort(crate::recording_provider::resolved(
-            Arc::clone(&provider),
-            url,
-            inputs,
-            event_time_lo,
-            version_gt,
-        ))
-        .unwrap_or(provider);
+    if !active() {
+        return provider;
     }
-    let _ = (url, inputs, event_time_lo, version_gt);
-    provider
+    best_effort(crate::recording_provider::resolved(
+        Arc::clone(&provider),
+        url,
+        inputs,
+        event_time_lo,
+        version_gt,
+    ))
+    .unwrap_or(provider)
 }
 
-#[cfg(feature = "sprintr")]
 pub fn provider_role(
     provider: &Arc<dyn TableProvider>,
 ) -> Option<sprintr_prototype::EntityContext> {
+    if !active() {
+        return None;
+    }
     crate::recording_provider::role(provider)
 }
 
@@ -183,25 +172,23 @@ pub fn provider_inputs(
     composite: &Arc<dyn TableProvider>,
     inputs: &[(String, Arc<dyn TableProvider>)],
 ) {
-    #[cfg(feature = "sprintr")]
-    if active()
-        && let Some(role) = crate::recording_provider::role(composite)
-    {
-        _ = best_effort(role.in_scope(|| -> std::io::Result<()> {
-            for (path, input) in inputs {
-                let target = crate::recording_provider::target(input)
-                    .ok_or_else(|| std::io::Error::other("missing observed composite input"))?;
-                input_provider.context(target)?.in_scope(|| {
-                    sprintr_prototype::info!("combined input {}", file_path = detail(path))
-                });
-            }
-            Ok(())
-        }));
+    let Some(role) = provider_role(composite) else {
+        return;
+    };
+    let _composite = role.enter();
+    for (path, input) in inputs {
+        let Some(target) = crate::recording_provider::target(input) else {
+            incomplete("missing observed composite input");
+            return;
+        };
+        let Some(binding) = best_effort(input_provider.context(target)) else {
+            return;
+        };
+        let _input = binding.enter();
+        sprintr_prototype::info!("combined input {}", file_path = detail(path));
     }
-    let _ = (composite, inputs);
 }
 
-#[cfg(feature = "sprintr")]
 #[must_use]
 pub fn span_role(
     span: &sprintr_prototype::Span,
@@ -232,7 +219,6 @@ macro_rules! pond_file_trace_await {
     };
 }
 
-#[cfg(feature = "sprintr")]
 pub fn execution_guid() -> std::num::NonZeroU128 {
     static GUID: std::sync::OnceLock<std::num::NonZeroU128> = std::sync::OnceLock::new();
     *GUID.get_or_init(|| {
@@ -249,7 +235,6 @@ pub async fn oplog_lookup<T, E>(
     version: u64,
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    #[cfg(feature = "sprintr")]
     if active() {
         use sprintr_prototype::{Instrument, span};
         let lookup = span!(
@@ -259,16 +244,13 @@ pub async fn oplog_lookup<T, E>(
         );
         // The binding applies to the work, not to the start or end of its requester.
         if let Some(role) = span_role(&lookup, &requested_by) {
-            return query.instrument(role).instrument(lookup).await;
+            return query.instrument(lookup.with_binding(role)).await;
         }
     }
-    #[cfg(not(feature = "sprintr"))]
-    let _ = (id, version);
     query.await
 }
 
 /// A missing operation link leaves the original future and its output intact.
-#[cfg(feature = "sprintr")]
 #[macro_export]
 macro_rules! pond_trace_await {
     ($future:expr, $($message:tt)*) => {{
@@ -276,8 +258,7 @@ macro_rules! pond_trace_await {
         if $crate::recording::active() {
             let owner = $crate::sprintr::span!($($message)*);
             match $crate::recording::span_role(&owner, &$crate::recording::operation) {
-                Some(role) => $crate::sprintr::Instrument::instrument(
-                    $crate::sprintr::Instrument::instrument(work, role), owner).await,
+                Some(role) => $crate::sprintr::Instrument::instrument(work, owner.with_binding(role)).await,
                 None => work.await,
             }
         } else {
@@ -286,15 +267,6 @@ macro_rules! pond_trace_await {
     }};
 }
 
-#[cfg(not(feature = "sprintr"))]
-#[macro_export]
-macro_rules! pond_trace_await {
-    ($future:expr, $($message:tt)*) => {
-        $future.await
-    };
-}
-
-#[cfg(feature = "sprintr")]
 #[macro_export]
 macro_rules! pond_trace_event {
     ($($message:tt)*) => {
@@ -302,10 +274,4 @@ macro_rules! pond_trace_event {
             $crate::sprintr::info!($($message)*);
         }
     };
-}
-
-#[cfg(not(feature = "sprintr"))]
-#[macro_export]
-macro_rules! pond_trace_event {
-    ($($message:tt)*) => {};
 }

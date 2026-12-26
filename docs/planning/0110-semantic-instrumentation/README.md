@@ -2,10 +2,11 @@
 
 **Partial** · First record: 2026-12-20 (UTC)
 
-**Next: verify the published image.** At handoff (2026-12-22 UTC),
-[jmacd/sprintr#4](https://github.com/jmacd/sprintr/pull/4) had merged and
-[jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) was open.
-Installing the new image alone leaves capture off.
+**Next: verify the installed builds on Watershop.** The first producer
+shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
+Installing the image alone leaves capture off. [Runtime recording](#runtime-recording),
+[fluent scopes](#fluent-scopes), the [recorded `pond run` lifecycle](#following-a-pond-run)
+and [testsuite recordings](#testsuite-recordings) are development changes.
 
 ## Progress and next steps
 
@@ -23,9 +24,11 @@ has the procedure and rollout limits.
   Invalid setup and a forced exporter write failure left stdout and exit
   status unchanged and produced `INCOMPLETE`. [Regression cases](#recording-failures)
   also cover SQL errors and a publication conflict after a successful mutation.
-- [ ] **Release.** Record the Watertown merge SHA and link the
-  [build and publication run](https://github.com/jmacd/watertown/actions/workflows/rust-ci.yml)
-  for the image and Debian package.
+- [x] **Release (2026-12-22).** [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245)
+  merged as [`556e944b`](https://github.com/jmacd/watertown/commit/556e944b5189b60165c09a76a7e4d15fb0b2d124).
+  The [publication run](https://github.com/jmacd/watertown/actions/runs/51129511375)
+  published the image and Debian package for amd64 and arm64. The
+  independent dependency audit failed.
 - [ ] **Watershop verification.** Record the actual image digest and
   installed Debian version separately; the two update on different schedules.
   Compare the same synthetic CSV query with capture off and on. Require
@@ -569,10 +572,77 @@ portal and the Selfmon backup remain proposed. Producer
 qualification, adoption in the DFE and independent agent evaluation also
 remain open. No rollout is authorized by this proposal.
 
+### Fluent scopes
+
+**Development branch, 2026-12-23 UTC.** [Sprintr's scope API](https://github.com/jmacd/sprintr/commit/1c8d01e2094688ce9064f0e067076c7191f150d2)
+lets a synchronous function enter a span or role until the guard drops.
+Watertown uses this for blocking tasks and provider observations. Async
+operations and oplog lookups attach a prepared role to the span once,
+then instrument the future. Each poll and cancellation sees the role.
+The span's own endpoints keep their original roles so they do not count
+as additional uses of the entity.
+
+In a local `pond cat` comparison, two CSV files containing 3 and 7 gave
+the same sum (10) with recording off, legible and threaded. Before and
+after the change both writers emitted 92 events. The revised OTAP and
+JSON recordings matched the original JSON counts: 87 operation links,
+45 operator links, 25 provider links and two distinct input providers.
+All 92 OTAP events joined to their definitions across four Parquet files.
+This checks attribution on the example, not release throughput.
+
+### Following a pond run
+
+**Readability review, 2026-12-23 UTC.** Start with
+[`run_pond_command`](../../../crates/cmd/src/commands/run.rs). Read down
+from opening the pond to beginning a read or write, preparing and executing
+the factory, then aborting or finishing the transaction. Host and pond
+invocations share the same factory execution path.
+
+The [recorder](../../../crates/cmd/src/commands/run_summary/recording.rs)
+uses the run span as the identity of the invocation. The `watertown.run`
+role follows its work across nested operations. The transaction record
+distinguishes a read snapshot from a proposed write sequence. The
+[phase timer](../../../crates/cmd/src/commands/run_summary.rs) marks local
+completion at Steward's existing callback. A failure after that point is
+a post-commit failure, not an instruction to repeat the factory.
+
+Runtime comparison is pending review. Compare a changed write, no-op,
+read, setup failure, factory abort and failed post-commit push with the
+ordinary phase report and transaction history. Check that the recording
+omits unreached phases and keeps configuration, paths and errors private.
+
+### Runtime recording
+
+**Development branch, 2026-12-23 UTC.** All `pond` builds include Sprintr.
+The [recording settings](../../../README.md#record-a-sprintr-log) select
+capture at runtime. Source builds, the image and the Debian package use
+the same instrumentation. Without an explicit request or a provisioned
+service directory, the recorder stays off.
+
+The [earlier measurement harness](https://github.com/jmacd/watertown/blob/cc1edec28111ae0e03dc400ec89399b7636d1751/scripts/measure-rollup.py)
+and its discard writers are retired from Watertown. The results above
+refer to their original revisions. [Producer benchmarks](https://github.com/jmacd/sprintr/blob/ff866d00dc44e0c60cadb99b69a824db995f270e/GUIDE.md#direct-otap-producer-baseline)
+belong to Sprintr. Watertown keeps the [two-query example](../../../scripts/record-rollup.sh)
+for inspecting actual recordings.
+
+### Testsuite recordings
+
+**Development branch, 2026-12-24 UTC.** The [suite runner](../../../testsuite/README.md#inspect-sprintr-recordings)
+groups recordings by test and invocation, separate from reusable site
+output. The CI jobs retain the public test captures for three days.
+Inspect the records before choosing new instrumentation or performance
+thresholds. The service spool keeps its restricted profile and limits.
+
+Local runs of 001, 057 and 100 produced ten recordings. All 5,730 OTAP
+events joined to their statement definitions. In 001, `pond init` recorded
+24 events and the first `pond list /` recorded 449. Of those 449 events,
+152 reported DataFusion metrics and 48 started operator partitions.
+Event volume alone does not establish unnecessary work.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
-| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | Pending in [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) |
+| [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) on 2026-12-22 |
 
 Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)

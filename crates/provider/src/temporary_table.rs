@@ -25,19 +25,14 @@ impl<'a> TemporaryTable<'a> {
         provider: Arc<dyn TableProvider>,
     ) -> Result<Self> {
         let table = TableReference::bare(name);
-        #[cfg(feature = "sprintr")]
         let role = utilities::recording::provider_role(&provider);
         _ = ctx.register_table(table.clone(), provider)?;
-        #[cfg(feature = "sprintr")]
-        if utilities::recording::active()
-            && let Some(role) = role
-        {
-            role.in_scope(|| {
-                utilities::sprintr::info!(
-                    "registered table {}",
-                    utilities::recording::table_alias = utilities::recording::detail(name)
-                )
-            });
+        if let Some(role) = role {
+            let _provider = role.enter();
+            utilities::pond_trace_event!(
+                "registered table {}",
+                utilities::recording::table_alias = utilities::recording::detail(name)
+            );
         }
         Ok(Self {
             ctx,

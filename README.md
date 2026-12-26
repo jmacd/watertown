@@ -56,13 +56,21 @@ explains how to compose these tools and where to extend them.
 
 ## Record a Sprintr log
 
-The release image and Debian package build `pond` with `--features sprintr`.
-Use the same flag for a local build. Set `POND_SPRINTR_DIR` to a **new**
-directory for one explicit recording. Query output stays on stdout. The recording
+Every `pond` build includes Sprintr. Recording is off by default.
+Set `POND_SPRINTR_DIR` to a **new** directory for one explicit recording.
+Query output stays on stdout. The recording
 contains the command's spans, rollup decisions and DataFusion tasks using its
 `JoinSetTracer` hook; existing diagnostics still use `RUST_LOG`.
 
-`POND_SPRINTR_WRITER` chooses the form of a recording:
+For a series of commands on Unix, set `POND_SPRINTR_ROOT` to an existing
+directory with mode `0700`. Each invocation writes a unique directory
+with `manifest.json` and `capture/`. This is how the [test runner](testsuite/README.md#inspect-sprintr-recordings)
+keeps recordings. The manifest includes the full command line. The caller
+manages retention. `POND_SPRINTR_DIR` takes precedence over this setting;
+both take precedence over automatic service recording.
+
+`POND_SPRINTR_ROOT` always uses threaded Parquet with stacks disabled.
+For a single `POND_SPRINTR_DIR` recording, `POND_SPRINTR_WRITER` selects:
 
 | Writer | Output |
 |---|---|
@@ -81,6 +89,12 @@ unavailable or already exists, `pond` reports the problem without
 overwriting anything. If publication fails, the diagnostic names the
 hidden staging directory that still holds the recording. Never retry
 a mutation just to recover its log.
+
+For `pond run`, filter `watertown.run.outcome` by `ok` or `err`. In a
+detailed recording, follow `watertown.run.outcome.error` to the failure
+and `exception.cause` to its source. These diagnostics can include file
+paths and factory names. Automatic service recordings keep only the
+status for this field.
 
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
@@ -179,51 +193,13 @@ input files, then runs the same query before and after a pond-native append:
 
 ```bash
 bash scripts/init-sprintr.sh
-cargo build --locked --bin pond --features sprintr
+cargo build --locked --bin pond
 PATH="$PWD/target/debug:$PATH" bash scripts/record-rollup.sh target/rollup-0001
 cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
   --features browser --bin sprintr-serve -- \
   --input cold=target/rollup-0001/cold --input append=target/rollup-0001/append \
   --symbols target/debug/pond
 ```
-
-To measure the same cold and append queries on a performance host:
-
-```bash
-cargo build --release --locked -p cmd --bin pond --features sprintr-bench
-cargo build --release --locked --manifest-path sprintr/Cargo.toml --target-dir target -p sprintr-cli
-PATH="$PWD/target/release:$PATH" TOKIO_WORKER_THREADS=4 RUST_LOG=warn \
-  bash scripts/record-rollup.sh --benchmark target/rollup-cost-0001
-```
-
-Each rollup phase rotates seven modes through seven rounds on fresh copies
-of the same pond and cache. The unchanged and one-row `pond run` phases use
-five modes, omitting `capture` and `batch`. `off` measures the same binary
-with recording disabled.
-Each enabled mode runs twice per round, with stack depths 0 and 10, alternating
-which depth runs first. Use a host with native stack support.
-
-| Mode | Work included after staging the event |
-|---|---|
-| `capture` | Count only |
-| `copy` | Copy into a reusable event buffer |
-| `queue` | Copy, enqueue, drain on a worker and recycle buffers |
-| `batch` | Build and seal synchronous OTAP batches in memory |
-| `threaded` | Copy, enqueue, batch across threads and publish through DFE |
-| `legible` | Encode Sprintr JSON Lines per thread and publish one file |
-
-Only the benchmark build recognizes `POND_SPRINTR_BENCH` for the first four
-discard modes. None accepts a recording destination. For this small fixture,
-the script requires four Parquet files, checks each record's unique
-execution, thread and sequence address, and replays the legible stream.
-`stack_bytes` counts encoded stack arrays before compression, including
-one byte per empty CBOR array or two bytes per empty JSON array.
-
-The script checks every CSV against the unrecorded answer and writes
-`cold-measurements.csv` and `append-measurements.csv`. Times include
-process startup and final flush, excluding snapshot copies, result checks
-and cleanup. The benchmark discards temporary recordings. Omit `--benchmark`
-to keep the recordings for inspection.
 
 For caller names, keep the exact `pond` binary and its debug information with
 the capture. When native stacks are enabled, `pond` saves the originating process's

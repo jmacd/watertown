@@ -2,10 +2,58 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#![cfg(feature = "sprintr")]
-
 use sprintr_prototype::{Logger, buffer::HeapBuffer, span};
 use std::{fs, io, process::Command};
+
+/// A missing host input rejects the request before launching a process,
+/// even on hosts without bubblewrap.
+#[test]
+fn exec_rejection_reaches_the_run_outcome_through_the_registry() {
+    use sprintr_prototype::{Argument, Definition, Message};
+
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("capture");
+    fs::write(
+        root.path().join("exec.yaml"),
+        "program: /bin/cat\ninputs: []\nhost_inputs:\n  - source: /missing\n    target: /inbox\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pond"))
+        .env("POND_SPRINTR_DIR", &dest)
+        .env("POND_SPRINTR_WRITER", "legible")
+        .env("POND_SPRINTR_STACK_DEPTH", "0")
+        .env_remove("POND_SPRINTR_LOG")
+        .args(["run", "-d"])
+        .arg(root.path())
+        .arg("host+exec:///exec.yaml")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dest.join("INCOMPLETE").exists());
+    let events: Vec<Message> =
+        serde_json::Deserializer::from_reader(fs::File::open(dest.join("sprintr.jsonl")).unwrap())
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let report = events
+        .iter()
+        .find_map(|e| e.context.get("watertown.run.outcome.error"))
+        .unwrap();
+    let definition = |target: &str| {
+        let key = target.split_once("#/defs/").unwrap().1;
+        events
+            .iter()
+            .find_map(|e| match e.defs.get(key) {
+                Some(Definition::Entity(fields)) => Some((&e.args, fields)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (wrapper, fields) = definition(&report.entity);
+    assert_eq!(wrapper.as_slice(), [Argument::String("exec".into())]);
+    let (rejection, _) = definition(fields["exception.cause"]["$ref"].as_str().unwrap());
+    assert_eq!(rejection[0], Argument::String("/missing".into()));
+}
 
 /// A rejected operation start must still poll the original future exactly once.
 #[test]
@@ -52,8 +100,8 @@ fn rejected_provider_keeps_the_query_and_marks_partial_output() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pond"));
         _ = command
             .env_remove("POND_SPRINTR_DIR")
+            .env_remove("POND_SPRINTR_ROOT")
             .env_remove("POND_SPRINTR_LOG")
-            .env_remove("POND_SPRINTR_BENCH")
             .env("POND_SPRINTR_WRITER", "threaded")
             .env("POND_SPRINTR_STACK_DEPTH", "0")
             .env("RUST_LOG", "warn")
@@ -81,6 +129,62 @@ fn rejected_provider_keeps_the_query_and_marks_partial_output() {
     }
 }
 
+/// A suite can launch several commands at once, including intentional failures
+/// and calls handled by Clap before dispatch.
+#[cfg(unix)]
+#[test]
+fn grouped_recordings_keep_individual_results() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let root = tempfile::tempdir().unwrap();
+    let captures = root.path().join("captures");
+    fs::create_dir(&captures).unwrap();
+    fs::set_permissions(&captures, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pond"))
+            .env_remove("POND_SPRINTR_DIR")
+            .env("POND_SPRINTR_ROOT", &captures)
+            .env("POND", root.path().join("absent"))
+            .env("RUST_LOG", "warn")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let help = launch(&["copy", "--help"]);
+    let invalid = launch(&["not-a-command"]);
+    let failed = launch(&["list", "/"]);
+    let output = help.wait_with_output().unwrap();
+    assert!(output.status.success() && !output.stdout.is_empty());
+    assert_eq!(invalid.wait_with_output().unwrap().status.code(), Some(2));
+    assert_eq!(failed.wait_with_output().unwrap().status.code(), Some(1));
+
+    let mut outcomes = Vec::new();
+    for entry in fs::read_dir(&captures).unwrap() {
+        let dir = entry.unwrap().path();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["complete"], true);
+        assert!(manifest["events"].as_u64().unwrap() > 0);
+        assert!(dir.join("capture/logs").is_dir());
+        outcomes.push((
+            manifest["argv"][1].as_str().unwrap().to_owned(),
+            manifest["command_outcome"].as_str().unwrap().to_owned(),
+        ));
+    }
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [
+            ("copy".into(), "success".into()),
+            ("list".into(), "error".into()),
+            ("not-a-command".into(), "error".into()),
+        ]
+    );
+}
+
 /// The command itself claims the destination between staging and publication.
 #[test]
 fn failed_publication_preserves_the_new_pond_and_the_recording() {
@@ -92,7 +196,6 @@ fn failed_publication_preserves_the_new_pond_and_the_recording() {
         .env("POND_SPRINTR_WRITER", "legible")
         .env("POND_SPRINTR_STACK_DEPTH", "0")
         .env_remove("POND_SPRINTR_LOG")
-        .env_remove("POND_SPRINTR_BENCH")
         .env("RUST_LOG", "warn")
         .args(["init", "--birthplace", "recording-test"])
         .output()

@@ -12,7 +12,6 @@ use std::time::Instant;
 mod commands;
 mod common;
 mod panic_alloc;
-#[cfg(feature = "sprintr")]
 mod recording;
 
 // External modules
@@ -34,37 +33,27 @@ fn main() -> Result<()> {
     let original_args: Vec<String> = std::env::args().collect();
 
     // Initialize env_logger from RUST_LOG; default to `info` when RUST_LOG is not set
-    let mut stderr =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    #[cfg(feature = "sprintr")]
-    let log_capture = recording::init_logger(stderr.build());
-    #[cfg(not(feature = "sprintr"))]
-    stderr.init();
+    let stderr =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let log_capture = recording::init_logger(stderr);
 
     log::debug!("Main function started");
+    let destination = std::env::var_os("POND_SPRINTR_DIR");
+    #[cfg(unix)]
+    if destination.is_none()
+        && let Some(root) = std::env::var_os("POND_SPRINTR_ROOT")
+    {
+        return recording::spool::record_each(std::path::Path::new(&root), original_args);
+    }
     let cli = Cli::parse();
     log::debug!("CLI parsed successfully");
 
-    #[cfg(feature = "sprintr-bench")]
-    if let Some(mode) = std::env::var_os("POND_SPRINTR_BENCH") {
-        anyhow::ensure!(
-            std::env::var_os("POND_SPRINTR_DIR").is_none(),
-            "POND_SPRINTR_BENCH cannot replace a requested recording"
-        );
-        return recording::benchmark(&mode, || dispatch(cli, original_args));
-    }
-
-    if let Some(dir) = std::env::var_os("POND_SPRINTR_DIR") {
-        #[cfg(feature = "sprintr")]
+    if let Some(dir) = destination {
         return recording::record(std::path::Path::new(&dir), log_capture, || {
             dispatch(cli, original_args)
         });
-        #[cfg(not(feature = "sprintr"))]
-        log::error!(
-            "Sprintr recording incomplete at {dir:?}: pond was built without --features sprintr"
-        );
     }
-    #[cfg(all(feature = "sprintr", unix))]
+    #[cfg(unix)]
     if let Some(capture) = recording::spool::prepare(&cli) {
         return capture.run(|| dispatch(cli, original_args));
     }
