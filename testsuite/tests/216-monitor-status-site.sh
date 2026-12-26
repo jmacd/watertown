@@ -1,6 +1,6 @@
 #!/bin/bash
 # EXPERIMENT: Build a monitoring page once, then publish real reports for eight checks.
-# EXPECTED: Pressure can alarm, recover and go quiet independently of the site build.
+# EXPECTED: A pressure SMS can link to the latest report without a site rebuild.
 # SPDX-FileCopyrightText: 2026 Caspar Water Company
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
@@ -17,7 +17,7 @@ layout: page
 
 # Monitoring
 
-{{ monitor_status src="/water.json" title="Water" /}}
+{{ monitor_status src="/status.json" title="Water" /}}
 
 {{ monitor_status src="/septic.json" title="Septic" /}}
 
@@ -45,6 +45,17 @@ pond: water
 title: Water
 output_dir: /tmp/water
 checks:
+  - id: pressure
+    label: System pressure
+    description: Five-minute mean
+    href: /pressure
+    type: average-range
+    source: table:///pressure.parquet
+    value_column: pressure
+    unit: psi
+    window: 5m
+    lower_bound: 0.5
+    upper_bound: 2.2
   - id: well
     label: Well depth
     description: Well recovers within three hours
@@ -66,17 +77,6 @@ checks:
     unit: m
     window: 3h
     threshold: 3
-  - id: pressure
-    label: System pressure
-    description: Five-minute mean
-    href: /pressure
-    type: average-range
-    source: table:///pressure.parquet
-    value_column: pressure
-    unit: psi
-    window: 5m
-    lower_bound: 0.5
-    upper_bound: 2.2
   - id: chlorine
     label: Chlorine
     description: Feed while pumping
@@ -147,7 +147,7 @@ for name in water septic station; do
 done
 
 # Move the pressure observations relative to the real evaluator clock instead
-# of sleeping between evaluations. Each snapshot retains the earlier readings.
+# of sleeping between evaluations. Recovery retains the earlier low readings.
 duckdb -bail <<SQL
 CREATE TEMP TABLE clock AS SELECT make_timestamp($(date +%s)000000) AS t;
 COPY (
@@ -166,7 +166,13 @@ CREATE TEMP TABLE alarm AS
 CREATE TEMP TABLE recovery AS
   SELECT "timestamp" - INTERVAL '5 minutes' AS "timestamp", pressure FROM alarm
   UNION ALL SELECT "timestamp", 1.80::DOUBLE FROM alarm;
+COPY (SELECT "timestamp", 1.80::DOUBLE AS pressure FROM alarm)
+  TO '/tmp/quiet.parquet' (FORMAT PARQUET);
 COPY alarm TO '/tmp/alarm.parquet' (FORMAT PARQUET);
+COPY (SELECT "timestamp", 0.35::DOUBLE AS pressure FROM alarm)
+  TO '/tmp/still-low.parquet' (FORMAT PARQUET);
+COPY (SELECT "timestamp" - INTERVAL '5 minutes' AS "timestamp", pressure FROM alarm)
+  TO '/tmp/interrupted.parquet' (FORMAT PARQUET);
 COPY recovery TO '/tmp/recovery.parquet' (FORMAT PARQUET);
 COPY (SELECT "timestamp" - INTERVAL '10 minutes' AS "timestamp", pressure FROM recovery)
   TO '/tmp/gap.parquet' (FORMAT PARQUET);
@@ -176,21 +182,28 @@ for name in septic station; do
     pond run --read-only "/$name" push
     cp "/tmp/$name/status.json" "/output/$name.json"
 done
-for snapshot in alarm recovery gap; do
+for snapshot in quiet alarm still-low interrupted recovery gap; do
     # Explicit table cast over a replaceable file, not an append-only series.
     pond copy "host:///tmp/$snapshot.parquet" /pressure.parquet
     pond run --read-only /water push
     cp /tmp/water/status.json "/output/$snapshot.json"
 done
-cp /output/alarm.json /output/water.json
+# Seed the scheduled snapshot. The browser experiment must replace it before notifying.
+cp /output/quiet.json /output/status.json
 # A v4 producer from before the additive evidence fields.
 jq 'del(.checks[].reason, .checks[].evidence)' /output/alarm.json > /output/legacy.json
 
 pressure() {
     jq -e ".checks[] | select(.id == \"pressure\") | $2" "/output/$1.json"
 }
+check 'pressure quiet ".state == \"healthy\"" && jq -e ".state == \"alarm\"" /output/quiet.json' \
+    "a tank alarm alone must not trigger a pressure notification"
 check 'pressure alarm ".state == \"alarm\" and .sample_count == 10 and .average == 0.3"' \
     "ten low readings trigger the pressure alarm"
+check 'pressure still-low ".state == \"alarm\" and .average == 0.35"' \
+    "a later low reading is part of the same alarm"
+check 'pressure interrupted ".state == \"unknown\" and .evidence.freshness.latest.value == 0.3"' \
+    "loss of readings after an alarm does not establish recovery"
 check 'pressure recovery ".state == \"healthy\" and .average == 1.8 and (.evidence.freshness.points | length) == 20"' \
     "recovery retains the low readings for display only"
 check 'pressure gap ".state == \"unknown\" and .sample_count == 0 and .evidence.freshness.latest.value == 1.8"' \

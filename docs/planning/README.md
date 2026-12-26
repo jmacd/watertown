@@ -184,6 +184,8 @@ The [first monitoring effort](0102-post-commit-monitoring/README.md) evaluated a
 
 The [December 26 revision of 0108](0108-five-minute-water-monitoring/five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms) proposes local detection and SMS with a link to a replaceable status report. Alarm and recovery update the report independently of scheduled site builds. Operators can review the timeseries later. A future on-site display could read the local pond directly.
 
+[Experiment 216](0108-five-minute-water-monitoring/README.md#status-report-to-simulated-sms) checks that the operator can fetch the uploaded report before a simulated SMS goes out and see recovery through the same link. Late arrivals, restart safety and real SMS remain open.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0107 | 2026-12-03 | [December 2026 cleanup](0107-cleanup-dec-2026/README.md) | Implemented with deferrals |

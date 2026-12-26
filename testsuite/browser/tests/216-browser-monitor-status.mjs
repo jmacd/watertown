@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { copyFile, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import puppeteer from "puppeteer";
+import { pressureHandoff } from "./216-pressure-handoff.mjs";
 
 const root = process.env.SITE_ROOT;
 const base = process.env.BASE_URL;
@@ -15,7 +16,9 @@ const browser = await puppeteer.launch({
   args: ["--no-sandbox", "--disable-setuid-sandbox", "--lang=en-US"],
 });
 
+let notification;
 try {
+  notification = await pressureHandoff(root, base);
   const page = await browser.newPage();
   const errors = [];
   let navigations = 0;
@@ -34,7 +37,7 @@ try {
       ? window.monitorTimers.push(callback)
       : interval(callback, ms, ...args);
   }, Date.parse(last.generated_at) + 1000);
-  await page.goto(`${base}/index.html`, { waitUntil: "domcontentloaded" });
+  await page.goto(notification.link, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() =>
     document.querySelectorAll(".monitor-card").length === 8 || document.querySelector(".monitor-warning"));
   const tiles = await page.$$eval(".monitor-card", cards => cards.map(card => ({
@@ -64,6 +67,12 @@ try {
   assert.match(byPath["/tank"].text, /1 below 3 m.*Low 2\.75 m/);
   assert.match(byPath["/pressure"].text, /Mean 0\.3 psi.*0\.5.*2\.2 psi/);
   assert.equal(byPath["/pressure"].plots[0].guides, 2);
+  const shown = await page.$eval(`${pressure} time`, time => ({
+    observed: time.dateTime, top: time.getBoundingClientRect().top,
+  }));
+  assert.equal(Date.parse(shown.observed), Date.parse(notification.observed),
+    "the pressure tile and simulated SMS describe the same observation");
+  assert.ok(shown.top >= 0 && shown.top < 720, "the SMS opens with pressure in view");
   assert.match(byPath["/chlorine"].text, /Rate 60 units\/hour.*phase = pumping: 30 min/);
   assert.equal(byPath["/chlorine"].plots[0].guides, 0);
   assert.match(byPath["/leak"].text, /0\.625.*Concern ≤ 0\.75/);
@@ -73,9 +82,7 @@ try {
   assert.equal(await page.$eval(".monitor-grid", grid => getComputedStyle(grid).display), "grid");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 
-  async function publish(snapshot, expected) {
-    await copyFile(join(root, `${snapshot}.json`), join(root, "incoming.json"));
-    await rename(join(root, "incoming.json"), join(root, "water.json"));
+  async function refresh(expected) {
     await page.evaluate(() => window.monitorTimers.forEach(callback => callback()));
     await page.waitForFunction((selector, state) =>
       document.querySelector(`${selector} .monitor-state`)?.textContent === state ||
@@ -84,8 +91,29 @@ try {
     return page.$eval(pressure, card => card.textContent);
   }
 
-  assert.match(await publish("recovery", "healthy"), /Mean 1\.8 psi.*10 readings/);
+  await notification.recover();
+  assert.match(await refresh("healthy"), /Mean 1\.8 psi.*10 readings/);
   assert.equal((await page.$$(`${pressure} circle`)).length, 20, "the trend retains the low readings");
+
+  // Open the original message after recovery, without the first tab's in-memory report.
+  const later = await browser.newPage();
+  later.on("pageerror", error => errors.push(error.message));
+  await later.setViewport({ width: 360, height: 720 });
+  await later.evaluateOnNewDocument(now => { Date.now = () => now; },
+    Date.parse(last.generated_at) + 2 * 60000);
+  await later.goto(notification.link, { waitUntil: "domcontentloaded" });
+  await later.waitForSelector(`${pressure} .monitor-state`);
+  assert.match(await later.$eval(pressure, card => card.textContent), /healthy.*Mean 1\.8 psi/);
+  assert.equal((await later.$$(`${pressure} circle`)).length, 20);
+  await later.close();
+  await page.bringToFront();
+
+  async function publish(snapshot, expected) {
+    await copyFile(join(root, `${snapshot}.json`), join(root, "incoming.json"));
+    await rename(join(root, "incoming.json"), join(root, "status.json"));
+    return refresh(expected);
+  }
+
   assert.match(await publish("gap", "unknown"), /1\.8 psi.*Outside the check window.*No mean/);
   const x = await page.$$eval(`${pressure} circle`, dots => dots.map(d => Number(d.getAttribute("cx"))));
   assert.equal(x.length, 20);
@@ -95,7 +123,8 @@ try {
   assert.equal(await page.$(`${pressure} svg`), null, "legacy summary has no invented points");
   assert.equal(navigations, 1, "all updates rendered on the original page");
   assert.deepEqual(errors, []);
-  console.log("PASS: all eight checks and pressure transitions rendered from generated monitor reports.");
+  console.log("PASS: verified upload before simulated SMS, click-through, recovery and all eight checks.");
 } finally {
+  notification?.close();
   await browser.close();
 }
