@@ -2,9 +2,11 @@
 
 **Partial** · First record: 2026-12-15 (UTC)
 
-An operator opening a pressure alert after the pressure recovers needs to see both the drop and the recovery. A report that only shows the latest state loses the evidence for the original alarm.
+An operator responding to a pressure alarm needs an SMS and a short view of recent readings. The timeseries supplies the history for later investigation.
 
-This is part two of [post-commit monitoring](../0102-post-commit-monitoring/README.md). The [original proposal](five-minute-water-monitoring-plan.md) pairs five-minute [log ingestion](../0053-logfile-ingest/README.md) with preserving the readings behind each alert. The [Watershop trial](#watershop-staging-trial) is running on staging. Production still ingests hourly. Both sites refresh the monitoring tiles independently of the three-hour [site build](../0083-site-export-memory/README.md).
+**2026-12-26 UTC — [revised plan](five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms).** Evaluate locally on Watershop. Publish a small status report when an alarm fires and link to it from the SMS. Recovery updates the same report. Keep the three-hour [site build](../0083-site-export-memory/README.md) for public history and leave direct, on-demand display from the local pond as a separate use case. This replaces the earlier proposal to archive a report per alarm.
+
+**Deployed:** The [Watershop trial](#watershop-staging-trial) runs [log ingestion](../0053-logfile-ingest/README.md) every five minutes on staging. Production still ingests hourly. Both sites refresh the [post-commit monitoring](../0102-post-commit-monitoring/README.md) tiles independently of site builds. Production still transfers reports over SSH every five minutes.
 
 **At handoff:** [`d00c1aff`][d00c1aff] added the plan. The next merge, [`ad2a76ae`][ad2a76ae], changed dependencies and chart assets. [Watershop still scheduled water ingestion hourly](https://github.com/jmacd/caspar.water/blob/5b9bedd/terraform/station/watershop/watershop.tf#L51-L68). Neither the new cadence nor the evidence view was implemented. The [December cleanup](../0107-cleanup-dec-2026/README.md) tracked the separate problem of delivering the latest reports to the public site.
 
@@ -41,8 +43,8 @@ At the same check, the two water reports showed why the ingestion interval matte
 
 ## Next steps
 
-1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Check observation-to-publication delay, gaps, overlapping runs, CPU, I/O and backup costs. Measure the additional SSH delivery delay separately before deciding on production cadence.
-2. Prove the [alert and recovery example](pressure-alert-delivery-plan.md#first-deliverable-a-tile-and-a-link-with-the-site-builder-stopped) with the site builder stopped. Save the 10:05 decision and its samples, verify the stable link before releasing a simulated notification, and open it at 10:12 after the 10:10 recovery. A gap must leave the original alarm open. Real SMS awaits [recovery and delivery checks](pressure-alert-delivery-plan.md#prove-recovery-before-sending-messages).
+1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
+2. [Replay an alarm, recovery and late arrival](five-minute-water-monitoring-plan.md#next-experiment) with a simulated SMS and the site builder stopped. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule and delivery failure policy before enabling real messages.
 
 ## Original documents
 

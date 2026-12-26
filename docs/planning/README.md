@@ -180,9 +180,9 @@ The [analytics follow-up](0106-site-analytics/README.md) distinguishes an empty 
 
 The OTLP retrospective and debt ledger describe one investigation, its repairs and the work still outstanding at the time. The ledger is a December snapshot, not a running list of new work.
 
-The [first monitoring effort](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) aims to ingest new observations every five minutes and keep the readings behind an alert even after recovery.
+The [first monitoring effort](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page reads live reports delivered over SSH. The [five-minute staging trial](0108-five-minute-water-monitoring/README.md#watershop-staging-trial) started December 24. Production ingestion remains hourly.
 
-The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page reads live reports delivered over SSH. The [five-minute staging trial](0108-five-minute-water-monitoring/README.md#watershop-staging-trial) started December 24. All 26 initial ingests succeeded. Production remains hourly pending a full-day comparison. Retained alarm evidence and stable alert links remain open.
+The [December 26 revision of 0108](0108-five-minute-water-monitoring/five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms) proposes local detection and SMS with a link to a replaceable status report. Alarm and recovery update the report independently of scheduled site builds. Operators can review the timeseries later. A future on-site display could read the local pond directly.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
