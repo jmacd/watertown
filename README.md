@@ -275,13 +275,18 @@ callsite**, select a source location to read its individual messages. These
 are `log` facade events, not Tokio scheduler events. A polled DataFusion task
 also records its Tokio task ID when available.
 
-On a partition timeline, `datafusion.metric.name` and `datafusion.metric.value`
-report the operator's output rows, elapsed compute (nanoseconds), spills, scan
-bytes and row groups pruned when those counters exist. Counts aggregate labels
-within that operator partition; elapsed compute is not wall time for the whole
-query. A stream closed before EOF is marked `partial`, or `failed` if it
-returned an error. These are snapshots of DataFusion's counters, not counters
-to sum across the plan or successive executions.
+On a partition timeline, the span end reports `datafusion.stream.outcome`
+(`complete`, `partial` for an early drop, or `failed` for an error) and the
+available measurements together. Choose `datafusion.output_rows` or
+`datafusion.elapsed_compute` (nanoseconds) to compare partitions. Operators
+can also report `datafusion.spill_count`, `datafusion.spilled_bytes`,
+`datafusion.bytes_scanned` and `datafusion.row_groups_pruned_` counters
+for statistics, Bloom filters and dynamic filters.
+
+Each reading is a cumulative snapshot across labels in that operator
+partition. A reported zero is distinct from a counter the operator omitted.
+Elapsed compute measures work in the operator, not query wall time. Reusing a
+plan can expose the same counters again; avoid summing successive snapshots.
 
 ## Guides and reference
 

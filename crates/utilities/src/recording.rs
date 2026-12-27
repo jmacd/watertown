@@ -51,10 +51,6 @@ sprintr_prototype::attributes! {
     pub partition: u64 = "datafusion.partition";
     /// Tokio's task ID observed on the executing worker, not on the submitting task
     pub tokio_task_id: str = "tokio.task.id";
-    /// DataFusion's metric or pruning counter name
-    pub metric_name: str = "datafusion.metric.name";
-    /// Sum of reported counter values for this plan node's output partition at close
-    pub metric_value: u64 = "datafusion.metric.value";
     /// Whether the stream reached a clean end, failed, or was dropped early
     pub stream_outcome: str = "datafusion.stream.outcome";
     /// Candidate nonempty versions after version selection
@@ -79,6 +75,27 @@ sprintr_prototype::attributes! {
     pub cached_modified: str = "datafusion.cache.last_modified";
     /// Modification time returned by the store or supplied for cache insertion
     pub object_modified: str = "watertown.io.last_modified";
+}
+
+// DataFusion exposes accumulated partition totals, including earlier executions
+// when the plan reuses its metrics set.
+sprintr_prototype::instruments! {
+    /// Rows produced by the operator partition
+    pub output_rows: counter<u64> = "datafusion.output_rows", unit = "{row}", temporality = cumulative;
+    /// Time spent computing in the operator partition
+    pub elapsed_compute: counter<u64> = "datafusion.elapsed_compute", unit = "ns", temporality = cumulative;
+    /// Spills by the operator partition
+    pub spill_count: counter<u64> = "datafusion.spill_count", unit = "{spill}", temporality = cumulative;
+    /// Bytes spilled by the operator partition
+    pub spilled_bytes: counter<u64> = "datafusion.spilled_bytes", unit = "By", temporality = cumulative;
+    /// Bytes scanned across files in the partition
+    pub bytes_scanned: counter<u64> = "datafusion.bytes_scanned", unit = "By", temporality = cumulative;
+    /// Row groups pruned by Bloom filters
+    pub pruned_bloom: counter<u64> = "datafusion.row_groups_pruned_bloom_filter", unit = "{row_group}", temporality = cumulative;
+    /// Row groups pruned by statistics
+    pub pruned_statistics: counter<u64> = "datafusion.row_groups_pruned_statistics", unit = "{row_group}", temporality = cumulative;
+    /// Row groups pruned by dynamic filters
+    pub pruned_dynamic: counter<u64> = "datafusion.row_groups_pruned_dynamic_filter", unit = "{row_group}", temporality = cumulative;
 }
 
 sprintr_prototype::entities! {
