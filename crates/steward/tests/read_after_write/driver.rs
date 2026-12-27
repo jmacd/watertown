@@ -21,7 +21,17 @@ async fn main() -> anyhow::Result<()> {
             return monitor::configure(&mut ship, path, op == "alert-config").await;
         }
         [op, time] if op == "ingest" || op == "snapshot" => {
-            return monitor::run(&mut ship, op, fixture::clock(time.parse()?)).await;
+            return monitor::run(&mut ship, op, fixture::clock(time.parse()?), None).await;
+        }
+        [op, time, dir, mode] if op == "notify" => {
+            let mailbox = monitor::Mailbox::new(dir, mode)?;
+            return monitor::run(
+                &mut ship,
+                "ingest",
+                fixture::clock(time.parse()?),
+                Some(mailbox),
+            )
+            .await;
         }
         [op, time] if op == "idle" => (&["derive"][..], time, None),
         [op, time, value] if op == "sample" => (&["derive"][..], time, Some(value.parse::<f64>()?)),
@@ -30,7 +40,8 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => anyhow::bail!(
             "expected configure, idle MICROS, (sample|fail) MICROS VALUE, \
-             (monitor-config|alert-config) FILE, or (ingest|snapshot) MICROS"
+             (monitor-config|alert-config) FILE, (ingest|snapshot) MICROS, \
+             or notify MICROS DIRECTORY (ok|offline|lost-reply|stale-status)"
         ),
     };
     let time = time.parse::<i64>()?;

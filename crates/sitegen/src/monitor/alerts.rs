@@ -4,22 +4,48 @@
 
 //! Condition and evaluator health are independent, even on the same tick.
 
-use super::{CheckState, MonitorConfig, evaluate_check, validate};
+use super::{CheckState, CheckStatus, MonitorConfig, evaluate_check, format_timestamp, validate};
 use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::prelude::DataFrame;
 use provider::FactoryContext;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tinyfs::arrow::{ForArrow, ParquetExt};
 use tinyfs::{EntryType, Error, Result, ResultExt, WD};
 
+mod delivery;
+pub use delivery::AlertEmail;
+
 #[derive(Debug, Serialize)]
 pub struct AlertEvaluation {
     pub failed_checks: Vec<String>,
     pub transitions: usize,
+    pub latest_transition: Option<i64>,
+    #[serde(skip)]
+    report_id: tinyfs::FileID,
+    #[serde(skip)]
+    snapshot: Snapshot,
+    #[serde(skip)]
+    ledger: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
+struct Snapshot {
+    pond: String,
+    generated_at: String,
+    checks: Vec<AlertCheck>,
+}
+
+#[derive(Debug, Serialize)]
+struct AlertCheck {
+    id: String,
+    condition_active: bool,
+    monitor_failed: bool,
+    reading: Option<CheckStatus>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Transition {
     timestamp: i64,
     transaction_sequence: i64,
@@ -72,17 +98,13 @@ struct StateRow {
     active: bool,
 }
 
-// A series version holds only the checks that changed in that transaction.
-// Fold the full series by commit sequence, independent of evaluation time.
-async fn read_prior(
+async fn ledger_frame(
     root: &WD,
     context: &FactoryContext,
     name: &str,
-    pond: &str,
-) -> Result<HashMap<String, Prior>> {
-    let mut states = HashMap::<String, Prior>::new();
+) -> Result<Option<DataFrame>> {
     let Some(entry) = root.entry(name).await? else {
-        return Ok(states);
+        return Ok(None);
     };
     let id = root.node_path().id().child_id(entry.child_node_id);
     if entry.pond_id.is_some()
@@ -96,13 +118,28 @@ async fn read_prior(
     let table = provider::create_table_provider(id, &context.context, Default::default())
         .await
         .map_other_context(format!("open alert ledger /{name}"))?;
-    let batches = context
+    context
         .context
         .datafusion_session
         .read_table(table)
-        .and_then(|frame| {
-            frame.select_columns(&["transaction_sequence", "pond", "check_id", "kind", "active"])
-        })
+        .map(Some)
+        .map_other_context(format!("open alert ledger /{name}"))
+}
+
+// A series version holds only the checks that changed in that transaction.
+// Fold the full series by commit sequence, independent of evaluation time.
+async fn read_prior(
+    root: &WD,
+    context: &FactoryContext,
+    name: &str,
+    pond: &str,
+) -> Result<HashMap<String, Prior>> {
+    let mut states = HashMap::<String, Prior>::new();
+    let Some(frame) = ledger_frame(root, context, name).await? else {
+        return Ok(states);
+    };
+    let batches = frame
+        .select_columns(&["transaction_sequence", "pond", "check_id", "kind", "active"])
         .map_other_context(format!("plan alert ledger /{name}"))?
         .collect()
         .await
@@ -162,8 +199,13 @@ impl MonitorConfig {
         }
         let root = context.root().await?;
         let mut prior = read_prior(&root, context, ledger, &self.pond).await?;
+        let mut latest_transition = prior
+            .values()
+            .map(|state| state.condition.sequence.max(state.monitor.sequence))
+            .max();
         let mut failed_checks = Vec::new();
         let mut rows = Vec::new();
+        let mut checks = Vec::with_capacity(self.checks.len());
         for check in &self.checks {
             let previous = prior.remove(check.id()).unwrap_or_default();
             let status = match evaluate_check(check, &root, &context.context, now).await {
@@ -192,15 +234,15 @@ impl MonitorConfig {
                     observed_end: status.as_ref().and_then(|s| s.observed_end.clone()),
                 });
             };
+            let condition_active = match status.as_ref().map(|s| s.state) {
+                Some(CheckState::Alarm) => true,
+                Some(CheckState::Healthy) => false,
+                Some(CheckState::Unknown) | None => previous.condition.active,
+            };
             if let Some(status) = &status
-                && status.state != CheckState::Unknown
-                && (status.state == CheckState::Alarm) != previous.condition.active
+                && condition_active != previous.condition.active
             {
-                record(
-                    "condition",
-                    status.state == CheckState::Alarm,
-                    &status.reason,
-                );
+                record("condition", condition_active, &status.reason);
             }
             if status.is_none() != previous.monitor.active {
                 if status.is_none() {
@@ -209,16 +251,31 @@ impl MonitorConfig {
                     record("monitor", false, "Monitor evaluation succeeded.");
                 }
             }
+            checks.push(AlertCheck {
+                id: check.id().to_owned(),
+                condition_active,
+                monitor_failed: status.is_none(),
+                reading: status,
+            });
         }
         if !rows.is_empty() {
             _ = root
                 .write_series_from_items(ledger, &rows, Some("timestamp"))
                 .await
                 .map_other_context(format!("stage alert ledger /{ledger}"))?;
+            latest_transition = Some(context.txn_seq);
         }
         Ok(AlertEvaluation {
             failed_checks,
             transitions: rows.len(),
+            latest_transition,
+            report_id: context.file_id,
+            ledger: ledger.to_owned(),
+            snapshot: Snapshot {
+                pond: self.pond.clone(),
+                generated_at: format_timestamp(now),
+                checks,
+            },
         })
     }
 }

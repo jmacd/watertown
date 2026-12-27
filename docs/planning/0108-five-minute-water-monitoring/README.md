@@ -120,13 +120,30 @@ transitions, rather than the deployed pump-alignment rule.
 Each report has its own series. The experiment reads the state columns of
 all prior transitions in transaction order, including when the evaluation
 clock repeats. Only changes produce rows. Detailed errors stay in the local
-log. The cost of reading a long ledger, the full eight-card trial, grouped
-delivery and restart with pending email remain open.
+log. The cost of reading a long ledger and the full eight-card trial remain open.
+
+### Simulated email delivery
+
+[063](../../../testsuite/tests/063-monitor-email.sh) uses the same two
+checks. After a commit or a quiet tick, the test producer compares the
+latest transition sequence with a separate acknowledgment for this pond
+and report. With work due, it reads the [pending groups](../../../crates/sitegen/src/monitor/alerts/delivery.rs)
+from committed data, closes the reader and replaces one local status file.
+It verifies the published bytes before sending. Each email retains the
+original reasons and times and links to the current snapshot. The snapshot
+is a fixture format that shows monitor failure alongside the condition.
+
+The [simulated mailbox](../../../crates/steward/tests/read_after_write/monitor/mailbox.rs)
+rejects mail during an outage. A later process retries the oldest pending
+group first. If a reply was lost after acceptance, the simulator can
+confirm the exact message against its receipt before advancing progress.
+A stale status blocks delivery. The simulator uses local files only;
+Azure reconciliation and integration with the public viewer remain open.
 
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. Prove the [Steward transaction contract](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) and the grouped email example above with a simulated sender. Exercise each card, an unchanged report, a new alarm during another alarm, missing readings, a failed evaluation and restart with pending delivery.
+2. Extend the [simulated delivery experiment](#simulated-email-delivery) to all eight cards, including a new alarm while another condition is already open. Measure the [Steward transaction cost](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) with representative history.
 3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents

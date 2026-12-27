@@ -20,7 +20,7 @@ use tinyfs::{ResultExt, SeriesReadBounds};
 
 mod alerts;
 mod evidence;
-pub use alerts::AlertEvaluation;
+pub use alerts::{AlertEmail, AlertEvaluation};
 use evidence::{Evidence, Freshness, Series};
 
 static MONITOR_QUERY_ID: AtomicU64 = AtomicU64::new(0);

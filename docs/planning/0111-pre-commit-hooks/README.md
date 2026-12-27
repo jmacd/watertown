@@ -52,8 +52,10 @@ remain open.
 with an evaluation failure and a recovery in one write, then verifies the
 file backup against that commit. [062](../../../testsuite/tests/062-monitor-ledger-error.sh)
 starts with an incompatible ledger and checks that ingest rolls back.
-The test producer alone selects this hook. Publication, email and delivery
-acknowledgments stay outside the hook.
+The test producer alone selects this hook. [063](../../../testsuite/tests/063-monitor-email.sh)
+exercises [simulated email delivery](../0108-five-minute-water-monitoring/README.md#simulated-email-delivery)
+after commit and on quiet ticks. Publication, email and delivery acknowledgments
+stay outside the hook.
 
 ## Original documents
 

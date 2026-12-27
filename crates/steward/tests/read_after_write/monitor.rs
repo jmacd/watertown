@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use steward::{PondUserMetadata, Ship, StewardTransactionGuard};
 use tinyfs::{EntryType, ResultExt};
 
+mod mailbox;
+pub use mailbox::Mailbox;
+
 const HOOK: &str = "/system/precommit/monitor";
 
 // One tick per process. Only the owned report crosses commit, and a failed
@@ -130,10 +133,16 @@ async fn ingest(tx: &StewardTransactionGuard<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(ship: &mut Ship, op: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
+pub async fn run(
+    ship: &mut Ship,
+    op: &str,
+    now: DateTime<Utc>,
+    mailbox: Option<Mailbox<'_>>,
+) -> anyhow::Result<()> {
     env_logger::init();
     let meta = PondUserMetadata::new(std::env::args().collect());
     let result = if op == "ingest" {
+        let before = ship.last_write_seq();
         let tx = ship
             .begin_write_with_hooks(&meta, &["monitor"], now)
             .await?;
@@ -143,12 +152,21 @@ pub async fn run(ship: &mut Ship, op: &str, now: DateTime<Utc>) -> anyhow::Resul
         let sequence = tx.txn_meta().txn_seq;
         let committed = tx.commit().await?.is_some();
         match PENDING.get().context("monitor hook did not run")? {
-            Pending::Report(report, elapsed) => serde_json::json!({
-                "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
-            }),
-            Pending::Alerts(alerts) => serde_json::json!({
-                "alerts": alerts, "committed": committed, "transaction_sequence": committed.then_some(sequence)
-            }),
+            Pending::Report(report, elapsed) => {
+                ensure!(mailbox.is_none(), "notify requires alert-config");
+                serde_json::json!({
+                    "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
+                })
+            }
+            Pending::Alerts(alerts) => {
+                if let Some(mailbox) = mailbox {
+                    let head = if committed { sequence } else { before };
+                    mailbox.deliver(ship.pond_path(), head, alerts).await?;
+                }
+                serde_json::json!({
+                    "alerts": alerts, "committed": committed, "transaction_sequence": committed.then_some(sequence)
+                })
+            }
         }
     } else {
         let tx = ship.begin_read(&meta).await?;
