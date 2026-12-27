@@ -140,7 +140,6 @@ pub async fn run(
     now: DateTime<Utc>,
     mailbox: Option<Mailbox<'_>>,
 ) -> anyhow::Result<()> {
-    env_logger::init();
     let meta = PondUserMetadata::new(std::env::args().collect());
     let result = if op != "snapshot" {
         let before = ship.last_write_seq();

@@ -35,7 +35,7 @@ reading 1699999880 0.25
 rc=0
 pre-commit-fixture ingest 1700000000000000 > /tmp/failed 2>&1 || rc=$?
 cat /tmp/failed
-check "[ $rc -ne 0 ]" "ledger read failure aborted the producer"
+check "[ $rc -eq 1 ]" "ledger read failure returned an error rather than panicking"
 check_contains /tmp/failed "the error names the existing ledger" "alert ledger /alerts.series"
 pond fsck > /tmp/root-after
 pond tlog show > /tmp/log-after
