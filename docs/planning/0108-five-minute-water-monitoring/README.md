@@ -120,7 +120,7 @@ transitions, rather than the deployed pump-alignment rule.
 Each report has its own series. The experiment reads the state columns of
 all prior transitions in transaction order, including when the evaluation
 clock repeats. Only changes produce rows. Detailed errors stay in the local
-log. The cost of reading a long ledger and the full eight-card trial remain open.
+log. The cost of reading a long ledger remains open.
 
 ### Simulated email delivery
 
@@ -140,10 +140,31 @@ confirm the exact message against its receipt before advancing progress.
 A stale status blocks delivery. The simulator uses local files only;
 Azure reconciliation and integration with the public viewer remain open.
 
+### Eight-card experiment
+
+[064](../../../testsuite/tests/064-monitor-eight-cards.sh) shares the
+[eight card definitions](../../../testsuite/testdata/monitor-cards/) with
+[216](../../../testsuite/tests/216-monitor-status-site.sh). Three disposable
+ponds have separate ledgers and simulated mailboxes. The expected result is
+sixteen transitions in seven messages:
+
+- Water opens well, tank, chlorine, leak and pH alarms together. Pressure
+  opens later and gets a message of its own while all six appear in the
+  snapshot. An empty pressure window leaves the alarm open. One message
+  reports all six recoveries. Chlorine uses thirty aligned pumping intervals;
+  the leak check moves from concern to watch.
+- Septic opens an alarm when the clock advances beyond the last pump reading
+  by 24 hours, then clears it on fresh telemetry.
+- The field station opens an alarm on the second battery. The station going
+  stale keeps that alarm open. Fresh telemetry with charged batteries clears it.
+
+The fixture uses synthetic Parquet inputs and a fixed clock. The alert
+delivery path remains confined to the test producer.
+
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. Extend the [simulated delivery experiment](#simulated-email-delivery) to all eight cards, including a new alarm while another condition is already open. Measure the [Steward transaction cost](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) with representative history.
+2. Measure the [Steward transaction cost](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) with representative sensor and transition history.
 3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents

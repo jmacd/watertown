@@ -186,7 +186,7 @@ The [December 26 revision of 0108](0108-five-minute-water-monitoring/five-minute
 
 [Experiment 216](0108-five-minute-water-monitoring/README.md#status-report-to-simulated-sms) checks that the operator can fetch the uploaded report before a simulated SMS goes out and see recovery through the same link. Late arrivals, restart safety and real SMS remain open.
 
-The [first delivery proposal](0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery) now uses email for all eight checks. One message groups the changes in a report. A monitor that cannot evaluate raises its own alert, independently of the condition it watches.
+The [first delivery proposal](0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery) now uses email for all eight checks. One message groups the changes in a report. A monitor that cannot evaluate raises its own alert, independently of the condition it watches. [Experiment 064](0108-five-minute-water-monitoring/README.md#eight-card-experiment) covers all eight cards across three disposable ponds, including a new pressure alarm while five other conditions remain open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
