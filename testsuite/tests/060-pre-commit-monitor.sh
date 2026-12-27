@@ -4,19 +4,10 @@
 # EXPECTED: Decisions and evidence agree. The evaluator publishes nothing.
 set -eo pipefail
 source check.sh
+source monitor-ingest.sh
 
 echo "=== Experiment: pre-commit monitor over OTLP and a derived series ==="
-pond init --birthplace test-host
-pond mkdir /ingest
-mkdir -p /tmp/station /tmp/public
-cat > /tmp/collect.yaml <<'YAML'
-archived_pattern: /tmp/station/water-*.json
-active_pattern: /tmp/station/water.json
-pond_path: /ingest
-timestamp_field: timeUnixNano
-timestamp_unit: nanoseconds
-YAML
-pond mknod logfile-ingest /collect --config-path /tmp/collect.yaml
+setup_monitor_ingest
 
 cat > /tmp/ratio.yaml <<'YAML'
 patterns:
@@ -53,13 +44,6 @@ checks:
     window: 5m
 YAML
 pre-commit-fixture monitor-config /tmp/monitor.yaml
-
-reading() {
-    jq -nc --arg ns "${1}000000000" --argjson value "$2" '
-      {resourceMetrics:[{scopeMetrics:[{metrics:[
-        {name:"system_pressure_value",gauge:{dataPoints:[{timeUnixNano:$ns,asDouble:$value}]}}
-      ]}]}]}' >> /tmp/station/water.json
-}
 
 tick() {
     local label=$1 micros="${2}000000"

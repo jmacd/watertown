@@ -45,8 +45,15 @@ commit or no-op. It stores no reports in the pond.
 The container job reports evaluation time inside the writer lock and after
 reopening, including a quiet tick. These are single observations on a tiny
 fixture, excluding hook discovery, ingestion and commit. Watershop costs
-and the [0108 alert ledger](../0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery)
-remain open. Publication, email and delivery acknowledgments stay outside the hook.
+remain open.
+
+[061](../../../testsuite/tests/061-monitor-transitions.sh) exercises the
+[0108 transition ledger](../0108-five-minute-water-monitoring/README.md#transition-experiment)
+with an evaluation failure and a recovery in one write, then verifies the
+file backup against that commit. [062](../../../testsuite/tests/062-monitor-ledger-error.sh)
+starts with an incompatible ledger and checks that ingest rolls back.
+The test producer alone selects this hook. Publication, email and delivery
+acknowledgments stay outside the hook.
 
 ## Original documents
 

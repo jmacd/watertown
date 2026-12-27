@@ -17,7 +17,9 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let (hooks, time, value) = match &args[1..] {
         [op] if op == "configure" => return fixture::configure(&mut ship).await,
-        [op, path] if op == "monitor-config" => return monitor::configure(&mut ship, path).await,
+        [op, path] if op == "monitor-config" || op == "alert-config" => {
+            return monitor::configure(&mut ship, path, op == "alert-config").await;
+        }
         [op, time] if op == "ingest" || op == "snapshot" => {
             return monitor::run(&mut ship, op, fixture::clock(time.parse()?)).await;
         }
@@ -28,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => anyhow::bail!(
             "expected configure, idle MICROS, (sample|fail) MICROS VALUE, \
-             monitor-config FILE, or (ingest|snapshot) MICROS"
+             (monitor-config|alert-config) FILE, or (ingest|snapshot) MICROS"
         ),
     };
     let time = time.parse::<i64>()?;

@@ -6,7 +6,7 @@ use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use provider::{DynamicFactory, ExecutionContext, FactoryContext, FactoryRegistry};
 use serde_json::Value;
-use sitegen::monitor::{MonitorConfig, MonitorStatus};
+use sitegen::monitor::{AlertEvaluation, MonitorConfig, MonitorStatus};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use steward::{PondUserMetadata, Ship, StewardTransactionGuard};
@@ -16,7 +16,12 @@ const HOOK: &str = "/system/precommit/monitor";
 
 // One tick per process. Only the owned report crosses commit, and a failed
 // transaction never reaches the driver output.
-static PENDING: OnceLock<(MonitorStatus, Duration)> = OnceLock::new();
+enum Pending {
+    Report(MonitorStatus, Duration),
+    Alerts(AlertEvaluation),
+}
+
+static PENDING: OnceLock<Pending> = OnceLock::new();
 
 #[allow(unsafe_code)]
 #[linkme::distributed_slice(provider::DYNAMIC_FACTORIES)]
@@ -32,14 +37,34 @@ static MONITOR: DynamicFactory = DynamicFactory {
     execute: None,
     pre_commit: Some(|config, context, now| {
         Box::pin(async move {
-            let result = evaluate(config, &context, now).await?;
+            let (report, elapsed) = evaluate(config, &context, now).await?;
             PENDING
-                .set(result)
+                .set(Pending::Report(report, elapsed))
                 .map_err(|_| tinyfs::Error::Other("monitor ran twice in one tick".into()))
         })
     }),
     post_commit_access: None,
     apply_table_transform: None,
+};
+
+#[allow(unsafe_code)]
+#[linkme::distributed_slice(provider::DYNAMIC_FACTORIES)]
+static ALERTS: DynamicFactory = DynamicFactory {
+    name: "pre-commit-alert-fixture",
+    description: "Stage independent condition and monitor transitions",
+    pre_commit: Some(|config, context, now| {
+        Box::pin(async move {
+            let config: MonitorConfig =
+                serde_json::from_value(config).map_other_context("alert config")?;
+            let result = config
+                .stage_alerts_at(&context, now, "alerts.series")
+                .await?;
+            PENDING
+                .set(Pending::Alerts(result))
+                .map_err(|_| tinyfs::Error::Other("monitor ran twice in one tick".into()))
+        })
+    }),
+    ..MONITOR
 };
 
 async fn evaluate(
@@ -54,16 +79,17 @@ async fn evaluate(
     Ok((report, started.elapsed()))
 }
 
-pub async fn configure(ship: &mut Ship, path: &str) -> anyhow::Result<()> {
+pub async fn configure(ship: &mut Ship, path: &str, alerts: bool) -> anyhow::Result<()> {
+    let factory = if alerts { &ALERTS } else { &MONITOR };
     let raw = std::fs::read(path)?;
-    _ = MONITOR.resolve_config(&raw)?;
+    _ = factory.resolve_config(&raw)?;
     let tx = ship
         .begin_write(&PondUserMetadata::new(std::env::args().collect()))
         .await?;
     let root = tx.root().await?;
     _ = root.create_dir_all("/system/precommit").await?;
     _ = root
-        .create_dynamic_path(HOOK, EntryType::FileDynamic, MONITOR.name, raw)
+        .create_dynamic_path(HOOK, EntryType::FileDynamic, factory.name, raw)
         .await?;
     _ = tx.commit().await?;
     Ok(())
@@ -105,6 +131,7 @@ async fn ingest(tx: &StewardTransactionGuard<'_>) -> anyhow::Result<()> {
 }
 
 pub async fn run(ship: &mut Ship, op: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
+    env_logger::init();
     let meta = PondUserMetadata::new(std::env::args().collect());
     let result = if op == "ingest" {
         let tx = ship
@@ -113,11 +140,16 @@ pub async fn run(ship: &mut Ship, op: &str, now: DateTime<Utc>) -> anyhow::Resul
         if let Err(error) = ingest(&tx).await {
             return Err(tx.abort(error).await.into());
         }
+        let sequence = tx.txn_meta().txn_seq;
         let committed = tx.commit().await?.is_some();
-        let (report, elapsed) = PENDING.get().context("monitor hook did not run")?;
-        serde_json::json!({
-            "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
-        })
+        match PENDING.get().context("monitor hook did not run")? {
+            Pending::Report(report, elapsed) => serde_json::json!({
+                "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
+            }),
+            Pending::Alerts(alerts) => serde_json::json!({
+                "alerts": alerts, "committed": committed, "transaction_sequence": committed.then_some(sequence)
+            }),
+        }
     } else {
         let tx = ship.begin_read(&meta).await?;
         let (context, raw) = node(&tx, HOOK, MONITOR.name).await?;

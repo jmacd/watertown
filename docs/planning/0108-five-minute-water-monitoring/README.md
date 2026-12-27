@@ -106,6 +106,23 @@ failure. With email unavailable across those two reports, both messages
 must remain due after restart. Actual feed recovery produces a third
 notification.
 
+### Transition experiment
+
+The development branch has a [transition ledger](../../../crates/sitegen/src/monitor/alerts.rs)
+used by the [0111 test producer](../0111-pre-commit-hooks/README.md).
+[061](../../../testsuite/tests/061-monitor-transitions.sh) starts with two
+alarms. A non-finite chlorine measurement fails evaluation before pressure
+recovers. The experiment checks the mixed commit, automatic backup, a
+repeated failure, and recovery of monitor health independently of the
+condition. It uses a synthetic chlorine range check to exercise these
+transitions, rather than the deployed pump-alignment rule.
+
+Each report has its own series. The experiment reads the state columns of
+all prior transitions in transaction order, including when the evaluation
+clock repeats. Only changes produce rows. Detailed errors stay in the local
+log. The cost of reading a long ledger, the full eight-card trial, grouped
+delivery and restart with pending email remain open.
+
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.

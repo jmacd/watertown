@@ -7509,6 +7509,7 @@ dependencies = [
  "rss",
  "schemars",
  "serde",
+ "serde_arrow",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",

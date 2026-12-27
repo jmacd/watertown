@@ -235,7 +235,9 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 ## Pre-commit hooks
 
-[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. [060](../../testsuite/tests/060-pre-commit-monitor.sh) compares monitor decisions and evidence before and after commit over OTLP and SQL-derived data. The alert ledger and email delivery remain open.
+[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. [060](../../testsuite/tests/060-pre-commit-monitor.sh) compares monitor decisions and evidence before and after commit over OTLP and SQL-derived data.
+
+The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#transition-experiment) distinguishes [a failed check alongside a recovery](../../testsuite/tests/061-monitor-transitions.sh) from [a ledger error that aborts the write](../../testsuite/tests/062-monitor-ledger-error.sh). Production integration and email delivery remain open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

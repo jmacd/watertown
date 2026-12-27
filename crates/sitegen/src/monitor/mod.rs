@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tinyfs::{ResultExt, SeriesReadBounds};
 
+mod alerts;
 mod evidence;
+pub use alerts::AlertEvaluation;
 use evidence::{Evidence, Freshness, Series};
 
 static MONITOR_QUERY_ID: AtomicU64 = AtomicU64::new(0);
@@ -640,6 +642,25 @@ impl CheckConfig {
             Self::StaleOrBelow(check) => &check.id,
             Self::StaleOrAllBelow(check) => &check.id,
             Self::StaleOrBelowAnyColumn(check) => &check.id,
+        }
+    }
+
+    fn sources(&self) -> String {
+        match self {
+            Self::AllObservedBelow(check) => check.source.clone(),
+            Self::AnyObservedBelow(check) => check.source.clone(),
+            Self::AverageRange(check) => check.source.clone(),
+            Self::RateWhile(check) => {
+                format!(
+                    "{} and {}",
+                    check.measurement.source, check.condition.source
+                )
+            }
+            Self::StaleAfter(check) => check.source.clone(),
+            Self::GradedScore(check) => check.source.clone(),
+            Self::StaleOrBelow(check) => check.source.clone(),
+            Self::StaleOrAllBelow(check) => check.source.clone(),
+            Self::StaleOrBelowAnyColumn(check) => check.source.clone(),
         }
     }
 }
@@ -1396,7 +1417,7 @@ fn finish_monitor_query<T>(
     result: tinyfs::Result<T>,
 ) -> tinyfs::Result<T> {
     table.finish_with(result, |message| {
-        tinyfs::Error::Other(format!("monitor check '{check_id}': {message}"))
+        tinyfs::Error::Internal(format!("monitor check '{check_id}': {message}"))
     })
 }
 
