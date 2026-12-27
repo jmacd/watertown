@@ -2390,7 +2390,11 @@ fn classify_rate_while(
         active_interval_count += 1;
     }
 
-    let rate = (active_seconds > 0.0).then(|| 3600.0 * accumulated_change / active_seconds);
+    let rate = if active_seconds > 0.0 {
+        Some(3600.0 * accumulated_change / active_seconds)
+    } else {
+        None
+    };
     let (state, reason) = if active_seconds < minimum_active_time.as_secs_f64() {
         let reason = if measurements.len() < 2 {
             "Too few measurements to calculate a rate."
