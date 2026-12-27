@@ -23,10 +23,16 @@ the committed configuration at begin and [runs the selected hooks](../../../crat
 in name order before deciding whether the write changed anything. Ordinary
 writes and replay keep their existing paths.
 
-The [integration fixture](../../../crates/steward/tests/read_after_write/pre_commit.rs)
-is the only eligible factory. It queries a native series, records a change
-in freshness and exercises rollback after a second hook reads the pending
-result. Quiet ticks can record an overdue transition without a new sample.
+The [fixture](../../../crates/steward/tests/read_after_write/fixture.rs)
+is the only eligible factory. The [Steward tests](../../../crates/steward/tests/read_after_write/pre_commit.rs)
+and a [test-image producer](../../../crates/steward/tests/read_after_write/driver.rs)
+share it. Each producer invocation opens the pond for one transaction.
+[058](../../../testsuite/tests/058-pre-commit-freshness.sh) checks the
+committed series and log across fresh, quiet and overdue ticks using the
+ordinary `pond` CLI. [059](../../../testsuite/tests/059-pre-commit-rollback.sh)
+fails a second hook after it reads a pending recovery, then checks the
+content root, commit log and retry from a fresh process.
+
 Measuring the extra time under the writer lock, comparing real monitor
 inputs and implementing the [0108 alert ledger](../0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery)
 remain open. Publication, email and delivery acknowledgments stay outside

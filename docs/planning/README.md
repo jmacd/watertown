@@ -235,7 +235,7 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 ## Pre-commit hooks
 
-[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. A test factory derives freshness transitions in the producer's transaction, including on idle ticks. The monitoring and email integration remains open.
+[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. The monitoring and email integration remains open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

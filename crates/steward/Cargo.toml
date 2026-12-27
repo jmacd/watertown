@@ -18,6 +18,10 @@ description.workspace = true
 [lib]
 doctest = false
 
+[[example]]
+name = "pre-commit-fixture"
+path = "tests/read_after_write/driver.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 arrow = { workspace = true }

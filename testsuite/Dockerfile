@@ -135,9 +135,8 @@ RUN mkdir -p /pond /pond1 /pond2
 # Create log directories for testing
 RUN mkdir -p /var/log/watertown /var/log/experiment
 
-# Copy the pond binary (built separately)
-COPY pond /usr/local/bin/pond
-RUN chmod +x /usr/local/bin/pond
+# The test driver registers the hook; pond remains the production CLI.
+COPY --chmod=755 pond pre-commit-fixture /usr/local/bin/
 
 # Copy vendor assets (DuckDB-WASM and Vega-Lite) for sitegen
 COPY --from=vendor /vendor/dist/ /usr/local/share/watertown/vendor/
