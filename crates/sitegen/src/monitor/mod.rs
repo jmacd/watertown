@@ -27,7 +27,7 @@ static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "documentation", derive(schemars::JsonSchema))]
-pub(crate) struct MonitorConfig {
+pub struct MonitorConfig {
     pond: String,
     title: String,
     output_dir: String,
@@ -555,7 +555,7 @@ struct CheckStatus {
 }
 
 #[derive(Debug, Serialize)]
-struct MonitorStatus {
+pub struct MonitorStatus {
     schema_version: u32,
     pond: String,
     title: String,
@@ -882,25 +882,7 @@ async fn execute(
 
     let config: MonitorConfig =
         serde_json::from_value(config).map_other_context("Invalid monitor-report config")?;
-    validate(&config)?;
-
-    let generated_at = Utc::now();
-    let root = context.root().await?;
-    let mut checks = Vec::with_capacity(config.checks.len());
-    for check in &config.checks {
-        checks.push(evaluate_check(check, &root, &context.context, generated_at).await?);
-    }
-
-    let state = overall_state(&checks);
-    let status = MonitorStatus {
-        schema_version: 4,
-        pond: config.pond,
-        title: config.title,
-        generated_at: format_timestamp(generated_at),
-        transaction_sequence: context.txn_seq,
-        state,
-        checks,
-    };
+    let status = config.evaluate_at(&context, Utc::now()).await?;
     match publish(&status, Path::new(&config.output_dir))? {
         PublishOutcome::Published => log::info!(
             "Published {} monitor status for pond '{}' to {}",
@@ -916,6 +898,32 @@ async fn execute(
         ),
     }
     Ok(())
+}
+
+impl MonitorConfig {
+    /// Evaluate against the caller's transaction at one instant. The owned
+    /// report can outlive the transaction; only the executable publishes it.
+    pub async fn evaluate_at(
+        &self,
+        context: &FactoryContext,
+        generated_at: DateTime<Utc>,
+    ) -> tinyfs::Result<MonitorStatus> {
+        validate(self)?;
+        let root = context.root().await?;
+        let mut checks = Vec::with_capacity(self.checks.len());
+        for check in &self.checks {
+            checks.push(evaluate_check(check, &root, &context.context, generated_at).await?);
+        }
+        Ok(MonitorStatus {
+            schema_version: 4,
+            pond: self.pond.clone(),
+            title: self.title.clone(),
+            generated_at: format_timestamp(generated_at),
+            transaction_sequence: context.txn_seq,
+            state: overall_state(&checks),
+            checks,
+        })
+    }
 }
 
 async fn evaluate_check(

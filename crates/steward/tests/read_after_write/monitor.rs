@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Caspar Water Company
+//
+// SPDX-License-Identifier: Apache-2.0
+
+use anyhow::{Context, ensure};
+use chrono::{DateTime, Utc};
+use provider::{DynamicFactory, ExecutionContext, FactoryContext, FactoryRegistry};
+use serde_json::Value;
+use sitegen::monitor::{MonitorConfig, MonitorStatus};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use steward::{PondUserMetadata, Ship, StewardTransactionGuard};
+use tinyfs::{EntryType, ResultExt};
+
+const HOOK: &str = "/system/precommit/monitor";
+
+// One tick per process. Only the owned report crosses commit, and a failed
+// transaction never reaches the driver output.
+static PENDING: OnceLock<(MonitorStatus, Duration)> = OnceLock::new();
+
+#[allow(unsafe_code)]
+#[linkme::distributed_slice(provider::DYNAMIC_FACTORIES)]
+static MONITOR: DynamicFactory = DynamicFactory {
+    name: "pre-commit-monitor-fixture",
+    description: "Compare pending and committed monitor evidence",
+    create_directory: None,
+    create_file: None,
+    validate_config: |raw| FactoryRegistry::validate_config("monitor-report", raw),
+    validate_raw_config: None,
+    try_as_queryable: None,
+    initialize: None,
+    execute: None,
+    pre_commit: Some(|config, context, now| {
+        Box::pin(async move {
+            let result = evaluate(config, &context, now).await?;
+            PENDING
+                .set(result)
+                .map_err(|_| tinyfs::Error::Other("monitor ran twice in one tick".into()))
+        })
+    }),
+    post_commit_access: None,
+    apply_table_transform: None,
+};
+
+async fn evaluate(
+    config: Value,
+    context: &FactoryContext,
+    now: DateTime<Utc>,
+) -> tinyfs::Result<(MonitorStatus, Duration)> {
+    let started = Instant::now();
+    let config: MonitorConfig =
+        serde_json::from_value(config).map_other_context("monitor config")?;
+    let report = config.evaluate_at(context, now).await?;
+    Ok((report, started.elapsed()))
+}
+
+pub async fn configure(ship: &mut Ship, path: &str) -> anyhow::Result<()> {
+    let raw = std::fs::read(path)?;
+    _ = MONITOR.resolve_config(&raw)?;
+    let tx = ship
+        .begin_write(&PondUserMetadata::new(std::env::args().collect()))
+        .await?;
+    let root = tx.root().await?;
+    _ = root.create_dir_all("/system/precommit").await?;
+    _ = root
+        .create_dynamic_path(HOOK, EntryType::FileDynamic, MONITOR.name, raw)
+        .await?;
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+async fn node(
+    tx: &StewardTransactionGuard<'_>,
+    path: &str,
+    expected: &str,
+) -> anyhow::Result<(FactoryContext, Vec<u8>)> {
+    let id = tx.root().await?.get_node_path(path).await?.id();
+    let (name, raw) = tx
+        .get_dynamic_node_config(id)
+        .await?
+        .context("missing fixture config")?;
+    ensure!(
+        name == expected,
+        "{path}: expected {expected}, found {name}"
+    );
+    let context = FactoryContext::with_metadata(
+        tx.provider_context()?,
+        id,
+        tx.control_table().pond_metadata().clone(),
+    )
+    .with_txn_seq(tx.txn_meta().txn_seq);
+    Ok((context, raw))
+}
+
+async fn ingest(tx: &StewardTransactionGuard<'_>) -> anyhow::Result<()> {
+    let (context, config) = node(tx, "/collect", "logfile-ingest").await?;
+    FactoryRegistry::execute::<tlogfs::TLogFSError>(
+        "logfile-ingest",
+        &config,
+        context,
+        ExecutionContext::pond_readwriter(vec!["push".into()]),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn run(ship: &mut Ship, op: &str, now: DateTime<Utc>) -> anyhow::Result<()> {
+    let meta = PondUserMetadata::new(std::env::args().collect());
+    let result = if op == "ingest" {
+        let tx = ship
+            .begin_write_with_hooks(&meta, &["monitor"], now)
+            .await?;
+        if let Err(error) = ingest(&tx).await {
+            return Err(tx.abort(error).await.into());
+        }
+        let committed = tx.commit().await?.is_some();
+        let (report, elapsed) = PENDING.get().context("monitor hook did not run")?;
+        serde_json::json!({
+            "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
+        })
+    } else {
+        let tx = ship.begin_read(&meta).await?;
+        let (context, raw) = node(&tx, HOOK, MONITOR.name).await?;
+        let (report, elapsed) = evaluate(MONITOR.resolve_config(&raw)?, &context, now).await?;
+        _ = tx.commit().await?;
+        serde_json::json!({"report": report, "evaluation_us": elapsed.as_micros()})
+    };
+    serde_json::to_writer(std::io::stdout().lock(), &result)?;
+    Ok(())
+}

@@ -44,6 +44,9 @@ jobs:
         working-directory: testsuite
         run: ./run-all.sh --no-rebuild --skip-browser
 
+      - name: Report fixed-clock monitor evaluation times
+        run: grep '^Monitor evaluation ' /tmp/test-060-pre-commit-monitor.log >> "$GITHUB_STEP_SUMMARY"
+
       - name: Export tested images
         run: |
           set -euo pipefail

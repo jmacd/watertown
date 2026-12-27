@@ -66,6 +66,7 @@ arrow-schema = { workspace = true }
 env_logger = { workspace = true }
 linkme = { workspace = true }
 query-foundation = { workspace = true }
+sitegen = { workspace = true }
 
 [lints]
 workspace = true

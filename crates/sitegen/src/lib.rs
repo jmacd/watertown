@@ -21,7 +21,7 @@ mod factory;
 mod layouts;
 pub mod markdown;
 mod matrix;
-mod monitor;
+pub mod monitor;
 pub mod partitions;
 pub mod report;
 mod routes;

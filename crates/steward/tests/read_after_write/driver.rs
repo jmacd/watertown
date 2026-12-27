@@ -5,6 +5,7 @@
 //! Test-image producer. Each invocation opens the pond for one transaction.
 
 mod fixture;
+mod monitor;
 
 use arrow_array::record_batch;
 use steward::{PondUserMetadata, Ship};
@@ -16,12 +17,19 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let (hooks, time, value) = match &args[1..] {
         [op] if op == "configure" => return fixture::configure(&mut ship).await,
+        [op, path] if op == "monitor-config" => return monitor::configure(&mut ship, path).await,
+        [op, time] if op == "ingest" || op == "snapshot" => {
+            return monitor::run(&mut ship, op, fixture::clock(time.parse()?)).await;
+        }
         [op, time] if op == "idle" => (&["derive"][..], time, None),
         [op, time, value] if op == "sample" => (&["derive"][..], time, Some(value.parse::<f64>()?)),
         [op, time, value] if op == "fail" => {
             (&["fail", "derive"][..], time, Some(value.parse::<f64>()?))
         }
-        _ => anyhow::bail!("expected configure, idle MICROS, or (sample|fail) MICROS VALUE"),
+        _ => anyhow::bail!(
+            "expected configure, idle MICROS, (sample|fail) MICROS VALUE, \
+             monitor-config FILE, or (ingest|snapshot) MICROS"
+        ),
     };
     let time = time.parse::<i64>()?;
     let meta = PondUserMetadata::new(args);

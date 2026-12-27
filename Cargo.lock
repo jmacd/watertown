@@ -7697,6 +7697,7 @@ dependencies = [
  "serde",
  "serde_arrow",
  "serde_json",
+ "sitegen",
  "sync-store",
  "tempfile",
  "thiserror 2.0.21",
