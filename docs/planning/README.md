@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon) and [the cost of recording diagnostic evidence](#semantic-instrumentation). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon), [the cost of recording diagnostic evidence](#semantic-instrumentation) and [pre-commit hooks](#pre-commit-hooks). |
 
 ## Reading the dates and outcomes
 
@@ -186,6 +186,8 @@ The [December 26 revision of 0108](0108-five-minute-water-monitoring/five-minute
 
 [Experiment 216](0108-five-minute-water-monitoring/README.md#status-report-to-simulated-sms) checks that the operator can fetch the uploaded report before a simulated SMS goes out and see recovery through the same link. Late arrivals, restart safety and real SMS remain open.
 
+The [first delivery proposal](0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery) now uses email for all eight checks. One message groups the changes in a report. A monitor that cannot evaluate raises its own alert, independently of the condition it watches.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0107 | 2026-12-03 | [December 2026 cleanup](0107-cleanup-dec-2026/README.md) | Implemented with deferrals |
@@ -230,6 +232,14 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
+
+## Pre-commit hooks
+
+[0111](0111-pre-commit-hooks/README.md) proposes running an eligible factory inside the producer's write transaction before Steward prepares the commit. The first use is to commit observations and monitor transitions together. Publication, notification and backup follow the local commit.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Proposed |
 
 ## Current references
 

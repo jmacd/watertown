@@ -10,7 +10,7 @@ The design began on September 16 and changed twice before [`0d213240`][0d213240]
 |---|---|---|
 | [live-monitoring-projection-design.md](live-monitoring-projection-design.md) | [2026-09-16 · `9f2d8de7`](https://github.com/jmacd/watertown/blob/9f2d8de7d969f0c1ac3c78d94db5005f9aefec9d/docs/live-monitoring-projection-design.md) | [jmacd/watertown#167][pr167] on 2026-09-20 |
 
-Related: [0042 Executable factories and post-commit work](../0042-executable-factories/README.md)
+Related: [0042 Executable factories and post-commit work](../0042-executable-factories/README.md) · [0111 Steward pre-commit hooks](../0111-pre-commit-hooks/README.md)
 
 Previous: [0101 TinyFS conformance review](../0101-tinyfs-review/README.md) · [Planning history](../README.md#cost-recovery-and-operations) · Next: [0103 Typed incremental queries](../0103-typed-queries/README.md)
 

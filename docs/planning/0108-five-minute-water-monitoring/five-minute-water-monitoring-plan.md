@@ -1,5 +1,11 @@
 # Five-minute water monitoring
 
+> **2026-12-27 UTC — delivery update.** [Email alerts and recovery](README.md#email-alerts-and-recovery)
+> is the first delivery milestone for all eight checks. A failed monitor
+> evaluation is itself alertable. [0111](../0111-pre-commit-hooks/README.md)
+> covers the transaction mechanism. The SMS experiment below remains a
+> model for publishing the report before notifying the operator.
+
 ## Current direction: local monitoring and SMS
 
 **2026-12-26 UTC · Proposal.** When pressure drops, the operator needs a

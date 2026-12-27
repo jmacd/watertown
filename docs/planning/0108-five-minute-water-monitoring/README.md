@@ -2,7 +2,9 @@
 
 **Partial** · First record: 2026-12-15 (UTC)
 
-An operator responding to a pressure alarm needs an SMS and a short view of recent readings. The timeseries supplies the history for later investigation.
+An operator responding to an alarm needs a notification and a short view of recent readings. The timeseries supplies the history for later investigation.
+
+**2026-12-27 UTC — [email first](#email-alerts-and-recovery).** All eight cards can raise alarms and report recovery. The first delivery target is the Azure email service already used for weekly reports. [0111](../0111-pre-commit-hooks/README.md) proposes the Steward capability to record transitions alongside new observations. SMS remains a later transport.
 
 **2026-12-26 UTC — [revised plan](five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms).** Evaluate locally on Watershop. Publish a small status report when an alarm fires and link to it from the SMS. Recovery updates the same report. Keep the three-hour [site build](../0083-site-export-memory/README.md) for public history and leave direct, on-demand display from the local pond as a separate use case. This replaces the earlier proposal to archive a report per alarm.
 
@@ -53,10 +55,62 @@ The [phone-sized browser](../../../testsuite/browser/tests/216-browser-monitor-s
 
 The receiver stands in for the upload transport and the SMS stays in memory. Azure Communication Services could deliver the message later without deciding whether the pressure warrants an alarm. This experiment uses the existing five-minute mean and shifts sample times relative to the evaluator clock. It does not establish restart safety or detect a resolved excursion delivered in a late batch.
 
+## Email alerts and recovery
+
+**2026-12-27 UTC · Proposal.** Pressure is the short-window example. Apply
+the same transition rules to well depth, tank level, pressure, chlorine,
+leak score, pH, septic and Noyo. Use each check's `state`, independently
+of its display color or the overall report. A second check can alarm while
+the pond is already in alarm.
+
+Keep two independent facts per pond and check ID:
+
+| Evaluation result | Condition alarm | Monitor failure |
+|---|---|---|
+| `alarm` | Open if closed | Clear if open |
+| `healthy` | Clear if open | Clear if open |
+| `unknown` from a successful evaluation | Leave unchanged | Clear if open |
+| Evaluation failed | Leave unchanged | Open if closed |
+
+A rule can classify missing data as an alarm. That is a successful
+evaluation. A query error means the monitor could not decide. Record the
+failure, identify the affected check and continue evaluating the others.
+Show the failure separately from the last known condition. A working
+monitor can still report an unsafe condition.
+
+Use a pond timeseries of transitions as the ledger. Each row identifies
+the report and check, what opened or cleared, the reason, evaluation time,
+observation time if available, and transaction sequence. After restart,
+the latest transition of each kind in commit order tells us what is open.
+Append only changes. The proposed [pre-commit hook](../0111-pre-commit-hooks/pre-commit-hooks-plan.md)
+stages them with the readings. Repeated failures remain visible in status
+and diagnostics without appending another failure or sending another email.
+
+After commit, publish and verify the replaceable status report. Send
+**one email per changed report** listing all openings and recoveries,
+their reasons, times and the Monitoring link. Reuse the [Azure email sender](../../../crates/sitegen/src/email/mod.rs)
+independently of the weekly report schedule. For each pond and report,
+persist the last successfully sent group separately from condition state.
+Process pending groups in commit order even on quiet ticks. A delayed
+email describes the original changes and links to the latest status;
+never republish an old report over a newer one. An uncertain send after
+a crash needs reconciliation before retry; a watermark alone cannot
+guarantee exactly-once delivery.
+
+**Acceptance example.** With pressure and chlorine already in alarm, the
+next ingest shows normal pressure but the chlorine query fails. Commit
+the readings and both transitions. One email says "Pressure recovered"
+and "Chlorine monitor failed." The chlorine condition stays open. A later
+successful query that still reports low feed clears only the monitor
+failure. With email unavailable across those two reports, both messages
+must remain due after restart. Actual feed recovery produces a third
+notification.
+
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. [Replay late arrivals and restarts](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule and delivery failure policy before enabling real messages.
+2. Prove the [Steward transaction contract](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) and the grouped email example above with a simulated sender. Exercise each card, an unchanged report, a new alarm during another alarm, missing readings, a failed evaluation and restart with pending delivery.
+3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents
 

@@ -575,4 +575,4 @@ remain open. No rollout is authorized by this proposal.
 |---|---|---|
 | [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | Pending in [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) |
 
-Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)
+Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation) · Next: [0111 Steward pre-commit hooks](../0111-pre-commit-hooks/README.md)
