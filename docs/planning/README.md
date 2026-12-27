@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon), [the cost of recording diagnostic evidence](#semantic-instrumentation) and [pre-commit hooks](#pre-commit-hooks). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon), [the cost of recording diagnostic evidence](#semantic-instrumentation), [pre-commit hooks](#pre-commit-hooks) and [ordered appends](#ordered-appends-and-latest-row-reads). |
 
 ## Reading the dates and outcomes
 
@@ -245,11 +245,19 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#transition-experiment) distinguishes [a failed check alongside a recovery](../../testsuite/tests/061-monitor-transitions.sh) from [a ledger error that aborts the write](../../testsuite/tests/062-monitor-ledger-error.sh). [063](../../testsuite/tests/063-monitor-email.sh) exercises grouped email, restart and lost replies with a [simulated mailbox](0108-five-minute-water-monitoring/README.md#simulated-email-delivery). Production integration remains open.
 
-[065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook over one hour and three days of sensor readings, then repeats the three-day case with 24 committed transitions.
+[065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook. With three days of readings and 24 committed transitions, reading the ledger took 1.78 seconds of a 2.64-second hook in the debug image. The plain write also slowed down.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Partial |
+
+## Ordered appends and latest-row reads
+
+[0112](0112-ordered-appends/README.md) asks when the last appended row is also the latest observation. The proposal separates a writer's verified order from a consumer's late-data policy. Its first cost target is to read the latest state of six independently changing series without enumerating their histories.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Proposed |
 
 ## Current references
 

@@ -66,4 +66,4 @@ stay outside the hook.
 
 Related: [0025 Transaction guard](../0025-transaction-guard/README.md) · [0049 Pending state](../0049-directory-snapshots/README.md) · [0108 Water monitoring](../0108-five-minute-water-monitoring/README.md)
 
-Previous: [0110 Semantic instrumentation and agent-assisted observability](../0110-semantic-instrumentation/README.md) · [Planning history](../README.md#pre-commit-hooks) · Next: none yet
+Previous: [0110 Semantic instrumentation and agent-assisted observability](../0110-semantic-instrumentation/README.md) · [Planning history](../README.md#pre-commit-hooks) · Next: [0112 Ordered appends and latest-row reads](../0112-ordered-appends/README.md)

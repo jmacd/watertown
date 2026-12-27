@@ -189,6 +189,20 @@ reported separately. Timing excludes pond open, fixture setup, delivery
 and backup. The checks assert window sizes and no new commits, not a
 wall-clock threshold.
 
+[December 27 container run](https://github.com/jmacd/watertown/actions/runs/52144084169/job/161239534795)
+at `226ea2c1` on [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255).
+Medians in milliseconds:
+
+| History | Changes | Plain write | Hooked write | Paired difference | Hook | Ledger | Six checks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| One hour | 0 | 384.6 | 883.7 | 499.1 | 392.2 | 0.015 | 391.9 |
+| Three days | 0 | 384.8 | 929.8 | 545.0 | 439.6 | 0.015 | 439.3 |
+| Three days | 24 | 748.2 | 3,597.7 | 2,849.3 | 2,643.3 | 1,779.4 | 863.0 |
+
+Each pressure transition added a row, a version and a commit. Even the
+plain write slowed down. [0112](../0112-ordered-appends/README.md) separates
+these costs before choosing how to retrieve current state.
+
 These are debug-image measurements over synthetic Parquet inputs. The
 sensor files have one version each. Production OTLP decoding, derived
 queries, storage latency and the cost of longer histories need separate
@@ -197,7 +211,7 @@ measurements.
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. Review [quiet tick cost](#quiet-tick-cost) alongside the [Steward transaction experiment](../0111-pre-commit-hooks/README.md) before deciding whether to change how the monitor reads prior transitions.
+2. Compare the current ledger with [one ordered series per check](../0112-ordered-appends/ordered-appends-plan.md#start-with-six-files) before changing how the monitor reads prior transitions.
 3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents
