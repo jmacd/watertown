@@ -15,14 +15,11 @@ categories.workspace = true
 keywords.workspace = true
 description.workspace = true
 
-[features]
-sprintr = ["dep:sprintr-prototype", "dep:uuid", "dep:async-trait", "dep:serde_json"]
-
 [dependencies]
-sprintr-prototype = { workspace = true, optional = true }
-uuid = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+sprintr-prototype.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
 chrono.workspace = true
 arrow.workspace = true
 arrow-array = { workspace = true }

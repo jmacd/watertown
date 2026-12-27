@@ -32,6 +32,7 @@ provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+sprintr-prototype.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tinyfs.workspace = true

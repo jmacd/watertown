@@ -342,4 +342,8 @@ ROOT_FILES=$(cd "${ROOT_DIR}" && find . -name '*.html' | sort)
 SUB_FILES=$(cd "${SUB_DIR}" && find . -name '*.html' | sort)
 check '[ "${ROOT_FILES}" = "${SUB_FILES}" ]'  "HTML file structure matches"
 
+if [[ -d /output ]]; then
+    cp -r "${SUB_DIR}/." /output/
+fi
+
 check_finish

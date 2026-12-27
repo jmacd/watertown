@@ -61,6 +61,11 @@ jobs:
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Retain Sprintr recordings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/retain-sprintr
+
       - name: Export tested images
         run: |
           set -euo pipefail
@@ -112,6 +117,11 @@ jobs:
             fi
           done
 
+      - name: Retain Sprintr recordings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/retain-sprintr
+
   browser-tests:
     name: Browser Tests (Puppeteer)
     runs-on: ubuntu-latest
@@ -162,3 +172,8 @@ jobs:
         env:
           TEST_TIMEOUT: 600
         run: ./run-test.sh --no-rebuild --timeout 600 202
+
+      - name: Retain Sprintr recordings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/retain-sprintr

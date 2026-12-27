@@ -15,6 +15,7 @@ TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 
 # Detect container runtime (docker or podman)
 source "${SCRIPT_DIR}/container-runtime.sh"
+source "${SCRIPT_DIR}/recordings.sh"
 
 # Parse arguments
 INTERACTIVE=false
@@ -89,6 +90,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --inspect            Copy output for inspection (always; default on failure)"
             echo "  --help, -h           Show this help"
             echo ""
+            echo "Sprintr recordings: target/testsuite-sprintr/ (override: TESTSUITE_SPRINTR_ROOT)"
+            echo ""
             echo "Examples:"
             echo "  $0 201                           # Run test 201"
             echo "  $0 --inspect 201                 # Run and open output for inspection"
@@ -117,6 +120,28 @@ fi
 # Create results directory
 mkdir -p "${SCRIPT_DIR}/results"
 mkdir -p "${SCRIPT_DIR}/tests"
+
+RECORD_ARGS=()
+record_container() {
+    record_test "$1"
+    if [[ -n ${POND_SPRINTR_ROOT:-} ]]; then
+        local mount="/results/${POND_SPRINTR_ROOT##*/}"
+        RECORD_ARGS=(-v "$POND_SPRINTR_ROOT:$mount" -e "POND_SPRINTR_ROOT=$mount")
+    fi
+}
+
+# Docker on Linux writes as root. Return the private files to the owner
+# of the host mount even when the test exits unsuccessfully.
+TEST_COMMAND='
+    if [[ -n ${POND_SPRINTR_ROOT:-} && ! -O $POND_SPRINTR_ROOT ]]; then
+        restore_owner() {
+            chown -hR --reference="$POND_SPRINTR_ROOT" "$POND_SPRINTR_ROOT" ||
+                echo "WARNING: cannot restore Sprintr file ownership" >&2
+        }
+        trap restore_owner EXIT
+    fi
+    "$@"
+'
 
 # Helper to save results
 save_result() {
@@ -158,6 +183,7 @@ EOF
 
 # Run mode: Interactive
 if [[ "${INTERACTIVE}" == "true" ]]; then
+    record_container interactive
     echo "=== Interactive Test Mode ==="
     echo "Container: ${IMAGE_NAME}"
     echo "POND=/pond (fresh for each run)"
@@ -171,13 +197,15 @@ if [[ "${INTERACTIVE}" == "true" ]]; then
     ${CONTAINER_RT} run --rm -it \
         -e POND=/pond \
         -e RUST_LOG=info \
-        "${IMAGE_NAME}"
+        "${RECORD_ARGS[@]}" \
+        "${IMAGE_NAME}" -c "$TEST_COMMAND" runner /bin/bash -i
     exit 0
 fi
 
 # Run mode: Inline script
 if [[ -n "${INLINE_SCRIPT}" ]]; then
     echo "=== Running Inline Test ==="
+    record_container inline
     
     TEMP_OUTPUT=$(mktemp)
     
@@ -185,8 +213,9 @@ if [[ -n "${INLINE_SCRIPT}" ]]; then
     ${CONTAINER_RT} run --rm \
         -e POND=/pond \
         -e RUST_LOG=info \
+        "${RECORD_ARGS[@]}" \
         "${IMAGE_NAME}" \
-        -c "set -e; ${INLINE_SCRIPT}" 2>&1 | tee "${TEMP_OUTPUT}"
+        -c "$TEST_COMMAND" runner /bin/bash -c "set -e; ${INLINE_SCRIPT}" 2>&1 | tee "${TEMP_OUTPUT}"
     EXIT_CODE=${PIPESTATUS[0]}
     set -e
     
@@ -240,6 +269,8 @@ if [[ -n "${SCRIPT_FILE}" ]]; then
     # Tests marked '# REQUIRES: host' run directly on the host (not in Docker).
     # They need tools like Node.js/Puppeteer that aren't in the test container.
     if head -25 "${SCRIPT_FILE}" | grep -q '# REQUIRES: host'; then
+        record_test "${SCRIPT_NAME}"
+        export TESTSUITE_SPRINTR_ROOT="${POND_SPRINTR_ROOT:-}"
         export EXAMPLES_ROOT="${SCRIPT_DIR}/examples"
         export REPO_ROOT="${SCRIPT_DIR}/.."
         echo "=== Running Test: ${SCRIPT_NAME} (host, timeout: ${TIMEOUT}s) ==="
@@ -276,6 +307,7 @@ if [[ -n "${SCRIPT_FILE}" ]]; then
             -c "rm -rf /cleanup/*" 2>/dev/null || true
     fi
     OUTPUT_MOUNT=(-v "${OUTPUT_DIR}:/output")
+    record_container "${SCRIPT_NAME}"
 
     # Mount testdata directory if --data specified, or auto-detect testdata/
     DATA_MOUNT=()
@@ -320,8 +352,9 @@ if [[ -n "${SCRIPT_FILE}" ]]; then
             "${COMPOSE_CMD[@]}" -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" \
             run --rm \
             "${COMPOSE_VOLUMES[@]}" \
+            "${RECORD_ARGS[@]}" \
             test \
-            -c "/bin/bash /test/run.sh" > "${LOG_FILE}" 2>&1
+            -c "$TEST_COMMAND" runner /bin/bash /test/run.sh > "${LOG_FILE}" 2>&1
         EXIT_CODE=$?
 
         compose_cleanup
@@ -339,8 +372,9 @@ if [[ -n "${SCRIPT_FILE}" ]]; then
             -v "${SCRIPT_DIR}/..:/repo:ro" \
             "${OUTPUT_MOUNT[@]}" \
             "${DATA_MOUNT[@]}" \
+            "${RECORD_ARGS[@]}" \
             "${IMAGE_NAME}" \
-            -c "/bin/bash /test/run.sh" > "${LOG_FILE}" 2>&1
+            -c "$TEST_COMMAND" runner /bin/bash /test/run.sh > "${LOG_FILE}" 2>&1
         EXIT_CODE=$?
     fi
     set -e
