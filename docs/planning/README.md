@@ -199,7 +199,7 @@ November's work made it cheaper to find series that needed packing. December's m
 
 ## Semantic instrumentation
 
-**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-22 UTC.** [Sprintr merged](https://github.com/jmacd/sprintr/pull/4). The [Watertown producer](https://github.com/jmacd/watertown/pull/245) passed local Parquet readback and recorder failure checks. Next, verify the published artifacts and compare two supervised reads on `water-staging` before enabling scheduled capture.
+**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-23 UTC.** The [Watertown producer](https://github.com/jmacd/watertown/pull/245) shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245). Next, verify the installed builds and compare two supervised reads on `water-staging`. [Fluent scopes](0110-semantic-instrumentation/README.md#fluent-scopes) are in development separately.
 
 Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, explicit [identity scopes](0110-semantic-instrumentation/semantic-instrumentation-plan.md#which-bank-issued-the-account-number), first-use definitions and explicit sharing.
 
@@ -223,7 +223,13 @@ The [queue pressure probe](0110-semantic-instrumentation/README.md#queue-pressur
 
 [Recorder failures](0110-semantic-instrumentation/README.md#recording-failures) leave the command result intact. Partial output carries an `INCOMPLETE` marker when storage permits, independently of whether the command succeeded.
 
-The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr on the development branch. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
+The [`pond run` lifecycle](0110-semantic-instrumentation/README.md#following-a-pond-run) is the first scheduled command under readability review. The run links factory work to the transaction and distinguishes an abort from failure after local completion. Runtime comparison is pending.
+
+On the development branch, [every `pond` build includes Sprintr](0110-semantic-instrumentation/README.md#runtime-recording). Recording remains opt-in at runtime. Watertown keeps the recording examples and leaves producer benchmarks to Sprintr.
+
+[Testsuite recordings](0110-semantic-instrumentation/README.md#testsuite-recordings) keep one OTAP capture per `pond` process for post-run inspection. Three local fixtures produced ten captures with 5,730 events.
+
+The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

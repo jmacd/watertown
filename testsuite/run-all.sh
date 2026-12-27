@@ -10,6 +10,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/recordings.sh"
 STOP_ON_FAILURE=false
 NO_REBUILD=false
 SKIP_BROWSER=false
@@ -67,6 +68,12 @@ FAILED_NAMES=""
 
 echo "========================================"
 echo "Running all integration tests"
+if suite=$(recording_directory suite); then
+    export TESTSUITE_SPRINTR_ROOT="$suite"
+    echo "Sprintr: $suite"
+else
+    echo "WARNING: cannot group Sprintr recordings for this suite" >&2
+fi
 echo "========================================"
 echo ""
 
@@ -82,7 +89,7 @@ for test in $TESTS; do
             echo ""
             continue
         fi
-        runner=(bash "$test" "--no-rebuild")
+        runner=("$SCRIPT_DIR/run-test.sh" "--no-rebuild" "$test")
         echo "  (host-only test — running locally)"
     # Tests marked '# REQUIRES: compose' need docker compose (e.g., MinIO for S3).
     elif head -25 "$test" | grep -q '# REQUIRES: compose'; then

@@ -4,7 +4,7 @@
 
 use crate::recording::{
     best_effort, execution_guid, node_path, operator_context, operator_name, parent_node,
-    partition, plan_node, span_role,
+    partition, plan_node, span_role, stream_outcome,
 };
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion::{
@@ -21,10 +21,10 @@ use datafusion::{
     },
 };
 use futures::Stream;
-use sprintr_prototype::{Context, GlobalRecordRef, Span, context, info, span};
+use sprintr_prototype::{Context, GlobalRecordRef, Span, context, info, span, span_end};
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     pin::Pin,
     sync::Arc,
@@ -255,10 +255,16 @@ impl ExecutionPlan for ObservedExec {
             return self.inner.execute(p, task);
         };
         active.insert(role);
-        let stream = active.in_scope(|| {
+        let stream = match active.in_scope(|| {
             info!("executing plan node {}", plan_node = self.definition);
             self.inner.execute(p, task)
-        })?;
+        }) {
+            Ok(stream) => stream,
+            Err(error) => {
+                end_partition(owner, None, p, "failed");
+                return Err(error);
+            }
+        };
         Ok(Box::pin(PartitionStream {
             schema: stream.schema(),
             active,
@@ -279,51 +285,55 @@ struct PartitionStream {
     failed: bool,
 }
 
-fn report_metrics(plan: &dyn ExecutionPlan, number: usize, outcome: &str) {
-    use crate::recording::{metric_name, metric_value, stream_outcome};
+fn end_partition(owner: Span, metrics: Option<MetricsSet>, number: usize, outcome: &str) {
+    use crate::recording as df;
     use datafusion::physical_plan::metrics::MetricValue;
-    let Some(metrics) = plan.metrics() else {
-        return;
-    };
-    let mut totals = std::collections::BTreeMap::<&str, u64>::new();
-    for metric in metrics.iter().filter(|m| m.partition() == Some(number)) {
-        let value = metric.value();
-        let (name, count) = match value {
-            MetricValue::OutputRows(_)
-            | MetricValue::ElapsedCompute(_)
-            | MetricValue::SpillCount(_)
-            | MetricValue::SpilledBytes(_) => (value.name(), value.as_usize()),
-            MetricValue::Count { name, count }
-                if matches!(
-                    name.as_ref(),
-                    "bytes_scanned" | "row_groups_pruned_dynamic_filter"
-                ) =>
-            {
-                (name.as_ref(), count.value())
-            }
+
+    // Different filename labels contribute to the same partition total.
+    // Only a registered counter contributes a reading, including a measured zero.
+    let mut totals = BTreeMap::new();
+    for metric in metrics
+        .iter()
+        .flat_map(MetricsSet::iter)
+        .filter(|m| m.partition() == Some(number))
+    {
+        let (instrument, count) = match metric.value() {
+            MetricValue::OutputRows(n) => (df::output_rows, n.value()),
+            MetricValue::ElapsedCompute(n) => (df::elapsed_compute, n.value()),
+            MetricValue::SpillCount(n) => (df::spill_count, n.value()),
+            MetricValue::SpilledBytes(n) => (df::spilled_bytes, n.value()),
+            MetricValue::Count { name, count } => match name.as_ref() {
+                "bytes_scanned" => (df::bytes_scanned, count.value()),
+                "row_groups_pruned_dynamic_filter" => (df::pruned_dynamic, count.value()),
+                _ => continue,
+            },
             MetricValue::PruningMetrics {
                 name,
                 pruning_metrics,
-            } if name.starts_with("row_groups_pruned_") => {
-                (name.as_ref(), pruning_metrics.pruned())
-            }
+            } => match name.as_ref() {
+                "row_groups_pruned_bloom_filter" => (df::pruned_bloom, pruning_metrics.pruned()),
+                "row_groups_pruned_statistics" => (df::pruned_statistics, pruning_metrics.pruned()),
+                _ => continue,
+            },
             _ => continue,
         };
-        let n = totals.entry(name).or_default();
+        let (_, n) = totals
+            .entry(instrument.name())
+            .or_insert((instrument, 0_u64));
         let Some(total) = n.checked_add(count as u64) else {
-            crate::recording::incomplete("partition metric overflow");
-            return;
+            df::incomplete(format!(
+                "partition {number} overflow for {}",
+                instrument.name()
+            ));
+            totals.clear();
+            break;
         };
         *n = total;
     }
-    for (name, value) in totals {
-        info!(
-            "{} = {} ({})",
-            metric_name = name,
-            metric_value = value,
-            stream_outcome = outcome
-        );
-    }
+    let readings = totals
+        .into_values()
+        .map(|(instrument, value)| instrument.read(value));
+    span_end!(owner, "partition {}", stream_outcome = outcome; ..readings);
 }
 
 impl PartitionStream {
@@ -331,8 +341,9 @@ impl PartitionStream {
         if let Some((stream, owner)) = self.live.take() {
             self.active.in_scope(|| {
                 drop(stream);
-                report_metrics(
-                    self.plan.as_ref(),
+                end_partition(
+                    owner,
+                    self.plan.metrics(),
                     self.number,
                     if self.failed {
                         "failed"
@@ -343,7 +354,6 @@ impl PartitionStream {
                     },
                 );
             });
-            owner.end();
         }
     }
 }
@@ -378,12 +388,58 @@ impl Stream for PartitionStream {
 mod tests {
     use super::*;
     use arrow::datatypes::Schema;
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use std::{
         num::NonZeroU64,
         sync::atomic::{AtomicBool, Ordering},
         task::Waker,
     };
+
+    #[test]
+    fn partition_end_imports_only_present_counters_and_sums_file_labels() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        for (file, bytes) in [("a", 7), ("b", 12)] {
+            MetricBuilder::new(&metrics)
+                .with_new_label("filename", file)
+                .counter("bytes_scanned", 1)
+                .add(bytes);
+        }
+        MetricBuilder::new(&metrics).output_rows(1).add(0);
+        MetricBuilder::new(&metrics)
+            .pruning_metrics("row_groups_pruned_statistics", 1)
+            .add_pruned(3);
+        MetricBuilder::new(&metrics).spilled_bytes(2).add(45);
+        MetricBuilder::new(&metrics)
+            .counter("not_imported", 1)
+            .add(99);
+        let mut logger = sprintr_prototype::Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            end_partition(span!("scan"), Some(metrics.clone_inner()), 1, "partial");
+            end_partition(span!("empty"), None, 0, "failed");
+        });
+        let mut renderer = sprintr_prototype::Renderer::default();
+        let lines: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<sprintr_prototype::Message>()
+            .map(|m| renderer.render(&m.unwrap()).unwrap())
+            .collect();
+        let [_, _, scan, _, empty] = lines.as_slice() else {
+            panic!("expected only startup and two start/end pairs: {lines:?}");
+        };
+        for field in [
+            "log.kind = SPAN_END",
+            "datafusion.stream.outcome = partial",
+            "datafusion.output_rows = 0",
+            "datafusion.bytes_scanned = 19",
+            "datafusion.row_groups_pruned_statistics = 3",
+        ] {
+            assert!(scan.contains(field), "{scan}");
+        }
+        assert!(!scan.contains("spilled_bytes") && !scan.contains("not_imported"));
+        assert!(empty.contains("datafusion.stream.outcome = failed"));
+        assert!(!empty.contains("datafusion.output_rows"));
+    }
 
     #[test]
     fn partition_context_is_scoped_to_poll_and_cleanup() {

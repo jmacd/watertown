@@ -26,6 +26,10 @@ use tinyfs::ResultExt;
 use tinyfs::{AsyncReadSeek, DirHandle, EntryType, File, FileHandle, Metadata, NodeMetadata};
 use tokio::sync::Mutex;
 
+/// The original error returned by an executable factory, before a caller
+/// chooses its storage or CLI error type.
+pub type FactoryError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Execution mode for factory operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionMode {
@@ -226,15 +230,12 @@ pub struct DynamicFactory {
     >,
 
     /// Execute factory command (optional, for executable factories)
-    /// Returns Result<(), Box<dyn std::error::Error>> for flexibility
     pub execute: Option<
         fn(
             config: Value,
             context: FactoryContext,
             ctx: ExecutionContext,
-        ) -> Pin<
-            Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>,
-        >,
+        ) -> Pin<Box<dyn Future<Output = Result<(), FactoryError>> + Send>>,
     >,
 
     /// Access required for automatic execution from `/system/run/*`.
@@ -536,7 +537,7 @@ impl FactoryRegistry {
         ctx: ExecutionContext,
     ) -> Result<(), E>
     where
-        E: From<tinyfs::Error> + From<Box<dyn std::error::Error + Send + Sync>>,
+        E: From<tinyfs::Error> + From<FactoryError>,
     {
         let factory = Self::get_factory(factory_name).ok_or_else(|| {
             E::from(tinyfs::Error::Other(format!(
@@ -712,9 +713,9 @@ macro_rules! register_executable_factory {
                 config: serde_json::Value,
                 context: $crate::FactoryContext,
                 ctx: $crate::registry::ExecutionContext,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), $crate::registry::FactoryError>> + Send>> {
                 Box::pin(async move {
-                    $execute_fn(config, context, ctx).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                    $execute_fn(config, context, ctx).await.map_err(Into::into)
                 })
             }
 
@@ -757,9 +758,9 @@ macro_rules! register_executable_factory {
                 config: serde_json::Value,
                 context: $crate::FactoryContext,
                 ctx: $crate::registry::ExecutionContext,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), $crate::registry::FactoryError>> + Send>> {
                 Box::pin(async move {
-                    $execute_fn(config, context, ctx).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                    $execute_fn(config, context, ctx).await.map_err(Into::into)
                 })
             }
 

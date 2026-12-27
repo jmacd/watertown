@@ -132,31 +132,30 @@ pub(super) fn resolved(
     version_gt: Option<i64>,
 ) -> io::Result<Arc<dyn TableProvider>> {
     let provider = observe(inner, url)?;
-    role(&provider)
+    let _provider = role(&provider)
         .ok_or_else(|| io::Error::other("missing provider recording role"))?
-        .in_scope(|| {
-            let url = if restricted() {
-                "[omitted]".into()
-            } else {
-                url.to_string()
-            };
-            info!("resolved table provider for {url:s}");
-            for (path, id) in inputs {
-                info!(
-                    "provider input {} is {}",
-                    file_path = detail(&path),
-                    file = id.as_str()
-                );
-            }
-            if let Some(lo) = event_time_lo {
-                let lo = lo.to_string();
-                info!("provider requested with event-time lower bound {lo:s}");
-            }
-            if let Some(gt) = version_gt {
-                let gt = gt.to_string();
-                info!("provider requested with versions above {gt:s}");
-            }
-        });
+        .enter();
+    let url = if restricted() {
+        "[omitted]".into()
+    } else {
+        url.to_string()
+    };
+    info!("resolved table provider for {url:s}");
+    for (path, id) in inputs {
+        info!(
+            "provider input {} is {}",
+            file_path = detail(&path),
+            file = id.as_str()
+        );
+    }
+    if let Some(lo) = event_time_lo {
+        let lo = lo.to_string();
+        info!("provider requested with event-time lower bound {lo:s}");
+    }
+    if let Some(gt) = version_gt {
+        let gt = gt.to_string();
+        info!("provider requested with versions above {gt:s}");
+    }
     Ok(provider)
 }
 

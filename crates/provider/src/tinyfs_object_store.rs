@@ -11,8 +11,9 @@
 //! Path format: "/node/{node_id}" maps to TinyFS node ID
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use crate::recording_io::StoreTrace;
 use crate::tinyfs_path::TinyFsPathBuilder;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
@@ -66,8 +67,7 @@ fn object_meta(
 pub struct TinyFsObjectStore<P: PersistenceLayer> {
     /// Persistence layer for dynamic file discovery and version access
     persistence: P,
-    #[cfg(feature = "sprintr")]
-    trace: Arc<crate::recording_io::StoreTrace>,
+    trace: OnceLock<Arc<StoreTrace>>,
 }
 
 impl<P: PersistenceLayer> TinyFsObjectStore<P> {
@@ -76,9 +76,12 @@ impl<P: PersistenceLayer> TinyFsObjectStore<P> {
     pub fn new(persistence: P) -> Self {
         Self {
             persistence,
-            #[cfg(feature = "sprintr")]
-            trace: Arc::default(),
+            trace: OnceLock::new(),
         }
+    }
+
+    fn trace(&self) -> Option<&Arc<StoreTrace>> {
+        utilities::recording::active().then(|| self.trace.get_or_init(Arc::default))
     }
 
     async fn resolve_get(
@@ -346,10 +349,9 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         options: GetOptions,
     ) -> ObjectStoreResult<GetResult> {
         let parsed = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid());
-        #[cfg(feature = "sprintr")]
-        if utilities::recording::active() {
+        if let Some(trace) = self.trace() {
             let address = parsed.as_ref().ok();
-            if let Some(mut request) = self.trace.get(
+            if let Some(mut request) = trace.get(
                 address.map(|p| p.file_id),
                 address.and_then(|p| p.version),
                 location.as_ref(),
@@ -358,7 +360,7 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
                 let get = request
                     .run(self.resolve_get(location, &options, parsed))
                     .await?;
-                request.resolved(&self.trace, get.file_id, &get.info, &get.meta);
+                request.resolved(trace, get.file_id, &get.info, &get.meta);
                 let result = request.run(self.get_body(&options, get)).await?;
                 return Ok(request.response(result, options.head, options.range.is_some()));
             }
@@ -367,7 +369,6 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         self.get_body(&options, get).await
     }
 
-    #[cfg(feature = "sprintr")]
     async fn get_ranges(
         &self,
         location: &ObjectPath,
@@ -380,11 +381,11 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             |range| self.get_range(location, range),
             OBJECT_STORE_COALESCE_DEFAULT,
         );
-        if !utilities::recording::active() {
+        let Some(trace) = self.trace() else {
             return fetch.await;
-        }
+        };
         let address = parse_tinyfs_path(location.as_ref(), self.persistence.pond_uuid()).ok();
-        match self.trace.batch(
+        match trace.batch(
             address.as_ref().map(|p| p.file_id),
             address.and_then(|p| p.version),
             location.as_ref(),
@@ -426,17 +427,14 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
         let prefix_str = prefix.as_ref().map(|p| p.as_ref()).unwrap_or("None");
         debug!("ObjectStore list called with prefix: {prefix_str}");
 
-        #[cfg(feature = "sprintr")]
-        let request = if utilities::recording::active() {
+        let trace = self.trace();
+        let request = trace.and_then(|trace| {
             let id = prefix
                 .as_deref()
                 .and_then(|p| extract_node_and_part_ids_from_path(p, pond_id));
-            self.trace.list(id, prefix.as_deref())
-        } else {
-            None
-        };
-        #[cfg(feature = "sprintr")]
-        let trace = request.as_ref().map(|_| Arc::clone(&self.trace));
+            trace.list(id, prefix.as_deref())
+        });
+        let trace = trace.filter(|_| request.is_some()).cloned();
         let stream = async_stream::stream! {
             // Parse the prefix to extract both node_id and part_id for dynamic discovery
             if let Some(ref prefix_str) = prefix {
@@ -467,7 +465,6 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
 
                                 debug!("ObjectStore yielding ObjectMeta: path={version_path}, size={}", version_info.size);
                                 let meta = object_meta(ObjectPath::from(version_path), &version_info);
-                                #[cfg(feature = "sprintr")]
                                 if let (Some(trace), Ok(meta)) = (&trace, &meta) {
                                     _ = trace.metadata(file_id, &version_info, meta);
                                 }
@@ -490,7 +487,6 @@ impl<P: PersistenceLayer + Clone + 'static> ObjectStore for TinyFsObjectStore<P>
             }
         };
 
-        #[cfg(feature = "sprintr")]
         if let Some(request) = request {
             return request.stream(stream.boxed(), |_| {});
         }
@@ -649,11 +645,12 @@ pub fn register_tinyfs_object_store<P: PersistenceLayer + Clone + 'static>(
     _ = ctx
         .runtime_env()
         .register_object_store(&url, object_store.clone());
-    #[cfg(feature = "sprintr")]
-    ctx.state_ref()
-        .write()
-        .config_mut()
-        .set_extension(Arc::clone(&object_store.trace));
+    if let Some(trace) = object_store.trace() {
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::clone(trace));
+    }
 
     debug!("Registered TinyFS ObjectStore with SessionContext - ready for any TinyFS path");
     Ok(object_store)
@@ -875,7 +872,6 @@ mod tests {
         assert_eq!(bytes.as_ref(), &content[30..]);
     }
 
-    #[cfg(feature = "sprintr")]
     #[test]
     fn recorded_reads_keep_coalescing_and_charge_only_returned_bytes() {
         use utilities::sprintr::{Argument, Logger, Message, span};

@@ -95,7 +95,11 @@ impl AggregatePartial {
     /// Mean of non-null values.
     #[must_use]
     pub fn mean(self) -> Option<f64> {
-        (self.non_null != 0).then(|| self.sum / self.non_null as f64)
+        if self.non_null == 0 {
+            None
+        } else {
+            Some(self.sum / self.non_null as f64)
+        }
     }
 
     fn try_from_aggregate(

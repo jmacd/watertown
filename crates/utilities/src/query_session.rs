@@ -57,10 +57,8 @@ fn with_config(config: SessionConfig) -> Result<SessionContext> {
     let cache = CacheManagerConfig::default()
         .with_file_statistics_cache_limit(32 * 1024 * 1024)
         .with_list_files_cache_limit(32 * 1024 * 1024);
-    #[cfg(feature = "sprintr")]
-    let cache = crate::recording_cache::observe(cache);
     let runtime = RuntimeEnvBuilder::new()
-        .with_cache_manager(cache)
+        .with_cache_manager(crate::recording_cache::observe(cache))
         .with_memory_pool(Arc::new(FairSpillPool::new(bytes)))
         .build_arc()?;
     log::debug!(
@@ -78,7 +76,6 @@ fn session(
     config: SessionConfig,
     runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
 ) -> SessionContext {
-    #[cfg(feature = "sprintr")]
     if crate::recording::active() {
         let state = datafusion::execution::SessionStateBuilder::new()
             .with_config(config)

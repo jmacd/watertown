@@ -9,7 +9,7 @@
 #   3. Generates subdir site via test 205 (Docker)
 #   4. Serves at /myapp/ with Vite, validates with Puppeteer
 #
-# run-all.sh detects '# REQUIRES: host' and runs this directly (not in Docker).
+# run-test.sh detects '# REQUIRES: host' and runs this directly (not in Docker).
 #
 # For manual inspection instead, run:
 #   cd testsuite/browser && SITE_ROOT=/tmp/test-output npm run serve
