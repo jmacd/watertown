@@ -7587,7 +7587,6 @@ dependencies = [
  "object_store",
  "otel-arrow-dfe-core-nodes",
  "otel-arrow-dfe-pdata",
- "parquet",
  "sprintr-prototype",
  "tokio",
 ]
