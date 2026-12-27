@@ -44,8 +44,9 @@ commit or no-op. It stores no reports in the pond.
 
 The container job reports evaluation time inside the writer lock and after
 reopening, including a quiet tick. These are single observations on a tiny
-fixture, excluding hook discovery, ingestion and commit. Watershop costs
-remain open.
+fixture, excluding hook discovery, ingestion and commit. The [065 comparison](../0108-five-minute-water-monitoring/README.md#quiet-tick-cost)
+pairs plain and hooked writes while varying sensor and transition history.
+Watershop costs remain open.
 
 [061](../../../testsuite/tests/061-monitor-transitions.sh) exercises the
 [0108 transition ledger](../0108-five-minute-water-monitoring/README.md#transition-experiment)

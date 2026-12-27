@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
         [op, path] if op == "monitor-config" || op == "alert-config" => {
             return monitor::configure(&mut ship, path, op == "alert-config").await;
         }
-        [op, time] if op == "ingest" || op == "snapshot" => {
+        [op, time] if matches!(op.as_str(), "ingest" | "snapshot" | "baseline" | "measure") => {
             return monitor::run(&mut ship, op, fixture::clock(time.parse()?), None).await;
         }
         [op, time, dir, mode] if op == "notify" => {
@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => anyhow::bail!(
             "expected configure, idle MICROS, (sample|fail) MICROS VALUE, \
-             (monitor-config|alert-config) FILE, (ingest|snapshot) MICROS, \
+             (monitor-config|alert-config) FILE, (ingest|snapshot|baseline|measure) MICROS, \
              or notify MICROS DIRECTORY (ok|offline|lost-reply|stale-status)"
         ),
     };

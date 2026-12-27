@@ -21,7 +21,7 @@ const HOOK: &str = "/system/precommit/monitor";
 // transaction never reaches the driver output.
 enum Pending {
     Report(MonitorStatus, Duration),
-    Alerts(AlertEvaluation),
+    Alerts(AlertEvaluation, Duration),
 }
 
 static PENDING: OnceLock<Pending> = OnceLock::new();
@@ -57,13 +57,14 @@ static ALERTS: DynamicFactory = DynamicFactory {
     description: "Stage independent condition and monitor transitions",
     pre_commit: Some(|config, context, now| {
         Box::pin(async move {
+            let started = Instant::now();
             let config: MonitorConfig =
                 serde_json::from_value(config).map_other_context("alert config")?;
             let result = config
                 .stage_alerts_at(&context, now, "alerts.series")
                 .await?;
             PENDING
-                .set(Pending::Alerts(result))
+                .set(Pending::Alerts(result, started.elapsed()))
                 .map_err(|_| tinyfs::Error::Other("monitor ran twice in one tick".into()))
         })
     }),
@@ -141,24 +142,46 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     env_logger::init();
     let meta = PondUserMetadata::new(std::env::args().collect());
-    let result = if op == "ingest" {
+    let result = if op != "snapshot" {
         let before = ship.last_write_seq();
-        let tx = ship
-            .begin_write_with_hooks(&meta, &["monitor"], now)
-            .await?;
+        let started = Instant::now();
+        let tx = if op == "baseline" {
+            ship.begin_write(&meta).await?
+        } else {
+            ship.begin_write_with_hooks(&meta, &["monitor"], now)
+                .await?
+        };
         if let Err(error) = ingest(&tx).await {
             return Err(tx.abort(error).await.into());
         }
         let sequence = tx.txn_meta().txn_seq;
         let committed = tx.commit().await?.is_some();
-        match PENDING.get().context("monitor hook did not run")? {
-            Pending::Report(report, elapsed) => {
+        let transaction_us = started.elapsed().as_micros();
+        match PENDING.get() {
+            None if op == "baseline" => serde_json::json!({
+                "committed": committed, "transaction_us": transaction_us
+            }),
+            None => anyhow::bail!("monitor hook did not run"),
+            Some(_) if op == "baseline" => anyhow::bail!("baseline unexpectedly ran a hook"),
+            Some(Pending::Report(report, elapsed)) => {
                 ensure!(mailbox.is_none(), "notify requires alert-config");
+                ensure!(op != "measure", "measure requires alert-config");
                 serde_json::json!({
                     "report": report, "evaluation_us": elapsed.as_micros(), "committed": committed
                 })
             }
-            Pending::Alerts(alerts) => {
+            Some(Pending::Alerts(alerts, elapsed)) if op == "measure" => {
+                serde_json::json!({
+                    "committed": committed,
+                    "transaction_us": transaction_us,
+                    "hook_us": elapsed.as_micros(),
+                    "ledger_us": alerts.ledger_elapsed.as_micros(),
+                    "checks_us": alerts.checks_elapsed.as_micros(),
+                    "ledger_rows": alerts.ledger_rows,
+                    "snapshot": alerts.snapshot(if committed { sequence } else { before })?,
+                })
+            }
+            Some(Pending::Alerts(alerts, _)) => {
                 if let Some(mailbox) = mailbox {
                     let head = if committed { sequence } else { before };
                     mailbox.deliver(ship.pond_path(), head, alerts).await?;

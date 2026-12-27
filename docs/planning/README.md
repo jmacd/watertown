@@ -239,6 +239,8 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#transition-experiment) distinguishes [a failed check alongside a recovery](../../testsuite/tests/061-monitor-transitions.sh) from [a ledger error that aborts the write](../../testsuite/tests/062-monitor-ledger-error.sh). [063](../../testsuite/tests/063-monitor-email.sh) exercises grouped email, restart and lost replies with a [simulated mailbox](0108-five-minute-water-monitoring/README.md#simulated-email-delivery). Production integration remains open.
 
+[065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook over one hour and three days of sensor readings, then repeats the three-day case with 24 committed transitions.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Partial |

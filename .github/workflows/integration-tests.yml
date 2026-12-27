@@ -45,7 +45,14 @@ jobs:
         run: ./run-all.sh --no-rebuild --skip-browser
 
       - name: Report fixed-clock monitor evaluation times
-        run: grep '^Monitor evaluation ' /tmp/test-060-pre-commit-monitor.log >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          {
+            grep '^Monitor evaluation ' /tmp/test-060-pre-commit-monitor.log
+            echo
+            echo 'Quiet water monitor: median of three fresh processes per mode (debug image).'
+            echo
+            grep '^|' /tmp/test-065-monitor-cost.log
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Export tested images
         run: |

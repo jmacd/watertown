@@ -11,6 +11,7 @@ use datafusion::prelude::DataFrame;
 use provider::FactoryContext;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tinyfs::arrow::{ForArrow, ParquetExt};
 use tinyfs::{EntryType, Error, Result, ResultExt, WD};
 
@@ -22,6 +23,12 @@ pub struct AlertEvaluation {
     pub failed_checks: Vec<String>,
     pub transitions: usize,
     pub latest_transition: Option<i64>,
+    #[serde(skip)]
+    pub ledger_rows: usize,
+    #[serde(skip)]
+    pub ledger_elapsed: Duration,
+    #[serde(skip)]
+    pub checks_elapsed: Duration,
     #[serde(skip)]
     report_id: tinyfs::FileID,
     #[serde(skip)]
@@ -133,10 +140,10 @@ async fn read_prior(
     context: &FactoryContext,
     name: &str,
     pond: &str,
-) -> Result<HashMap<String, Prior>> {
+) -> Result<(HashMap<String, Prior>, usize)> {
     let mut states = HashMap::<String, Prior>::new();
     let Some(frame) = ledger_frame(root, context, name).await? else {
-        return Ok(states);
+        return Ok((states, 0));
     };
     let batches = frame
         .select_columns(&["transaction_sequence", "pond", "check_id", "kind", "active"])
@@ -150,6 +157,7 @@ async fn read_prior(
             .map_other_context(format!("decode alert ledger /{name}"))?;
         rows.extend(decoded);
     }
+    let row_count = rows.len();
     rows.sort_unstable_by_key(|row| row.transaction_sequence);
     for row in rows {
         if row.pond != pond || !(1..context.txn_seq).contains(&row.transaction_sequence) {
@@ -179,7 +187,7 @@ async fn read_prior(
     if states.is_empty() {
         return Err(Error::Other(format!("empty existing alert ledger /{name}")));
     }
-    Ok(states)
+    Ok((states, row_count))
 }
 
 impl MonitorConfig {
@@ -198,11 +206,14 @@ impl MonitorConfig {
             ));
         }
         let root = context.root().await?;
-        let mut prior = read_prior(&root, context, ledger, &self.pond).await?;
+        let started = Instant::now();
+        let (mut prior, ledger_rows) = read_prior(&root, context, ledger, &self.pond).await?;
         let mut latest_transition = prior
             .values()
             .map(|state| state.condition.sequence.max(state.monitor.sequence))
             .max();
+        let ledger_elapsed = started.elapsed();
+        let started = Instant::now();
         let mut failed_checks = Vec::new();
         let mut rows = Vec::new();
         let mut checks = Vec::with_capacity(self.checks.len());
@@ -258,6 +269,7 @@ impl MonitorConfig {
                 reading: status,
             });
         }
+        let checks_elapsed = started.elapsed();
         if !rows.is_empty() {
             _ = root
                 .write_series_from_items(ledger, &rows, Some("timestamp"))
@@ -269,6 +281,9 @@ impl MonitorConfig {
             failed_checks,
             transitions: rows.len(),
             latest_transition,
+            ledger_rows,
+            ledger_elapsed,
+            checks_elapsed,
             report_id: context.file_id,
             ledger: ledger.to_owned(),
             snapshot: Snapshot {

@@ -161,10 +161,43 @@ sixteen transitions in seven messages:
 The fixture uses synthetic Parquet inputs and a fixed clock. The alert
 delivery path remains confined to the test producer.
 
+### Quiet tick cost
+
+[065](../../../testsuite/tests/065-monitor-cost.sh) compares ordinary
+Steward writes with writes that run the six water checks. Both paths
+poll an empty active log. The fixture samples every 30 seconds and
+compares three cases:
+
+| Sensor history | Readings per channel | Prior transitions |
+|---|---:|---:|
+| One hour | 120 | 0 |
+| Three days | 8,640 | 0 |
+| Same three days | 8,640 | 24 |
+
+The last pond replays twelve pressure alarm and recovery pairs through
+the hook before measurement. Each transition has its own commit. The
+alternating five-minute pressure blocks exercise ledger growth; they
+do not estimate the site's incident rate. Both three-day runs must
+produce the same decisions and evidence at the final instant.
+
+The container job reports medians of three pairs after a warm-up pair,
+with a fresh process per write. The paired difference is the median of
+hooked minus plain transaction time within each pair. The transaction
+timer starts before opening the write and stops when commit returns.
+The hook timer includes ledger reconstruction and check evaluation,
+reported separately. Timing excludes pond open, fixture setup, delivery
+and backup. The checks assert window sizes and no new commits, not a
+wall-clock threshold.
+
+These are debug-image measurements over synthetic Parquet inputs. The
+sensor files have one version each. Production OTLP decoding, derived
+queries, storage latency and the cost of longer histories need separate
+measurements.
+
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. Measure the [Steward transaction cost](../0111-pre-commit-hooks/pre-commit-hooks-plan.md#first-experiment-and-acceptance-criteria) with representative sensor and transition history.
+2. Review [quiet tick cost](#quiet-tick-cost) alongside the [Steward transaction experiment](../0111-pre-commit-hooks/README.md) before deciding whether to change how the monitor reads prior transitions.
 3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents
