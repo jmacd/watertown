@@ -11,6 +11,9 @@ use steward::Ship;
 use tinyfs::arrow::ParquetExt;
 use tlogfs::PondUserMetadata;
 
+#[path = "read_after_write/pre_commit.rs"]
+mod pre_commit;
+
 fn meta(label: &str) -> PondUserMetadata {
     PondUserMetadata::new(vec!["test".into(), label.into()])
 }

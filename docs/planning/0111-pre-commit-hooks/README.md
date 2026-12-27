@@ -1,6 +1,6 @@
 # 0111 - Steward pre-commit hooks
 
-**Proposed** · First record: 2026-12-27 (UTC)
+**Partial** · First record: 2026-12-27 (UTC)
 
 Can a factory read observations just written by another factory and append
 derived records in the same commit? The first use is [monitoring](../0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery).
@@ -14,8 +14,23 @@ and post-commit work. [0102](../0102-post-commit-monitoring/README.md) uses
 a fresh committed snapshot for read-only monitoring. The existing
 [read-after-write fixture](../../../crates/steward/tests/read_after_write_test.rs)
 demonstrates the underlying transaction behavior for a native series.
-Automatic pre-commit dispatch and the monitor transition ledger are proposed.
-Publication, email and delivery acknowledgments remain outside the hook.
+
+The first increment of [the proposal](https://github.com/jmacd/watertown/commit/88830e8a)
+is on the development branch. A local producer calls
+[`Ship::begin_write_with_hooks`](../../../crates/steward/src/ship.rs) with
+names under `/system/precommit/` and one evaluation time. Steward captures
+the committed configuration at begin and [runs the selected hooks](../../../crates/steward/src/guard/pre_commit.rs)
+in name order before deciding whether the write changed anything. Ordinary
+writes and replay keep their existing paths.
+
+The [integration fixture](../../../crates/steward/tests/read_after_write/pre_commit.rs)
+is the only eligible factory. It queries a native series, records a change
+in freshness and exercises rollback after a second hook reads the pending
+result. Quiet ticks can record an overdue transition without a new sample.
+Measuring the extra time under the writer lock, comparing real monitor
+inputs and implementing the [0108 alert ledger](../0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery)
+remain open. Publication, email and delivery acknowledgments stay outside
+the hook.
 
 ## Original documents
 

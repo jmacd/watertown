@@ -5,6 +5,7 @@
 //! Steward Transaction Guard - Wraps tlogfs transaction with audit logging
 
 mod post_commit;
+mod pre_commit;
 mod reserved_nodes;
 
 use crate::{
@@ -61,6 +62,7 @@ pub struct StewardTransactionGuard<'a> {
     /// Number of pending samples successfully added to this transaction.
     emitted_usage: usize,
     expected_content_roots: Option<ExpectedContentRoots>,
+    pre_commit_hooks: Vec<pre_commit::Hook>,
     /// When set, [`Self::commit`] skips factory execution and remote publication.
     ///
     /// A staged capsule import recreates namespace content that includes
@@ -99,6 +101,7 @@ impl<'a> StewardTransactionGuard<'a> {
             pending_usage,
             emitted_usage: 0,
             expected_content_roots: None,
+            pre_commit_hooks: Vec::new(),
             suppress_post_commit: false,
         }
     }
@@ -446,27 +449,12 @@ impl<'a> StewardTransactionGuard<'a> {
             self.txn_meta.user.txn_id, args_fmt
         );
 
-        // Calculate duration for recording
-        let duration_ms = self.start_time.elapsed().as_millis() as i64;
-
-        let quiescent = if let Some(data_tx) = self.data_tx.as_ref() {
-            data_tx
-                .state()?
-                .coherence_state()
-                .ensure_quiescent()
-                .map_err(tlogfs::TLogFSError::from)
-                .map_err(StewardError::DataInit)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = quiescent {
+        // Hooks can turn an idle tick into a real write. Finish them before
+        // checking for pending changes or computing the authoritative roots.
+        if let Err(error) = self.ensure_quiescent_and_run_hooks().await {
             return Err(self.abort_preserving(error).await);
         }
-
-        // Step 1: Transaction metadata was already provided at begin().
-        // (Legacy per-import watermark callbacks were removed alongside
-        // the chunked-parquet remote factory in D4.5; cross-pond import
-        // is planned for D5 via row-level `pond_id` partitioning.)
+        let duration_ms = self.start_time.elapsed().as_millis() as i64;
 
         // Incremental content tree (Phase 2, Approach A): persist the pond's
         // node manifest into the reserved index node as part of this same

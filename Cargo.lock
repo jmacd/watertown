@@ -7687,6 +7687,7 @@ dependencies = [
  "fs2",
  "futures",
  "hex",
+ "linkme",
  "log",
  "object_store",
  "parquet",

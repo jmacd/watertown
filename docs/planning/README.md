@@ -235,11 +235,11 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 ## Pre-commit hooks
 
-[0111](0111-pre-commit-hooks/README.md) proposes running an eligible factory inside the producer's write transaction before Steward prepares the commit. The first use is to commit observations and monitor transitions together. Publication, notification and backup follow the local commit.
+[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. A test factory derives freshness transitions in the producer's transaction, including on idle ticks. The monitoring and email integration remains open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
-| 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Proposed |
+| 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Partial |
 
 ## Current references
 
