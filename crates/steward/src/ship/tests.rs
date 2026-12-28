@@ -3,7 +3,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use query_foundation::metrics::ObjectStoreMetrics;
+use std::sync::Arc;
 use tempfile::tempdir;
+
+impl Ship {
+    /// Start measuring data-store reads after a fresh load of the same snapshot.
+    pub(crate) async fn meter_data_reads(&mut self) -> Result<Arc<ObjectStoreMetrics>> {
+        use deltalake::DeltaTableBuilder;
+        use query_foundation::testkit::InstrumentedObjectStore;
+
+        let metrics = Arc::new(ObjectStoreMetrics::default());
+        let table = self.data_persistence().table();
+        let store = InstrumentedObjectStore::new(table.object_store(), metrics.clone())
+            .with_ordered_listing();
+        let url = url::Url::parse("memory:///")?;
+        let measured = DeltaTableBuilder::from_url(url.clone())?
+            .with_storage_backend(Arc::new(store), url)
+            .load()
+            .await?;
+        assert_eq!(measured.version(), table.version());
+        self.data_persistence_mut().set_table(measured);
+        metrics.reset();
+        Ok(metrics)
+    }
+}
 
 #[tokio::test]
 async fn test_ship_commit_transaction() {

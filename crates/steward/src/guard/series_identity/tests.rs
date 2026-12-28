@@ -2,11 +2,254 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{PondUserMetadata, Ship};
+use crate::{PondUserMetadata, Ship, StewardTransactionGuard};
+use arrow_array::{RecordBatch, record_batch};
+use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use tinyfs::EntryType;
-use tokio::io::AsyncWriteExt;
-use utilities::test_helpers::generate_parquet_with_timestamps;
+use tinyfs::{FileID, RecordName, arrow::ParquetExt};
+use utilities::test_helpers::generate_parquet_from_batch;
+
+const CHECKS: [&str; 6] = ["pressure", "well", "tank", "chlorine", "leak", "ph"];
+const CUTOFF: i64 = 500;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+struct Decision {
+    producer_seq: i64,
+    timestamp: i64,
+    active: bool,
+}
+
+impl Decision {
+    fn batch(self) -> RecordBatch {
+        record_batch!(
+            ("producer_seq", Int64, [self.producer_seq]),
+            ("timestamp", Int64, [self.timestamp]),
+            ("active", Boolean, [self.active])
+        )
+        .expect("decision batch")
+    }
+
+    fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+        let (_, batches) = tlogfs::series_identity::decode_table_series_leaf(bytes)?;
+        assert_eq!(batches.len(), 1);
+        let rows: Vec<Self> = serde_arrow::from_record_batch(&batches[0])?;
+        assert_eq!(rows.len(), 1);
+        Ok(rows[0])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heads {
+    decision: Decision,
+    observation: Decision,
+    through_cutoff: Option<Decision>,
+}
+
+struct Prefix {
+    id: FileID,
+    identity: String,
+    through: u64,
+    heads: Heads,
+}
+
+impl Prefix {
+    async fn capture(tx: &StewardTransactionGuard<'_>, id: FileID) -> anyhow::Result<Self> {
+        let identity = tx
+            .provider_context()?
+            .table_series_identity(id)
+            .await?
+            .expect("committed series");
+        let (heads, through) = Heads::replay(tx, id).await?;
+        Ok(Self {
+            id,
+            identity,
+            through,
+            heads,
+        })
+    }
+
+    async fn extend(
+        &mut self,
+        tx: &StewardTransactionGuard<'_>,
+        current: String,
+        metrics: &ObjectStoreMetrics,
+    ) -> anyhow::Result<()> {
+        let context = tx.provider_context()?;
+        metrics.reset();
+        let suffix = context
+            .verified_table_suffix(self.id, &self.identity, self.through, &current)
+            .await?
+            .expect("verified extension");
+        let [last] = suffix.as_slice() else {
+            anyhow::bail!("expected one new version, got {}", suffix.len());
+        };
+        let metadata = metrics.snapshot();
+        assert_eq!(files_read(&metadata, self.id.node_id()), 1, "{metadata:?}");
+        assert_eq!(metadata.opened_objects.len(), 1, "{metadata:?}");
+
+        metrics.reset();
+        let payload = context
+            .persistence
+            .read_file_version(self.id, last.record_name())
+            .await?;
+        assert_eq!(metadata.opened_objects, metrics.snapshot().opened_objects);
+        assert_eq!(
+            last.blake3.as_deref(),
+            Some(blake3::hash(&payload).to_hex().as_str())
+        );
+        self.heads.append(Decision::decode(&payload)?);
+        self.through = last.version;
+        self.identity = current;
+        Ok(())
+    }
+}
+
+impl Heads {
+    // Independent reference: decode every inline version and sort by each key.
+    async fn replay(tx: &StewardTransactionGuard<'_>, id: FileID) -> anyhow::Result<(Self, u64)> {
+        let mut rows = Vec::new();
+        let records = tx.query_records(id).await?;
+        let through = records.len() as u64;
+        for (index, record) in records.into_iter().rev().enumerate() {
+            assert_eq!(record.version, index as i64 + 1, "one row per version");
+            rows.push(Decision::decode(
+                record.content.as_deref().expect("inline decision"),
+            )?);
+        }
+        rows.sort_by_key(|row| row.producer_seq);
+        let decision = *rows.last().expect("seed decision");
+        rows.sort_by_key(|row| (row.timestamp, row.producer_seq));
+        let observation = *rows.last().expect("seed observation");
+        let through_cutoff = rows
+            .iter()
+            .rev()
+            .find(|row| row.timestamp <= CUTOFF)
+            .copied();
+        Ok((
+            Self {
+                decision,
+                observation,
+                through_cutoff,
+            },
+            through,
+        ))
+    }
+
+    fn append(&mut self, row: Decision) {
+        assert!(row.producer_seq > self.decision.producer_seq);
+        self.decision = row;
+        // For equal event times the greater producer sequence wins.
+        if row.timestamp >= self.observation.timestamp {
+            self.observation = row;
+        }
+        if row.timestamp <= CUTOFF
+            && self
+                .through_cutoff
+                .is_none_or(|old| row.timestamp >= old.timestamp)
+        {
+            self.through_cutoff = Some(row);
+        }
+    }
+}
+
+fn files_read(work: &ObjectStoreMetricsSnapshot, node: impl std::fmt::Display) -> usize {
+    let prefix = format!("node-{node}-");
+    work.opened_objects
+        .iter()
+        .filter(|path| {
+            path.rsplit('/')
+                .next()
+                .is_some_and(|file| file.starts_with(&prefix))
+        })
+        .count()
+}
+
+async fn changes(
+    tx: &StewardTransactionGuard<'_>,
+    saved: &[Prefix],
+    metrics: &ObjectStoreMetrics,
+) -> anyhow::Result<Vec<(usize, String)>> {
+    let context = tx.provider_context()?;
+    metrics.reset();
+    let mut changed = Vec::new();
+    for (index, prefix) in saved.iter().enumerate() {
+        let current = context
+            .table_series_identity(prefix.id)
+            .await?
+            .expect("committed series");
+        if current != prefix.identity {
+            changed.push((index, current));
+        }
+    }
+    let discovery = metrics.snapshot();
+    assert_eq!(
+        files_read(&discovery, tinyfs::LOG_NODE_UUID),
+        1,
+        "{discovery:?}"
+    );
+    assert_eq!(discovery.opened_objects.len(), 1, "{discovery:?}");
+    Ok(changed)
+}
+
+// The grouped control can use MAX(version) only because this producer writes
+// one nonempty decision per unique version, in producer order.
+async fn check_grouped_heads(
+    tx: &StewardTransactionGuard<'_>,
+    saved: &[Prefix],
+    metrics: &ObjectStoreMetrics,
+) -> anyhow::Result<ObjectStoreMetricsSnapshot> {
+    #[derive(Deserialize)]
+    struct Head {
+        node_id: String,
+        version: i64,
+    }
+
+    let context = tx.provider_context()?;
+    let first = saved[0].id;
+    let nodes = saved
+        .iter()
+        .map(|p| format!("'{}'", p.id.node_id()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT node_id, MAX(version) AS version FROM delta_table \
+         WHERE pond_id = '{}' AND part_id = '{}' AND node_id IN ({nodes}) GROUP BY node_id",
+        first.pond_id(),
+        first.part_id()
+    );
+    metrics.reset();
+    let batches = context
+        .datafusion_session
+        .sql(&sql)
+        .await?
+        .collect()
+        .await?;
+    let grouped = metrics.snapshot();
+    let mut versions = BTreeMap::new();
+    for batch in batches {
+        for head in serde_arrow::from_record_batch::<Vec<Head>>(&batch)? {
+            assert!(versions.insert(head.node_id, head.version).is_none());
+        }
+    }
+    assert_eq!(versions.len(), saved.len());
+    metrics.reset();
+    for answer in saved {
+        let version = u64::try_from(versions[&answer.id.node_id().to_string()])?;
+        assert_eq!(version, answer.through);
+        let bytes = context
+            .persistence
+            .read_file_version(answer.id, RecordName::first(version))
+            .await?;
+        assert_eq!(Decision::decode(&bytes)?, answer.heads.decision);
+    }
+    let fetch = metrics.snapshot();
+    for answer in saved {
+        assert_eq!(files_read(&fetch, answer.id.node_id()), 1, "{fetch:?}");
+    }
+    Ok(grouped)
+}
 
 #[tokio::test]
 async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Result<()> {
@@ -18,64 +261,71 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
     let root = tx.root().await?;
     _ = root.create_dir_path("/alerts").await?;
     let mut files = Vec::new();
-    for index in 0..6 {
-        let name = format!("/alerts/{index}.series");
-        let mut writer = root
-            .async_writer_path_with_type(&name, EntryType::TablePhysicalSeries)
+    for check in CHECKS {
+        let name = format!("/alerts/{check}.series");
+        let first = Decision {
+            producer_seq: 10,
+            timestamp: 1000,
+            active: check == "well",
+        };
+        _ = root
+            .write_series_from_batch(&name, &first.batch(), None)
             .await?;
-        writer
-            .write_all(&generate_parquet_with_timestamps(vec![(
-                1000,
-                index as f64,
-            )])?)
-            .await?;
-        _ = writer.infer_temporal_bounds().await?;
         files.push(root.get_node_path(&name).await?.id());
     }
     _ = tx.commit().await?;
 
+    drop(ship);
     let active = files[0];
-    let seed = generate_parquet_with_timestamps(vec![(2000, 1.0)])?;
-    let late = generate_parquet_with_timestamps(vec![(500, 2.0)])?;
     let mut retained = 1;
     let mut baseline = None;
-    for count in [10_u64, 100, 1_000] {
+    for (step, count) in [10_u64, 100, 1_000].into_iter().enumerate() {
+        let mut ship = Ship::open_pond(&path).await?;
         // Grow version count without a separate commit or a cold scan per leaf.
         let tx = ship.begin_write(&meta).await?;
         let state = tx.state()?;
-        for _ in retained..count {
+        for version in retained + 1..=count {
+            let seed = Decision {
+                producer_seq: version as i64 * 10,
+                timestamp: 2000,
+                active: false,
+            };
+            let bytes = generate_parquet_from_batch(seed.batch())?;
             _ = state
-                .store_file_series_from_parquet(active, &seed, None)
+                .store_file_series_from_parquet(active, &bytes, None)
                 .await?;
         }
         _ = tx.commit().await?;
         let tx = ship.begin_write(&meta).await?;
-        let mut before = Vec::new();
+        let mut saved = Vec::new();
         for &id in &files {
-            before.push(
-                tx.provider_context()?
-                    .table_series_identity(id)
-                    .await?
-                    .expect("series"),
-            );
+            saved.push(Prefix::capture(&tx, id).await?);
         }
+        let late = Decision {
+            producer_seq: count as i64 * 10 + 1,
+            timestamp: CUTOFF,
+            active: true,
+        };
         _ = tx
             .state()?
-            .store_file_series_from_parquet(active, &late, None)
+            .store_file_series_from_parquet(
+                active,
+                &generate_parquet_from_batch(late.batch())?,
+                None,
+            )
             .await?;
         _ = tx.commit().await?;
         retained = count + 1;
         drop(ship);
 
-        ship = Ship::open_pond(&path).await?;
+        let mut ship = Ship::open_pond(&path).await?;
+        let metrics = ship.meter_data_reads().await?;
         let tx = ship.begin_read(&meta).await?;
-        let context = tx.provider_context()?;
-        let mut after = Vec::new();
-        for &id in &files {
-            after.push(context.table_series_identity(id).await?.expect("series"));
-        }
-        assert_eq!(before[1..], after[1..]);
-        assert_ne!(before[0], after[0]);
+        let mut changed = changes(&tx, &saved, &metrics).await?;
+        assert_eq!(changed.len(), 1);
+        let (index, current) = changed.pop().expect("one change");
+        let prefix = &mut saved[index];
+        assert_eq!(prefix.id, active);
         let reads = tx.parent_snapshot.map_reads.load(Ordering::Relaxed);
         assert!(reads > 0);
         assert_eq!(
@@ -84,23 +334,56 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
             "after {count} versions"
         );
 
-        let suffix = tx
-            .provider_context()?
-            .verified_table_suffix(active, &before[0], count, &after[0])
-            .await?
-            .expect("verified extension");
-        assert_eq!(suffix.len(), 1);
-        assert_eq!(suffix[0].version, retained);
-        let payload = context
-            .persistence
-            .read_file_version(active, suffix[0].record_name())
-            .await?;
-        assert_eq!(payload, late);
+        prefix.extend(&tx, current, &metrics).await?;
+        assert_eq!(prefix.through, retained);
+        assert_eq!(prefix.heads.decision, late);
+        assert_eq!(prefix.heads.through_cutoff, Some(late));
+        assert_eq!(prefix.heads.observation.producer_seq, count as i64 * 10);
+        assert!(!prefix.heads.observation.active);
+        assert!(
+            saved[1].heads.decision.active,
+            "the original well alarm remains open"
+        );
         assert_eq!(
             reads,
             tx.parent_snapshot.map_reads.load(Ordering::Relaxed),
             "rechecking the series from another provider context reread a map path"
         );
+        _ = tx.commit().await?;
+
+        let tx = ship.begin_read(&meta).await?;
+        assert!(changes(&tx, &saved, &metrics).await?.is_empty());
+        _ = tx.commit().await?;
+
+        let tx = ship.begin_read(&meta).await?;
+        let grouped = check_grouped_heads(&tx, &saved, &metrics).await?;
+        _ = tx.commit().await?;
+
+        let tx = ship.begin_read(&meta).await?;
+        metrics.reset();
+        let mut decoded = 0;
+        for answer in &saved {
+            let (reference, rows) = Heads::replay(&tx, answer.id).await?;
+            assert_eq!(
+                answer.heads, reference,
+                "{} after {count} versions",
+                answer.id
+            );
+            decoded += rows;
+        }
+        let full = metrics.snapshot();
+        assert_eq!(decoded, retained + 5);
+        assert_eq!(
+            files_read(&full, active.node_id()),
+            1 + 2 * (step + 1),
+            "{full:?}"
+        );
+        assert!(
+            files[1..]
+                .iter()
+                .all(|id| files_read(&full, id.node_id()) == 1)
+        );
+        assert_eq!(grouped.opened_objects, full.opened_objects);
         _ = tx.commit().await?;
     }
     Ok(())
