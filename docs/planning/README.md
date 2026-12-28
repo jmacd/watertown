@@ -253,7 +253,7 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 ## Ordered appends and latest-row reads
 
-[0112](0112-ordered-appends/README.md) asks when the last appended row is also the latest observation. The proposal separates a writer's verified order from a consumer's late-data policy. Its first cost target is to read the latest state of six independently changing series without enumerating their histories.
+**2026-12-28 UTC · [0112: End-to-end incremental query planning](0112-ordered-appends/README.md#end-to-end-incremental-query-planning).** The agreed direction connects Parquet statistics, TLogFS version metadata and Delta Lake pruning with Steward's existing manifest lookups. Ordered appends and latest-row reads are the first use case. Start by recovering unchanged alert state without enumerating ledger history or reading ledger payloads.
 
 The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md) proposes inheriting the series contract while generating fresh evidence for each append. [Case 105](../../testsuite/tests/105-instrument-deployment.sh) distinguishes raw instrument history from the readings that belong to a deployment.
 

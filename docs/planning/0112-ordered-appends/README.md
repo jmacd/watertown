@@ -21,12 +21,10 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
-**Current direction:** [Reuse the incremental commit and pull paths](#reuse-the-incremental-paths)
-before choosing a new index. Look up the last decision by append position.
-Use [version ranges](#incremental-range-index) to find the latest observation.
-The [six-series control](#six-heads-after-reopen) separates finding those
-positions from reading their payloads. Both experiments run only in tests.
-Existing ponds keep their current semantics.
+**2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
+The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
+[passed in CI at `2b2e4f4a`](https://github.com/jmacd/watertown/actions/runs/52223548460/job/161494815996).
+Both run only in tests. The production read path remains unchanged.
 
 **2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
 develops the distinction between facts about an append, obligations of
@@ -37,6 +35,41 @@ future writers and an operator's choice of site readings. It follows
 [passed in CI](https://github.com/jmacd/watertown/actions/runs/52205459570/job/161436813593)
 with today's inclusive joins. Exclusive handoffs and contract inheritance
 remain proposals.
+
+## End-to-end incremental query planning
+
+**Decision, 2026-12-28 UTC.** Make the work of discovering and reading
+an append depend on what changed and what the query needs. Start with
+ordered appends and latest-row reads. The alert monitor is the first
+client; the shared storage and query layers own the optimization.
+
+Carry evidence up from the writer. Push query constraints down before
+opening the objects they can exclude.
+
+| Layer | Evidence from the write | Use at read time |
+|---|---|---|
+| Parquet | Schema, row-group statistics and any verified key order | Read the required columns and candidate row groups. Apply the exact filter to their rows. |
+| TLogFS | Record identity, logical leaf, time column, precision and known event-time range | Select live versions before opening their payloads. Keep candidates whose ranges are unknown. |
+| Delta Lake | Committed files, pond and directory partitions, node and version statistics | Restrict the scan to the caller's snapshot and eliminate unrelated files before reading records. |
+
+Use [Steward's existing manifest map and append proofs](#reuse-the-incremental-paths)
+to recognize unchanged inputs and verified extensions across transactions.
+An inline table's footer is inside the Delta record. Carry enough evidence
+outward to skip that record without reading the footer first. A range
+alone never establishes row order.
+
+**First milestone: a quiet tick.** With a verified prior result, unchanged
+ledger and recipe, and no pending ledger writes, recover the same state as
+full replay with **zero historical versions enumerated, zero segment
+lookups and zero ledger payload reads**. Still evaluate the current
+observations and their freshness. Count the work of finding the snapshot
+and checking identity, even on a hit.
+
+Then [compare one append and restart](#compare-two-uses-of-the-same-prefix)
+at 10, 100 and 1,000 versions. Check the last decision by producer sequence
+and the latest eligible observation by event time against their respective
+full reads. Keep late arrivals, ties and read failures visible. Choose
+the ledger layout and any additional persistent index from those results.
 
 ## Reestablishing a single writer
 
