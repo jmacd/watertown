@@ -29,10 +29,20 @@ use utilities::sprintr::{attributes, reason};
 use tinyfs::unique_json;
 
 attributes! {
-    /// Host log whose bytes were rejected
+    /// Host log being ingested
     source_path: str = "watertown.ingest.source";
-    /// Destination series for the rejected append
+    /// Destination series in the pond
     destination: str = "watertown.ingest.destination";
+    /// File decision before writing or skipping a range
+    decision: str = "watertown.ingest.decision";
+    /// Size observed when the host files were enumerated
+    observed_size: u64 = "watertown.ingest.observed_bytes";
+    /// Bytes withheld from the end of an active log until the line is complete
+    deferred: u64 = "watertown.ingest.deferred_bytes";
+    /// Versions closed successfully in this transaction, before commit
+    staged: u64 = "watertown.ingest.versions_staged";
+    /// Host archive matched to the previous active log by its tracked prefix
+    archive: str = "watertown.ingest.archive";
     /// Absolute byte offset of the rejected record in the host log
     record_offset: u64 = "watertown.ingest.record_offset";
     /// One-based line within the proposed append
@@ -49,6 +59,39 @@ attributes! {
     expected_prefix: str = "watertown.ingest.expected_prefix";
     /// Prefix observed before the append
     actual_prefix: str = "watertown.ingest.actual_prefix";
+}
+
+fn record_selection(
+    source: &std::path::Path,
+    action: &str,
+    start: u64,
+    available: usize,
+    selected: usize,
+) {
+    utilities::pond_trace_event!(
+        "ingest {}: {} [{}, {}), {} bytes deferred",
+        source_path = source.to_string_lossy().as_ref(),
+        decision = match (available, selected) {
+            (0, _) => "empty",
+            (_, 0) => "defer_partial_line",
+            _ => action,
+        },
+        start_offset = start,
+        end_offset = start + selected as u64,
+        deferred = (available - selected) as u64
+    );
+}
+
+fn record_comparison(host: &HostFileState, prior: &PondFileState, action: &str) {
+    utilities::pond_trace_event!(
+        "ingest {}: {}, {} bytes at offset {}",
+        source_path = host.path.to_string_lossy().as_ref(),
+        decision = action,
+        observed_size = host.size,
+        start_offset = prior.cumulative_size;
+        utilities::recording::file = prior.node_id.to_string(),
+        utilities::recording::file_version = prior.version
+    );
 }
 
 /// Logfile ingest factory subcommands
@@ -652,6 +695,7 @@ async fn write_ingest_runs(
     if runs.peek().is_none() {
         return Ok(());
     }
+    let versions = runs.len();
     let file = root
         .open_file_for_write_with_type(pond_dest, EntryType::FilePhysicalSeries)
         .await?;
@@ -693,6 +737,14 @@ async fn write_ingest_runs(
         }
         writer.shutdown().await.map_other()?;
     }
+    utilities::pond_trace_event!(
+        "staged {} [{}, {}) into {} as {} versions",
+        source_path = source.to_string_lossy().as_ref(),
+        start_offset = source_offset,
+        end_offset = source_offset + content.len() as u64,
+        destination = pond_dest,
+        staged = versions as u64
+    );
     Ok(())
 }
 
@@ -803,6 +855,11 @@ async fn execute_registered(
             return execute_b3sum(&context, &config).await.map_err(Into::into);
         }
         Some(LogfileSubcommand::Pull) => {
+            utilities::pond_trace_event!(
+                "ingest {}: {}",
+                destination = config.pond_path.as_str(),
+                decision = "skip_pull"
+            );
             // Pull mode doesn't make sense for logfile-ingest - we only push from host to pond
             info!("logfile-ingest: 'pull' mode is a no-op (files only flow from host to pond)");
             return Ok(());
@@ -819,6 +876,13 @@ async fn execute_registered(
 
     // Step 1: Enumerate host files
     let host_files = enumerate_host_files(&config).await?;
+    if host_files.is_empty() {
+        utilities::pond_trace_event!(
+            "ingest {}: {}",
+            destination = config.pond_path.as_str(),
+            decision = "no_files_selected"
+        );
+    }
     info!(
         "Found {} host files ({} archived, {} active)",
         host_files.len(),
@@ -934,6 +998,12 @@ async fn execute_registered(
             };
 
             if might_be_rotated {
+                let reason = if host_active.size < pond_active.cumulative_size {
+                    "rotation_shrunk"
+                } else {
+                    "rotation_prefix_changed"
+                };
+                record_comparison(host_active, pond_active, reason);
                 // Find new archived files (not in pond) that might match
                 let new_archived: Vec<_> = host_files
                     .iter()
@@ -998,17 +1068,27 @@ async fn execute_registered(
                         // THEN: Rename the (now complete) active pond file to archived name
                         rename_pond_file(&context, &config, active_filename, archived_filename)
                             .await?;
+                        utilities::pond_trace_event!(
+                            "rotated {} to {} at tracked offset {}",
+                            source_path = host_active.path.to_string_lossy().as_ref(),
+                            archive = matched_archived.path.to_string_lossy().as_ref(),
+                            start_offset = pond_active.cumulative_size;
+                            utilities::recording::file = pond_active.node_id.to_string()
+                        );
 
                         info!(
                             "Renamed pond file: {} -> {}",
                             active_filename, archived_filename
                         );
                     } else {
+                        record_comparison(host_active, pond_active, "no_matching_archive");
                         warn!(
                             "Active file {} changed but no matching archived file found",
                             active_filename
                         );
                     }
+                } else {
+                    record_comparison(host_active, pond_active, "no_new_archives");
                 }
             }
         }
@@ -1263,11 +1343,13 @@ async fn process_active_file(
                 stats.appended.0 += 1;
                 stats.appended.1 += written;
             } else if host_file.size < pond_state.cumulative_size {
+                record_comparison(host_file, pond_state, "skip_shrunk");
                 warn!(
                     "Active file {} SHRUNK from {} to {} bytes - unexpected!",
                     filename, pond_state.cumulative_size, host_file.size
                 );
             } else {
+                record_comparison(host_file, pond_state, "skip_same_size");
                 debug!(
                     "Active file {} unchanged ({} bytes)",
                     filename, host_file.size
@@ -1317,6 +1399,7 @@ async fn process_archived_file(
             let host_hash = state.root_hash();
 
             if host_hash.to_hex().to_string() != pond_state.blake3 {
+                record_comparison(host_file, pond_state, "reject_changed_archive");
                 let host_hash_str = host_hash.to_hex().to_string();
                 return Err(tinyfs::Error::Other(format!(
                     "Archived file {} CHANGED - violates immutability assumption! \
@@ -1325,6 +1408,7 @@ async fn process_archived_file(
                 ))
                 .into());
             } else {
+                record_comparison(host_file, pond_state, "archive_verified");
                 debug!("Archived file {} unchanged", filename);
                 stats.unchanged.0 += 1;
                 stats.unchanged.1 += host_file.size;
@@ -1350,6 +1434,17 @@ async fn ingest_new_file(
         .ok_or_else(|| tinyfs::Error::Other("Invalid filename".to_string()))?;
 
     let content = ingestible_slice(config, &raw, final_file);
+    record_selection(
+        &host_file.path,
+        if final_file {
+            "new_archive"
+        } else {
+            "new_active"
+        },
+        0,
+        raw.len(),
+        content.len(),
+    );
 
     if content.is_empty() {
         debug!(
@@ -1475,6 +1570,13 @@ async fn ingest_append(
     // Withhold that fragment: the next tick sees it as growth and picks it up
     // once the line is complete.
     let new_content = ingestible_slice(config, &new_content, false);
+    record_selection(
+        &host_file.path,
+        "append",
+        pond_state.cumulative_size,
+        bytes_to_read,
+        new_content.len(),
+    );
     if new_content.is_empty() {
         debug!(
             "Append to {} contains no complete line yet ({} bytes buffered); deferring",
@@ -1585,6 +1687,13 @@ async fn append_to_active_pond_file(
         filename
     );
 
+    record_selection(
+        source,
+        "rotation_tail",
+        source_offset,
+        new_data.len(),
+        new_data.len(),
+    );
     write_ingest_runs(&root, config, new_data, &pond_dest, source, source_offset).await?;
 
     info!("Appended missed bytes to pond file: {}", pond_dest);
@@ -1708,6 +1817,105 @@ mod tests {
         f.write_all(bytes).unwrap();
         f.flush().unwrap();
         f
+    }
+
+    #[test]
+    fn recorded_ranges_distinguish_a_deferred_line_from_a_staged_append() {
+        use crate::factory::test_support::{create_test_environment, test_context};
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("ingest").enter();
+            runtime.block_on(async {
+                let (fs, provider) = create_test_environment().await;
+                let context = test_context(&provider, FileID::root());
+                let config = LogfileIngestConfig {
+                    archived_pattern: "active.*".into(),
+                    active_pattern: "active".into(),
+                    pond_path: "/logs".into(),
+                    timestamp_field: Some("ts".into()),
+                    timestamp_unit: TimestampUnit::Seconds,
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let first = b"{\"ts\":1}\n";
+                let mut host = HostFileState {
+                    path: dir.path().join("active"),
+                    size: 16,
+                    is_active: true,
+                };
+                std::fs::write(&host.path, b"{\"ts\":1}\n{\"ts\":2").unwrap();
+                assert_eq!(
+                    ingest_new_file(&context, &config, &host, false)
+                        .await
+                        .unwrap(),
+                    9
+                );
+                let prior = pond_state_for(first, true);
+                // The terminator arrives after enumeration. Only the next snapshot sees it.
+                std::fs::write(&host.path, b"{\"ts\":1}\n{\"ts\":2}\n").unwrap();
+                assert_eq!(
+                    ingest_append(&context, &config, &host, &prior)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                host.size = 18;
+                assert_eq!(
+                    ingest_append(&context, &config, &host, &prior)
+                        .await
+                        .unwrap(),
+                    9
+                );
+                let root = fs.root().await.unwrap();
+                assert_eq!(
+                    root.list_file_versions("/logs/active").await.unwrap().len(),
+                    2
+                );
+            });
+        });
+
+        let mut reader = Renderer::default();
+        let mut ranges = Vec::new();
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event.unwrap();
+            _ = reader.render(&event).unwrap();
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            let field = |key: &str| {
+                statement.refs.iter().find_map(|refs| {
+                    refs.get(key)
+                        .map(|binding| event.args[binding.argument].clone())
+                })
+            };
+            if let Some(start) = field("watertown.ingest.start_offset") {
+                ranges.push((
+                    start,
+                    field("watertown.ingest.end_offset").unwrap(),
+                    field("watertown.ingest.decision"),
+                    field("watertown.ingest.deferred_bytes"),
+                    field("watertown.ingest.versions_staged"),
+                ));
+            }
+        }
+        let action = |s: &str| Some(Argument::String(s.to_owned()));
+        let n = Argument::Unsigned;
+        assert_eq!(
+            ranges,
+            [
+                (n(0), n(9), action("new_active"), Some(n(7)), None),
+                (n(0), n(9), None, None, Some(n(1))),
+                (n(9), n(9), action("defer_partial_line"), Some(n(7)), None),
+                (n(9), n(18), action("append"), Some(n(0)), None),
+                (n(9), n(18), None, None, Some(n(1))),
+            ]
+        );
     }
 
     #[test]
