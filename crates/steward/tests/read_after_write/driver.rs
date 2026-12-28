@@ -5,6 +5,7 @@
 //! Test-image producer. Each invocation opens the pond for one transaction.
 
 mod fixture;
+mod ledger_reads;
 mod monitor;
 
 use arrow_array::record_batch;
@@ -16,6 +17,10 @@ async fn main() -> anyhow::Result<()> {
     let mut ship = Ship::open_pond(std::env::var("POND")?).await?;
     let args: Vec<String> = std::env::args().collect();
     let (hooks, time, value) = match &args[1..] {
+        [op] if op == "ledger-id" => return ledger_reads::identity(&mut ship).await,
+        [op, count, prior] if op == "ledger-reads" => {
+            return ledger_reads::measure(&mut ship, count.parse()?, prior).await;
+        }
         [op] if op == "configure" => return fixture::configure(&mut ship).await,
         [op, path] if op == "monitor-config" || op == "alert-config" => {
             return monitor::configure(&mut ship, path, op == "alert-config").await;
@@ -41,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!(
             "expected configure, idle MICROS, (sample|fail) MICROS VALUE, \
              (monitor-config|alert-config) FILE, (ingest|snapshot|baseline|measure) MICROS, \
-             or notify MICROS DIRECTORY (ok|offline|lost-reply|stale-status)"
+             notify MICROS DIRECTORY (ok|offline|lost-reply|stale-status), \
+             ledger-id, or ledger-reads COUNT PRIOR"
         ),
     };
     let time = time.parse::<i64>()?;

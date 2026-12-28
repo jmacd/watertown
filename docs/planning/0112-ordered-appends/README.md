@@ -23,8 +23,9 @@ even when sensor observations arrive late.
 
 **2026-12-28 UTC · [Verified appends](#extending-a-saved-result).**
 The experimental alert hook can [reuse an unchanged ledger](#reuse-on-a-quiet-tick)
-and process only the new transitions after a verified append. The
-physical cost of locating the committed snapshot remains open.
+and process only the new transitions after a verified append.
+[Measuring Delta reads](#measuring-delta-reads) separates the cost of
+finding the committed snapshot from fetching the new record.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -133,6 +134,39 @@ holds five series fixed, grows one to 10, 100 and 1,000 versions and
 reopens the pond after a single late append at each size. It checks
 map-node reads and exact suffix membership. Seeding many versions in one
 commit isolates version count from the cost of opening many Delta files.
+
+### Measuring Delta reads
+
+The [case 065 probe](../../../crates/steward/tests/read_after_write/ledger_reads.rs)
+holds the change at one transition and grows the ledger to **2, 8 and
+24 separately committed versions**. It saves the series identity before
+each measured append. A fresh process reopens the on-disk Delta table
+through the [instrumented object store](../../../crates/query-foundation/src/testkit.rs)
+and checks that the snapshot version agrees with the ordinary open.
+These reads take place outside the timing samples.
+
+| Phase | Question |
+|---|---|
+| Open Delta | How much of `_delta_log` does a data-table reopen read? |
+| Resolve path | What does opening the read transaction and locating `/alerts.series` cost? |
+| Series identity | How many `.pond-commit-log` objects does finding the current tip open? |
+| Suffix metadata | How many ledger objects does the version predicate reach? |
+| Exact payload | Which objects supply the last record's bytes? |
+| Full listing | Can a fresh session see all the ledger objects and identify the same final record? |
+
+The [CI report](../../../.github/workflows/integration-tests.yml) counts
+distinct files with successful data reads per phase. A ranged GET counts
+toward total GETs. Bytes include metadata such as Parquet footers. A
+file may appear in several phases. The probe checks the exact payload's
+length and hash and requires the control to read every ledger file.
+The optimized phases report their actual counts so a growing scan stays
+visible even when the right row comes back.
+
+This measures requests at the Delta store, not disk-cache misses or the
+entire command. The initial pond open, control table, local manifest map,
+checkpoint file and sensor queries are outside the meter. The exact
+payload phase reads one inline version directly; it does not price all
+the inner Parquet reads a SQL query might make.
 
 ## Reestablishing a single writer
 

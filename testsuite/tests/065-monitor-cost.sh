@@ -93,7 +93,15 @@ jq -S '.snapshot | del(.transaction_sequence)' /tmp/measure-3.json > /tmp/withou
 
 setup history three-days
 for ((block=23; block>=0; block--)); do
+    count=$((24 - block))
+    case "$count" in
+        2|8|24) prior=$(pre-commit-fixture ledger-id) ;;
+        *) prior= ;;
+    esac
     pre-commit-fixture ingest "$((end - block * 300))000000" > "/tmp/tick-$block.json"
+    if [[ -n "$prior" ]]; then
+        pre-commit-fixture ledger-reads "$count" "$prior" > "/tmp/reads-$count.json"
+    fi
 done
 check 'jq -se "length == 24 and all(.[]; .committed and .alerts.transitions == 1 and .alerts.failed_checks == [])" /tmp/tick-*.json' \
     "each five-minute boundary produced one real transition"
@@ -104,6 +112,16 @@ check 'grep -qx 24 /tmp/history.csv' "twelve alarm and recovery pairs occupy dis
 quiet '3 days' 24 "$full"
 jq -S '.snapshot | del(.transaction_sequence)' /tmp/measure-3.json > /tmp/with-history
 check 'cmp /tmp/without-history /tmp/with-history' "closed incidents leave the same current decisions and evidence"
+
+echo
+echo '| Versions | Delta phase | Delta log files | Commit log files | Ledger files | Other files | Lists | HEADs | GETs | Ranged GETs | Bytes |'
+echo '|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
+for count in 2 8 24; do
+    jq -r --arg count "$count" '
+        .[] | ["| " + $count, .phase, .delta_log, .commit_log, .ledger, .other,
+                .lists, .heads, .gets, .ranges, .bytes] | join(" | ") + " |"
+    ' "/tmp/reads-$count.json"
+done
 
 pond copy host:///tmp/history.csv /unrelated.csv
 sample measure sibling
@@ -121,6 +139,6 @@ check 'jq -se ".[0].snapshot == .[1].snapshot" /tmp/measure-{sibling,rebuild}.js
 jq '.result = "null"' /tmp/saved-summary.json > "${summary[0]}"
 rc=0
 pre-commit-fixture measure "${end}000000" > /tmp/bad-summary.log 2>&1 || rc=$?
-check '[ "$rc" -eq 1 ]' "a damaged summary aborts the hook"
+check "[ $rc -eq 1 ]" "a damaged summary aborts the hook"
 check_contains /tmp/bad-summary.log "diagnostic identifies the damaged summary" "table summary checksum mismatch"
 check_finish

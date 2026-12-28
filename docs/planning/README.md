@@ -267,6 +267,8 @@ The [quiet-tick implementation](0112-ordered-appends/README.md#reuse-on-a-quiet-
 
 The [verified append path](0112-ordered-appends/README.md#extending-a-saved-result) uses the local version to select candidate records and the series manifest to verify them. A six-series experiment compares manifest reads across reopen after 10, 100 and 1,000 versions.
 
+[Case 065 measures Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. It counts files and bytes for snapshot discovery, suffix selection and an exact read alongside a full listing.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |
