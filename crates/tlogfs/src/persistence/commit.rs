@@ -9,7 +9,8 @@ use super::{InnerState, OpLogPersistence, State};
 use crate::error::TLogFSError;
 use crate::schema::{DirectoryEntry, ForArrow, OplogEntry};
 use crate::txn_metadata::PondTxnMetadata;
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
+use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use deltalake::DeltaTable;
 use log::{debug, info};
@@ -30,6 +31,29 @@ pub struct ExternalAddAction {
     pub pond_id: String,
     /// `part_id` partition value (UUID of the parent directory).
     pub part_id: String,
+}
+
+fn node_stats(node: &str, batch: &RecordBatch) -> String {
+    let mut stats = serde_json::json!({
+        "numRecords": batch.num_rows(),
+        "minValues": { "node_id": node },
+        "maxValues": { "node_id": node },
+        "nullCount": { "node_id": 0 }
+    });
+    for name in ["version", "size", "collapsed_from", "collapsed_through"] {
+        let column = batch
+            .column_by_name(name)
+            .expect("oplog column")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 oplog column");
+        stats["nullCount"][name] = column.null_count().into();
+        if let Some(min) = arrow::compute::min(column) {
+            stats["minValues"][name] = min.into();
+            stats["maxValues"][name] = arrow::compute::max(column).expect("non-null value").into();
+        }
+    }
+    stats.to_string()
 }
 
 impl OpLogPersistence {
@@ -221,20 +245,7 @@ impl InnerState {
                     .map(|(i, _)| i)
                     .collect();
                 let filtered = filtered.project(&indices)?;
-                let versions = filtered
-                    .column_by_name("version")
-                    .expect("version column")
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("version is Int64Array");
-                let minimum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .min()
-                    .expect("node group is non-empty");
-                let maximum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .max()
-                    .expect("node group is non-empty");
+                let stats = node_stats(node, &filtered);
 
                 let mut parquet_buf = Vec::new();
                 let mut writer = parquet::arrow::ArrowWriter::try_new(
@@ -253,23 +264,6 @@ impl InnerState {
                     uuid7::uuid7()
                 );
                 let file_size = parquet_buf.len() as i64;
-                let stats = serde_json::json!({
-                    "numRecords": filtered.num_rows(),
-                    "minValues": {
-                        "node_id": node,
-                        "version": minimum_version
-                    },
-                    "maxValues": {
-                        "node_id": node,
-                        "version": maximum_version
-                    },
-                    "nullCount": {
-                        "node_id": 0,
-                        "version": 0
-                    }
-                })
-                .to_string();
-
                 let obj_path = object_store::path::Path::from(file_name.as_str());
                 _ = store
                     .put(&obj_path, parquet_buf.into())

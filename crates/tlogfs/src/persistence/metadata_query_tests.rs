@@ -2369,6 +2369,114 @@ async fn reservations_and_imports_share_one_node_scoped_version_watermark() {
 }
 
 #[tokio::test]
+async fn cold_byte_writer_skips_objects_before_the_last_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    use deltalake::DeltaTableBuilder;
+    use query_foundation::metrics::ObjectStoreMetrics;
+    use query_foundation::testkit::InstrumentedObjectStore;
+    use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let mut stream = Vec::new();
+    for (version, size) in [
+        (1, BLOCK_SIZE - 3),
+        (5, BLOCK_SIZE / 2),
+        (7, BLOCK_SIZE / 2),
+    ] {
+        let bytes = vec![version as u8; size];
+        stream.extend_from_slice(&bytes);
+        let mut outboard = SeriesOutboard::first_version(&stream);
+        outboard.version_size = size as u64;
+        let mut entry = OplogEntry::new_small_file(id, 100 - version, version, bytes, 2);
+        entry.set_bao_outboard(outboard.to_bytes());
+        commit_rows(&mut persistence, vec![entry]).await;
+    }
+    let empty = OplogEntry::new_small_file(id, 1, 12, Vec::new(), 2);
+    commit_rows(&mut persistence, vec![empty]).await;
+
+    let metrics = Arc::new(ObjectStoreMetrics::default());
+    let store = InstrumentedObjectStore::new(persistence.table().object_store(), metrics.clone())
+        .with_ordered_listing();
+    let url = Url::parse("memory:///")?;
+    let measured = DeltaTableBuilder::from_url(url.clone())?
+        .with_storage_backend(Arc::new(store), url)
+        .load()
+        .await?;
+    assert_eq!(measured.version(), persistence.table().version());
+    persistence.set_table(measured);
+    let node = format!("node-{}-", id.node_id());
+    let files_read = || {
+        metrics
+            .snapshot()
+            .opened_objects
+            .iter()
+            .filter(|path| path.contains(&node))
+            .count()
+    };
+    let tx = persistence.begin_test().await?;
+    metrics.reset();
+    let head = tx.state()?.writer_head(id, false).await?;
+    assert_eq!(head.version, 13);
+    assert_eq!(head.pending_bytes, &stream[BLOCK_SIZE..]);
+    assert_eq!(files_read(), 3, "two data files and the empty revision");
+    tx.commit_test().await?;
+
+    let tx = persistence.begin_test().await?;
+    metrics.reset();
+    let full = tx.state()?.metadata(id).await?;
+    assert_eq!(files_read(), 4);
+    assert_eq!(full.version, 7);
+    assert_eq!(
+        head.previous.expect("baseline").to_bytes(),
+        full.bao_outboard.expect("full outboard")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_merge_below_the_hint_can_hide_the_whole_candidate_block() {
+    use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let prefix = OplogEntry::new_small_file(id, 1, 1, b"prefix".to_vec(), 2);
+    let mut merged = OplogEntry::new_small_file(id, 2, 2, b"merge".to_vec(), 2);
+    merged.collapsed_from = Some(3);
+    merged.collapsed_through = Some(7);
+    let hidden = OplogEntry::new_small_file(id, 3, 7, vec![0; BLOCK_SIZE], 2);
+    let mut tail = OplogEntry::new_small_file(id, 4, 8, b"end".to_vec(), 2);
+    let mut outboard = SeriesOutboard::first_version(b"prefixmergeend");
+    outboard.version_size = 3;
+    tail.set_bao_outboard(outboard.to_bytes());
+    for entry in [prefix, merged, hidden, tail] {
+        commit_rows(&mut persistence, vec![entry]).await;
+    }
+
+    let tx = persistence.begin_test().await.expect("begin append");
+    let state = tx.state().expect("state");
+    let scans = record_scans(&state).await;
+    let head = state.writer_head(id, false).await.expect("writer head");
+    assert_eq!(head.version, 9);
+    assert_eq!(head.pending_bytes, b"prefixmergeend");
+    let scans = scans.lock().expect("scans");
+    assert!(
+        scans
+            .iter()
+            .any(|s| s.filters.contains("version >= Int64(7)")),
+        "{scans:?}"
+    );
+}
+
+#[tokio::test]
 async fn cold_byte_writer_reserves_above_empty_versions_without_a_second_history_scan() {
     use utilities::bao_outboard::SeriesOutboard;
 

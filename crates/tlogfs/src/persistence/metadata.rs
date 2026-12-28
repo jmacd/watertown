@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use tinyfs::{
     EntryType, FileID, FileVersionInfo, NodeMetadata, RecordName, Result as TinyFSResult, ResultExt,
 };
+use utilities::bao_outboard::BLOCK_SIZE;
 
 /// A lower limit for an unfiltered latest-version lookup in this exact
 /// committed snapshot. A miss says nothing about whether the node exists.
@@ -25,11 +26,24 @@ pub fn latest_version_floor(
     partition: &str,
     node: &str,
 ) -> Result<Option<i64>, TLogFSError> {
+    let mut floor = None;
+    visit_node_files(table, pond, partition, node, |version, _| {
+        floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+    })?;
+    Ok(floor)
+}
+
+fn visit_node_files(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    node: &str,
+    mut visit: impl FnMut(i64, &serde_json::Value),
+) -> Result<(), TLogFSError> {
     // Inspect only cached Add actions. Their order can affect pruning, never
     // the answer. Limit metadata work even for absent or rarely updated nodes.
     const MAX_HINT_FILES: usize = 64;
     let files = table.snapshot()?.snapshot().try_log_data()?;
-    let mut floor = None;
     for file in files.iter().take(MAX_HINT_FILES) {
         let values = file.partition_values_map();
         if values.get("pond_id").and_then(Option::as_deref) != Some(pond)
@@ -48,10 +62,42 @@ pub fn latest_version_floor(
             ))
         })?;
         if let Some(version) = single_node_floor(&stats, node) {
-            floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+            visit(version, &stats);
         }
     }
-    Ok(floor)
+    Ok(())
+}
+
+/// Pick a suffix likely to contain the partial Bao block. A merge in a
+/// different file can still hide these bytes, so verify the live rows below.
+fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i64>, TLogFSError> {
+    let mut files = Vec::new();
+    visit_node_files(
+        table,
+        &id.pond_id().to_string(),
+        &id.part_id().to_string(),
+        &id.node_id().to_string(),
+        |version, stats| {
+            let nulls = &stats["nullCount"];
+            if let Some(count) = stats["numRecords"].as_u64()
+                && nulls["collapsed_from"] == count
+                && nulls["collapsed_through"] == count
+                && nulls["size"] == 0
+                && let Some(size) = stats["minValues"]["size"].as_u64()
+            {
+                files.push((version, size.saturating_mul(count)));
+            }
+        },
+    )?;
+    files.sort_unstable_by_key(|&(version, _)| std::cmp::Reverse(version));
+    let mut needed = BLOCK_SIZE as u64;
+    for (version, bytes) in files {
+        needed = needed.saturating_sub(bytes);
+        if needed == 0 {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
 }
 
 fn single_node_floor(stats: &serde_json::Value, node: &str) -> Option<i64> {
@@ -81,27 +127,35 @@ pub(super) struct MetadataCandidate {
 }
 
 impl MetadataCandidate {
+    fn range(&self) -> crate::schema::CollapseRange {
+        crate::schema::CollapseRange::new(self.version, self.collapsed_from, self.collapsed_through)
+    }
+
     fn live_content(rows: &[Self]) -> impl DoubleEndedIterator<Item = &Self> {
         // Rows sharing a version number take their record-name rank order.
         let mut rows: Vec<&Self> = rows.iter().collect();
         tinyfs::persistence::rank_records(&mut rows, |row| (row.timestamp, row.blake3.as_deref()));
-        let ranges: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.version,
-                    crate::schema::CollapseRange::new(
-                        row.version,
-                        row.collapsed_from,
-                        row.collapsed_through,
-                    ),
-                )
-            })
-            .collect();
+        let ranges: Vec<_> = rows.iter().map(|row| (row.version, row.range())).collect();
         crate::schema::live_series_indices(&ranges)
             .into_iter()
             .map(move |index| rows[index])
             .filter(|row| row.size.unwrap_or(0) > 0)
+    }
+
+    fn covers_tail(rows: &[Self], floor: i64) -> bool {
+        // Every omitted row is loose and sorts before this suffix. It can
+        // neither hide a retained row nor supply bytes in the last block.
+        let mut needed = BLOCK_SIZE as u64;
+        for row in Self::live_content(rows).rev() {
+            if row.range().sort_key() < floor {
+                break;
+            }
+            needed = needed.saturating_sub(row.size.expect("nonempty live row") as u64);
+            if needed == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn predicate(&self, id: FileID) -> String {
@@ -292,6 +346,7 @@ impl InnerState {
     pub(super) async fn metadata_candidates(
         &self,
         id: FileID,
+        floor: Option<i64>,
     ) -> TinyFSResult<Vec<MetadataCandidate>> {
         let pond_id = id.pond_id().to_string();
         let predicate = format!(
@@ -301,13 +356,25 @@ impl InnerState {
         );
         let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
         let limit = if byte_series { "" } else { " LIMIT 1" };
+        // Even an older imported row can cover newer versions. Retain both
+        // range endpoints for tail selection and the allocator's watermark.
+        let suffix = floor.map_or_else(String::new, |v| {
+            format!(" AND (version >= {v} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)")
+        });
         let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
                 "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
-                 FROM delta_table WHERE {predicate} ORDER BY version DESC, timestamp DESC{limit}"
+                 FROM delta_table WHERE {predicate}{suffix} ORDER BY version DESC, timestamp DESC{limit}"
             ))
             .await
             .map_err(error_utils::to_tinyfs_error)?;
+        if let Some(v) = floor
+            && !candidates.iter().any(|row| row.version >= v)
+        {
+            return Err(tinyfs::Error::Other(format!(
+                "Delta statistics require a version >= {v} for {id}, but the snapshot returned none"
+            )));
+        }
         candidates.extend(
             self.records
                 .iter()
@@ -384,16 +451,25 @@ impl InnerState {
     }
 
     pub(super) async fn metadata(&self, id: FileID) -> TinyFSResult<NodeMetadata> {
-        self.metadata_and_candidates(id).await.map(|(meta, _)| meta)
+        self.metadata_and_candidates(id, None)
+            .await
+            .map(|(meta, _)| meta)
     }
 
     pub(super) async fn writer_metadata(
         &mut self,
         id: FileID,
     ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
-        let (metadata, candidates) = self.metadata_and_candidates(id).await?;
-        // Only byte-series discovery reads every physical revision. Allocation
-        // includes empty and superseded rows, even when the live tail is older.
+        let floor = if id.entry_type() == EntryType::FilePhysicalSeries
+            && !self.pending_files.contains_key(&id)
+        {
+            byte_tail_floor(&self.table, id).map_err(error_utils::to_tinyfs_error)?
+        } else {
+            None
+        };
+        let (metadata, candidates) = self.metadata_and_candidates(id, floor).await?;
+        // Both the full and suffix queries retain the greatest physical
+        // version (even if empty or hidden) and every collapse endpoint.
         if id.entry_type() == EntryType::FilePhysicalSeries && !candidates.is_empty() {
             let watermark = self.versions.entry(id).or_default();
             if watermark.committed.is_none() {
@@ -412,6 +488,7 @@ impl InnerState {
     async fn metadata_and_candidates(
         &self,
         id: FileID,
+        floor: Option<i64>,
     ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
         if let Some(&entry_type) = self.pending_files.get(&id) {
             return Ok((
@@ -427,7 +504,13 @@ impl InnerState {
             ));
         }
 
-        let candidates = self.metadata_candidates(id).await?;
+        let mut candidates = self.metadata_candidates(id, floor).await?;
+        if let Some(floor) = floor
+            && !MetadataCandidate::covers_tail(&candidates, floor)
+        {
+            debug!("Live suffix from version {floor} for {id} is short; reading full metadata");
+            candidates = self.metadata_candidates(id, None).await?;
+        }
         // A merged historical run can have the highest version without
         // covering the end of the stream. Resume from the last live bytes.
         let selected = if id.entry_type() == EntryType::FilePhysicalSeries {

@@ -8114,6 +8114,7 @@ dependencies = [
  "parquet",
  "pastey",
  "provider",
+ "query-foundation",
  "regex",
  "serde",
  "serde_arrow",

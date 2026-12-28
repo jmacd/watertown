@@ -1881,7 +1881,7 @@ impl State {
     ) -> TinyFSResult<Vec<u8>> {
         self.coherence.ensure_open()?;
         let inner = self.inner.lock().await;
-        let rows = inner.metadata_candidates(id).await?;
+        let rows = inner.metadata_candidates(id, None).await?;
         inner
             .read_series_tail(id, before_version, size, &rows)
             .await
