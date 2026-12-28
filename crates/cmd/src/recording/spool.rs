@@ -62,7 +62,7 @@ pub(crate) fn record_each(root: &Path, args: Vec<String>) -> Result<()> {
                 _ => "usage",
             };
             if let Some(capture) = per_command(root, command.to_owned(), &args) {
-                capture.record(|| (), |_| error.exit_code() == 0);
+                _ = capture.run(|| super::cli_result(&error));
             }
             error.exit()
         }
@@ -206,16 +206,13 @@ impl Capture {
         super::set_join_set_tracer(&super::DataFusionTasks)?;
         if matches!(self.profile, Profile::Service) {
             utilities::recording::restrict_details();
+            sprintr_prototype::schema::span_outcome.restrict_to_status();
             crate::commands::run_summary::recording::outcome.restrict_to_status();
         }
         super::start_threaded(&directory)
     }
 
     pub(crate) fn run(self, work: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.record(work, Result::is_ok)
-    }
-
-    fn record<T>(self, work: impl FnOnce() -> T, succeeded: impl FnOnce(&T) -> bool) -> T {
         let started = chrono::Utc::now();
         let timer = Instant::now();
         let (command, finish) = super::execute(self.start(), None, || {
@@ -225,7 +222,7 @@ impl Capture {
             work()
         });
         let elapsed = timer.elapsed();
-        let ok = succeeded(&command);
+        let ok = command.is_ok();
         let status = finish.and_then(|()| self.write_manifest(started, elapsed, ok));
         super::publish(self.staging, &self.destination, status, ok);
         command

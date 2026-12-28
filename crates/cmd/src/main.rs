@@ -45,7 +45,17 @@ fn main() -> Result<()> {
     {
         return recording::spool::record_each(std::path::Path::new(&root), original_args);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if let Some(dir) = destination {
+                _ = recording::record(std::path::Path::new(&dir), log_capture, || {
+                    recording::cli_result(&error)
+                });
+            }
+            error.exit()
+        }
+    };
     log::debug!("CLI parsed successfully");
 
     if let Some(dir) = destination {

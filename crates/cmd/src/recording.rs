@@ -150,11 +150,28 @@ fn configure() -> Result<usize> {
     Ok(depth)
 }
 
-fn execute<T>(
+/// Clap prints the original diagnostic and exits after the recorder drains.
+/// Put the error category in the exception, never the rejected input.
+pub(super) fn cli_result(error: &clap::Error) -> Result<()> {
+    sprintr_prototype::attributes! {
+        /// Clap's classification of a rejected invocation
+        usage_error: str = "watertown.command.usage_error";
+    }
+    if error.exit_code() == 0 {
+        return Ok(());
+    }
+    Err(sprintr_prototype::reason!(
+        "CLI usage error: {}",
+        usage_error = format!("{:?}", error.kind())
+    )
+    .into())
+}
+
+fn execute(
     recorder: Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> T,
-) -> (T, Result<()>) {
+    work: impl FnOnce() -> Result<()>,
+) -> (Result<()>, Result<()>) {
     let recorder = match recorder {
         Ok(recorder) => recorder,
         Err(error) => return (work(), Err(error.context("start recording"))),
@@ -169,7 +186,7 @@ fn execute<T>(
         incomplete("pond span start was not accepted");
     }
     let command = root.in_scope(work);
-    root.end();
+    let command = root.finish(command);
     if let Some(logs) = log_capture
         && let Some(mut gate) = best_effort(logs.active.write())
     {
