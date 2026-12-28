@@ -295,7 +295,7 @@ pub async fn oplog_lookup<T, E>(
     version: u64,
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    oplog_request(query, || {
+    trace_work(query, &requested_by, || {
         sprintr_prototype::span!(
             "oplog lookup: version {} of {}",
             file_version = version,
@@ -305,37 +305,34 @@ pub async fn oplog_lookup<T, E>(
     .await
 }
 
-/// Keep every DataFusion scan of a logical lookup linked to the same request.
-pub async fn oplog_request<T>(
-    query: impl Future<Output = T>,
+/// Choose the scope before awaiting. Separate await sites reserve multiple
+/// large temporaries in debug poll frames, even when recording is off.
+pub fn trace_work<F: Future>(
+    work: F,
+    role: &'static sprintr_prototype::Attribute<sprintr_prototype::EntityHandle>,
     start: impl FnOnce() -> sprintr_prototype::Span,
-) -> T {
+) -> impl Future<Output = F::Output> {
+    use futures::future::Either;
+    use sprintr_prototype::Instrument;
+
     if active() {
-        use sprintr_prototype::Instrument;
-        let lookup = start();
-        // The binding applies to the work, not to the start or end of its requester.
-        if let Some(role) = span_role(&lookup, &requested_by) {
-            return query.instrument(lookup.with_binding(role)).await;
+        let owner = start();
+        if let Some(binding) = span_role(&owner, role) {
+            return Either::Left(work.instrument(owner.with_binding(binding)));
         }
     }
-    query.await
+    Either::Right(work)
 }
 
 /// A missing operation link leaves the original future and its output intact.
 #[macro_export]
 macro_rules! pond_trace_await {
-    ($future:expr, $($message:tt)*) => {{
-        let work = $future;
-        if $crate::recording::active() {
-            let owner = $crate::sprintr::span!($($message)*);
-            match $crate::recording::span_role(&owner, &$crate::recording::operation) {
-                Some(role) => $crate::sprintr::Instrument::instrument(work, owner.with_binding(role)).await,
-                None => work.await,
-            }
-        } else {
-            work.await
-        }
-    }};
+    ($future:expr, $($message:tt)*) => {
+        $crate::recording::trace_work($future, &$crate::recording::operation, || {
+            $crate::sprintr::span!($($message)*)
+        })
+        .await
+    };
 }
 
 #[macro_export]

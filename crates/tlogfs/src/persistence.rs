@@ -3354,18 +3354,22 @@ impl InnerState {
             /// Delta table version used by this transaction, or unversioned
             snapshot: str = "watertown.oplog.snapshot";
         }
-        utilities::recording::oplog_request(self.select_latest_record(id, directory_only), || {
-            utilities::sprintr::span!(
-                "latest {} for {} in transaction {} at Delta snapshot {}",
-                lookup_kind = if directory_only { "directory" } else { "node" },
-                utilities::recording::file = id.to_string(),
-                transaction = self.txn_id.to_string(),
-                snapshot = self
-                    .table
-                    .version()
-                    .map_or_else(|| "unversioned".to_owned(), |v| v.to_string())
-            )
-        })
+        utilities::recording::trace_work(
+            self.select_latest_record(id, directory_only),
+            &utilities::recording::requested_by,
+            || {
+                utilities::sprintr::span!(
+                    "latest {} for {} in transaction {} at Delta snapshot {}",
+                    lookup_kind = if directory_only { "directory" } else { "node" },
+                    utilities::recording::file = id.to_string(),
+                    transaction = self.txn_id.to_string(),
+                    snapshot = self
+                        .table
+                        .version()
+                        .map_or_else(|| "unversioned".to_owned(), |v| v.to_string())
+                )
+            },
+        )
         .await
     }
 

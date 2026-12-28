@@ -45,7 +45,7 @@ pub async fn push_command(ship_context: &ShipContext, name: Option<String>) -> R
     let mut failures: Vec<String> = Vec::new();
     for name in targets {
         if let Err(e) = utilities::pond_trace_await!(
-            push_one(&mut ship, &name),
+            Box::pin(push_one(&mut ship, &name)),
             "push to {}",
             utilities::recording::remote_name = name.as_str()
         ) {

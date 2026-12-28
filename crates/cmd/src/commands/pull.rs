@@ -114,8 +114,14 @@ async fn pull_command_inner(
     // makes a routine throttle look like an outage.
     let mut failures: Vec<String> = Vec::new();
     for name in targets {
+        // Keep the per-remote transaction future out of the tracing wrapper's stack frame.
         if let Err(e) = utilities::pond_trace_await!(
-            pull_one(&mut ship, &name, rebuild_graft, suppress_post_commit),
+            Box::pin(pull_one(
+                &mut ship,
+                &name,
+                rebuild_graft,
+                suppress_post_commit
+            )),
             "pull from {}",
             utilities::recording::remote_name = name.as_str()
         ) {
