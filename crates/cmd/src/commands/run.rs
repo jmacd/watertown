@@ -202,7 +202,7 @@ async fn run_pond_command(
     } else {
         ship.begin_write(&meta).in_span("begin write").await?
     };
-    phases.setup(&tx);
+    phases.enter("setup");
 
     let result = prepare_factory(
         &mut tx,
@@ -223,11 +223,10 @@ async fn run_pond_command(
     }
 
     phases.enter("local_commit");
-    let version = tx
+    _ = tx
         .commit_reporting_local_completion(|| phases.local_complete())
         .in_span("finish transaction")
         .await?;
-    run_summary::completed_transaction(version, read_only);
     debug!("Configuration executed successfully");
     debug!("[OK] Execution complete");
     Ok(())

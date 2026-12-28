@@ -4,7 +4,7 @@
 
 //! Discover local `/system/run` factories and record each execution against the parent commit.
 
-use super::PostCommit;
+use super::{PostCommit, Trace, status};
 use crate::control_table::TransactionType;
 use crate::guard::reserved_nodes::write_reserved_nodes;
 use crate::{PondTxnMetadata, StewardError};
@@ -104,6 +104,8 @@ impl PostCommit<'_> {
                         .set_factory_mode(&config.factory_name, "push")
                         .await
                     {
+                        self.trace
+                            .skipped_factory(&config.config_path, "mode_error");
                         failures.push(format!(
                             "{}: set default factory mode: {}",
                             config.config_path, e
@@ -115,6 +117,7 @@ impl PostCommit<'_> {
             };
 
             if factory_mode == "pull" {
+                self.trace.skipped_factory(&config.config_path, "pull_only");
                 info!(
                     "Skipping factory '{}' (mode: pull, only runs on manual sync)",
                     config.factory_name
@@ -127,6 +130,8 @@ impl PostCommit<'_> {
                 config.factory_name, factory_mode
             );
             let Some(access) = FactoryRegistry::post_commit_access(&config.factory_name) else {
+                self.trace
+                    .skipped_factory(&config.config_path, "ineligible");
                 failures.push(format!(
                     "{}: factory '{}' is not registered for automatic post-commit execution",
                     config.config_path, config.factory_name
@@ -194,6 +199,13 @@ impl PostCommit<'_> {
                     self.execute_read_write(execution_seq, &config, mode).await
                 }
             };
+            self.trace.factory(
+                execution_seq,
+                &config.factory_name,
+                &config.config_path,
+                access,
+                status(&result),
+            );
             match result {
                 Ok(()) => {
                     info!("Post-commit factory succeeded: {}", config.config_path);
@@ -277,6 +289,7 @@ impl PostCommit<'_> {
             let config_file_id = node_path.id();
 
             if config_file_id.pond_id() != local_pond_uuid {
+                self.trace.skipped_factory(&config_path_str, "foreign");
                 debug!(
                     "Skipping foreign post-commit config {} (pond_id={} != local {})",
                     config_path_str,
@@ -296,6 +309,7 @@ impl PostCommit<'_> {
             let (parent_wd, _lookup) = match root.resolve_path(&parent_path).await {
                 Ok(result) => result,
                 Err(e) => {
+                    self.trace.skipped_factory(&config_path_str, "parent_error");
                     failures.push(format!(
                         "{}: resolve parent '{}': {}",
                         config_path_str,
@@ -312,6 +326,7 @@ impl PostCommit<'_> {
                 let mut reader = match root.async_reader_path(node_path.path()).await {
                     Ok(r) => r,
                     Err(e) => {
+                        self.trace.skipped_factory(&config_path_str, "open_error");
                         failures.push(format!("{}: open config: {}", config_path_str, e));
                         continue;
                     }
@@ -325,6 +340,7 @@ impl PostCommit<'_> {
                         buffer
                     }
                     Err(e) => {
+                        self.trace.skipped_factory(&config_path_str, "read_error");
                         failures.push(format!("{}: read config: {}", config_path_str, e));
                         continue;
                     }
@@ -339,6 +355,7 @@ impl PostCommit<'_> {
             {
                 Ok(Some(name)) => name,
                 Ok(None) => {
+                    self.trace.skipped_factory(&config_path_str, "not_factory");
                     failures.push(format!(
                         "{}: no factory is associated with the config node",
                         config_path_str
@@ -346,6 +363,7 @@ impl PostCommit<'_> {
                     continue;
                 }
                 Err(e) => {
+                    self.trace.skipped_factory(&config_path_str, "lookup_error");
                     failures.push(format!(
                         "{}: read associated factory: {}",
                         config_path_str, e
@@ -492,10 +510,19 @@ impl PostCommit<'_> {
             .begin_write(&metadata)
             .await
             .map_err(StewardError::DataInit)?;
+        let trace = Trace::begin(
+            self.control_table,
+            &metadata,
+            TransactionType::Write,
+            Some((self.trace, execution_seq)),
+        );
 
-        let factory_context = self.factory_context(&factory_tx, config)?;
+        let factory_context = self
+            .factory_context(&factory_tx, config)
+            .inspect_err(|_| trace.stopped("dropped", "factory_setup"))?;
         let expanded_config =
-            Self::expand_post_commit_config(&config.config_path, &config.config_bytes)?;
+            Self::expand_post_commit_config(&config.config_path, &config.config_bytes)
+                .inspect_err(|_| trace.stopped("dropped", "factory_setup"))?;
         let result = FactoryRegistry::execute(
             &config.factory_name,
             &expanded_config,
@@ -504,8 +531,15 @@ impl PostCommit<'_> {
         )
         .await;
 
-        self.finish_factory_write(factory_tx, &metadata, execution_seq, factory_start, result)
-            .await
+        self.finish_factory_write(
+            factory_tx,
+            &metadata,
+            execution_seq,
+            factory_start,
+            result,
+            trace,
+        )
+        .await
     }
 
     async fn finish_factory_write(
@@ -515,11 +549,17 @@ impl PostCommit<'_> {
         execution_seq: i64,
         factory_start: Instant,
         result: Result<(), tlogfs::TLogFSError>,
+        trace: Trace,
     ) -> Result<(), StewardError> {
         // A child write stamps the same reserved nodes as the primary write.
         let factory_spine = {
-            let (pending_records, modified_dirs) = factory_tx.state()?.pending_operation_counts();
-            if pending_records > 0 || modified_dirs > 0 {
+            let counts = factory_tx
+                .state()
+                .inspect_err(|_| trace.stopped("dropped", "prepare"))?
+                .try_pending_operation_counts();
+            let reserve = counts.is_some_and(|(records, dirs)| records > 0 || dirs > 0);
+            trace.pending(counts, reserve);
+            if reserve {
                 Some(
                     write_reserved_nodes(
                         &factory_tx,
@@ -528,7 +568,8 @@ impl PostCommit<'_> {
                         metadata,
                         &Default::default(),
                     )
-                    .await?
+                    .await
+                    .inspect_err(|_| trace.stopped("dropped", "prepare"))?
                     .spine,
                 )
             } else {
@@ -547,6 +588,7 @@ impl PostCommit<'_> {
 
         match commit_result {
             Ok((Some(new_version), persistence)) => {
+                trace.committed(new_version);
                 // Partition checksums are retired (Decision D9, step 5b): the
                 // per-directory tree hashes in the content tree subsume them.
                 //
@@ -569,6 +611,7 @@ impl PostCommit<'_> {
                     )
                     .await
                     .map_err(|e| {
+                        trace.audit_failed("commit");
                         StewardError::ControlTable(format!(
                             "Failed to record post-commit factory terminal batch: {}",
                             e
@@ -589,6 +632,7 @@ impl PostCommit<'_> {
                 );
             }
             Ok((None, _persistence)) => {
+                trace.unchanged();
                 // Factory write was a no-op (no records produced).  Record
                 // `Completed` + PostPush* so the audit trail terminates the
                 // `Begin`; no DataCommitted since nothing was written.
@@ -604,6 +648,7 @@ impl PostCommit<'_> {
                     )
                     .await
                     .map_err(|e| {
+                        trace.audit_failed("completion");
                         StewardError::ControlTable(format!(
                             "Failed to record post-commit factory no-op terminal batch: {}",
                             e
@@ -615,6 +660,7 @@ impl PostCommit<'_> {
                 );
             }
             Err(commit_err) => {
+                trace.stopped("failed", "commit");
                 // Commit failed - record Failed + PostPushFailed so the Begin
                 // row is terminated and the audit log isn't left dangling.
                 let err_msg = format!("{}", commit_err);
@@ -629,6 +675,7 @@ impl PostCommit<'_> {
                     )
                     .await
                 {
+                    trace.audit_failed("failure");
                     log::error!(
                         "Failed to record post-commit factory failure: {} (original error: {})",
                         record_err,
