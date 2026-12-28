@@ -39,7 +39,9 @@ reads the end of the local history; verification reads the whole file.
 snapshot still opened 9, 15 and 31 log files. Primary and factory writes
 now attempt a Delta checkpoint every ten versions. [Pond startup](#recovering-transaction-sequences)
 shares one data snapshot between identity and sequence recovery. A
-marked single-owner commit can supply the sequence in one read.
+marked single-owner commit can supply the sequence in one read. One
+[matching active partition](#confirming-pond-identity) can confirm the
+pond ID without building a second inventory.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -329,8 +331,29 @@ commit after that tip, and no directory listings in either case. A
 second history includes foreign sequence 91, unnamed sequence 7, a
 retention gap and a retried local write. The next local write must
 advance to 8 and preserve 91 across reopen. CI results are pending.
-Enumerating the loaded file inventory to identify its ponds remains a
-separate cost.
+
+### Confirming pond identity
+
+**2026-12-28 UTC.** At `a2d6d7e8`, confirming the pond ID still built
+an Arrow table from every active Delta file. This work occurs in memory
+after loading the snapshot, so a count of store GETs misses it.
+
+[`4c4e0e25`](https://github.com/jmacd/watertown/commit/4c4e0e2576398ff241582dc7e4084319ef9cb3f5)
+uses the oldest named local writer found during [sequence recovery](#recovering-transaction-sequences).
+[TLogFS](../../../crates/tlogfs/src/persistence/startup.rs) checks up
+to 64 active file descriptions in the same snapshot. If any file's
+`pond_id` matches that writer, the answer is the same whether the
+writer owns every file or shares the table with other ponds.
+
+On a miss, the full inventory decides. A local transaction can write
+only foreign data. If those are the only active files, the sole partition
+owner wins. An empty scaffold still uses the control ID. Standalone
+identity inspection keeps the full lookup for comparison.
+
+The [startup cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+require the first file to confirm both single-pond snapshots. They
+compare cached opens with standalone inspection as an empty scaffold
+gains a foreign partition and then a local one. CI results are pending.
 
 ### Reserving the next version
 

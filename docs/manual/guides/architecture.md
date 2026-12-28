@@ -169,6 +169,12 @@ describes the active files. A fresh reader reconstructs the snapshot
 from the checkpoint and newer commits. The checkpoint itself grows
 with the file inventory.
 
+If all active files belong to one pond, that pond supplies the identity.
+When several ponds share the table, the oldest named local transaction
+identifies the pond. Finding one active file for that writer settles
+both cases. Steward tries a small sample of the loaded file descriptions
+first and checks the full inventory if the sample is inconclusive.
+
 Transaction sequences belong to individual ponds. When a writer knows
 the preceding history has a single sequence owner, it records the
 previous Delta version alongside its new transaction. If the commit
