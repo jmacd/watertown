@@ -9,8 +9,8 @@ and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
 now support investigations from closed recordings. On the development
 branch, service and suite recordings share [one level of diagnostic
 detail](#diagnostic-coverage), including `apply` validation, `exec` output
-decisions, logfile byte ranges and the lookups before `pond cat` plans SQL.
-Comparison against new CI captures is pending.
+decisions, logfile byte ranges and `pond cat` from input lookup to result
+counts. Comparison against new CI captures is pending.
 
 ## Progress and next steps
 
@@ -684,6 +684,13 @@ to check the following questions.
   `watertown.oplog.snapshot`, then compare the selected version and timestamp.
   [Whether the second lookup can safely be reused](https://github.com/jmacd/watertown/issues/253)
   remains open.
+- **How many rows reached the formatter?** The [result event](https://github.com/jmacd/watertown/commit/8963eb51c6171dac23978a5e919a6fcac78237de)
+  counts only the final stream, once per query. In [fixture 020](../../../testsuite/tests/020-cat-with-sql.sh),
+  expect `watertown.cat.outcome = complete` and `watertown.cat.rows` of
+  2, 1 and 5 for the filter, averages and conversion. A failed stream
+  reports the prefix consumed. A header-only CSV can have zero batches.
+  The [revised CSV fixtures](https://github.com/jmacd/watertown/commit/367178ed9715514823eb71c08b452336aa260b23)
+  check the actual values independently of the recording.
 - **Why did the factory fail?** [Structured causes](https://github.com/jmacd/watertown/commit/7ed046f5ede83063f6991bfdf0ff5a30981943f3)
   distinguish a missing or unusable timestamp (056), a changed prefix
   (634) and an empty required export (049). Follow `watertown.run.outcome.error`

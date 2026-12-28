@@ -205,6 +205,8 @@ November's work made it cheaper to find series that needed packing. December's m
 
 For [`pond cat` lookups](https://github.com/jmacd/watertown/issues/253), the revision and payload scans now share a request reference. This lets a reader distinguish the two steps of one lookup from a second request for the same node in the same snapshot.
 
+At the other end of `pond cat`, the formatter records how many rows and batches it consumed and whether it finished. The [CSV fixtures](https://github.com/jmacd/watertown/issues/264) check the returned values independently.
+
 The [`exec` failure fixture](https://github.com/jmacd/watertown/issues/254) now requires a verified write before the child deliberately exits. Recordings distinguish the sandbox result, the factory's output decision and the enclosing transaction's outcome.
 
 The [`apply` validation fixture](https://github.com/jmacd/watertown/issues/260) now reaches the SQL factory validator. Each document keeps its source and index so a reader can tell which check rejected a batch before the write transaction began.
