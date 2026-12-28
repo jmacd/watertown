@@ -2578,3 +2578,144 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
         "one metadata scan per partition"
     );
 }
+
+// Plan 0112: separate discovering six heads from reading six known records.
+// This control uses only nonempty, single-writer table appends, one row each.
+#[tokio::test]
+async fn six_series_heads_after_reopen() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Deserialize)]
+    struct Head {
+        node_id: String,
+        version: i64,
+    }
+
+    let (dir, mut persistence, _) = fixture().await;
+    let pond = persistence.pond_id().to_owned();
+    let mut heads = HashMap::new();
+    let updates: &[&[usize]] = &[&[0, 1, 2, 3, 4, 5], &[1, 3, 5], &[1, 5], &[1]];
+    for (tick, changed) in updates.iter().enumerate() {
+        let tx = persistence.begin_test().await?;
+        let root = tx.root().await?;
+        if tick == 0 {
+            _ = root.create_dir_path("/alerts").await?;
+        }
+        for &check in *changed {
+            // The last decision for check 1 refers to an older observation.
+            let time_ms = if tick == 3 {
+                500
+            } else {
+                (tick as i64 + 1) * 1000
+            };
+            let bytes = utilities::test_helpers::generate_parquet_with_timestamps(vec![(
+                time_ms,
+                check as f64,
+            )])?;
+            let mut writer = root
+                .async_writer_path_with_type(
+                    format!("/alerts/{check}.series"),
+                    EntryType::TablePhysicalSeries,
+                )
+                .await?;
+            writer.set_mtime(1_700_000_000_000_000 - tick as i64);
+            writer.write_all(&bytes).await?;
+            _ = writer.infer_temporal_bounds().await?;
+        }
+        root.write_file_path_from_slice("/alerts/unrelated", b"other")
+            .await?;
+        // Retain the writer's answers outside the pond as an oracle, not a cache.
+        for record in tx.state()?.uncommitted_live_rows().await? {
+            if record.file_type == EntryType::TablePhysicalSeries {
+                _ = heads.insert(pending_record_owner(&record)?, record);
+            }
+        }
+        tx.commit_test().await?;
+    }
+    drop(persistence);
+    let mut reopened = OpLogPersistence::open(dir.path().join("pond"), pond.clone()).await?;
+    let tx = reopened.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let ids: Vec<_> = heads.keys().copied().collect();
+    assert_eq!(ids.len(), 6);
+    let part = ids[0].part_id();
+    assert!(ids.iter().all(|id| id.part_id() == part));
+    let history = state.list_files_versions(&ids).await?;
+    assert_eq!(history.iter().map(Vec::len).sum::<usize>(), 12);
+    let mut late_heads = 0;
+    for (id, versions) in ids.iter().zip(&history) {
+        let last = versions.iter().max_by_key(|v| v.version).expect("nonempty");
+        let written = &heads[id];
+        assert_eq!(last.version, written.version as u64);
+        assert_eq!(last.timestamp, written.timestamp);
+        assert_eq!(
+            last.event_times(),
+            (written.min_event_time, written.max_event_time)
+        );
+        let newest = versions
+            .iter()
+            .map(|v| v.event_times().1.expect("one timed row"))
+            .max()
+            .expect("nonempty");
+        if last.event_times().1.expect("timed head") < newest {
+            late_heads += 1;
+        }
+    }
+    assert_eq!(late_heads, 1);
+
+    let inner = state.inner.lock().await;
+    let partition = format!("pond_id = '{pond}' AND part_id = '{part}'");
+    let nodes = ids
+        .iter()
+        .map(|id| format!("'{}'", id.node_id()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let discovered: Vec<Head> = inner
+        .query_oplog_rows(&format!(
+            "SELECT node_id, MAX(version) AS version FROM delta_table \
+             WHERE {partition} AND node_id IN ({nodes}) GROUP BY node_id"
+        ))
+        .await?;
+    assert_eq!(discovered.len(), heads.len());
+    let selected = discovered
+        .iter()
+        .map(|head| {
+            format!(
+                "(node_id = '{}' AND version = {})",
+                head.node_id, head.version
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let records: Vec<OplogEntry> = inner
+        .query_oplog_rows(&format!(
+            "SELECT * FROM delta_table WHERE {partition} AND ({selected})"
+        ))
+        .await?;
+    for record in records {
+        let expected = heads
+            .remove(&pending_record_owner(&record)?)
+            .expect("one record per head");
+        assert_eq!(record.version, expected.version);
+        assert_eq!(
+            record.content.expect("inline table"),
+            expected.content.expect("written table")
+        );
+    }
+    assert!(heads.is_empty());
+    let scans = scans.lock().expect("scans");
+    assert_eq!(
+        scans.len(),
+        3,
+        "list, grouped discovery, exact fetch: {scans:?}"
+    );
+    assert_eq!(
+        scans
+            .iter()
+            .map(|s| s.columns.iter().any(|c| c == "content"))
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    Ok(())
+}

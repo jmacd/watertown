@@ -21,10 +21,11 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
-**Current direction:** [index version ranges and order at read time](#incremental-range-index).
-The prototype runs only in query-foundation tests. The strict writer
-contract, persistent index and production read path remain proposals.
-Existing ponds keep their current semantics.
+**Current direction:** Look up the last decision by append position.
+Use [version ranges](#incremental-range-index) to find the latest
+observation. The [six-series control](#six-heads-after-reopen) separates
+finding those positions from reading their payloads. Both experiments
+run only in tests. Existing ponds keep their current semantics.
 
 **2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
 develops the distinction between facts about an append, obligations of
@@ -151,6 +152,7 @@ lateness window as a reason to skip a version.
 ### What the prototype does
 
 The [test-only index](../../../crates/query-foundation/src/statistics/range_index.rs)
+in [`25f6c29b`](https://github.com/jmacd/watertown/commit/25f6c29b4eacc066477c820f11ecc464ce963470)
 uses [0103's chunk descriptors](../../../crates/query-foundation/src/snapshot.rs)
 and [query predicates](../../../crates/query-foundation/src/statistics.rs).
 Each append adds one leaf and combines adjacent equal-sized trees, much
@@ -175,21 +177,71 @@ on three Parquet files and counts summary visits and payload requests
 on ordered histories of 10, 100 and 1,000 chunks. It identifies merge
 groups; it does not implement a new merge operator.
 
-### Next storage experiment
+## Six heads after reopen
 
-The prototype starts with descriptors in memory. Rebuilding them on
-every open would pay the cost we want to remove. Persist or reuse the
-roots for an exact verified logical prefix, extend only from the new
-suffix and overlay pending writes without publishing them on abort.
-Never reuse a prefix across replacement, removal or a change of time
-axis without proving agreement. Treat a physical repack separately
-from a logical change.
+**2026-12-28 UTC · Storage control.** A head names the last nonempty
+append to one series. The [TLogFS fixture](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+`six_series_heads_after_reopen` writes six one-row tables together,
+then updates three, two and one in successive transactions. A sibling
+file changes every time. Modification times go backwards and the final
+decision refers to an older observation. Keep the six answers from the
+writer for comparison, close the pond and reopen it with just the file
+identities as query inputs.
 
-Run the [six-file comparison](ordered-appends-plan.md#first-experiment-count-the-work)
-on a reopened pond. Count the work of locating the roots as well as
-descending them. Compare a direct last-key lookup for proven strict
-series with range search for disordered data. Keep the result of an
-explicit full sort as the oracle and measure index maintenance separately.
+| Operation | Expected result | Columns needed from history |
+|---|---|---|
+| [Batched listing](../../../crates/tlogfs/src/persistence/metadata.rs) | 12 version descriptions | All version metadata |
+| Group `MAX(version)` by requested node | 6 head positions | Node and version within the partition |
+| Fetch the six exact `(node, version)` pairs | 6 matching records | Payload only in this query |
+
+The first two are alternative ways to discover the heads. The fixture
+checks the returned bytes and records the Delta scans and projections.
+Grouping reduces the rows returned to the caller. It can still examine
+every version. One scan can open many objects: [each changed node gets
+its own Parquet file](../../../crates/tlogfs/src/persistence/commit.rs).
+The physical read count remains to be measured.
+
+`MAX(version)` answers this fixture's question because the writer owns
+the sequence, every append contributes one row and each version is
+unique. Keep the [ordinary selection rules](../../../crates/provider/src/table_creation.rs)
+for general inputs. Empty appends, [repeated version numbers](../../../crates/tinyfs/src/persistence.rs)
+and replacement of historical runs all require more evidence.
+
+### Where to maintain the lookup
+
+Both [ordinary selection](../../../crates/provider/src/table_creation.rs)
+and [snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
+list every version today. Snapshot capture also reads each footer.
+Building the index there on every open would pay the discovery cost
+before the first search.
+
+Try maintaining a **derived lookup alongside Steward's incremental
+manifest**. [Commit preparation](../../../crates/steward/src/guard/reserved_nodes.rs)
+already checks the prior manifest root against the parent commit.
+The [series update](../../../crates/steward/src/content_tree/incremental.rs)
+has the prior series manifest and the appended versions together.
+Keep a direct reference to the last nonempty leaf for decisions. Add
+range summaries only for queries that need them. The [manifest fold](../../../crates/steward/src/content_tree/series.rs)
+aggregates known endpoints even when other leaves lack them. Its
+maximum alone cannot exclude a leaf of unknown time.
+
+1. Associate the lookup with the exact series manifest, time column,
+   unit and interpretation. Keep logical leaf positions separate from
+   the local mapping to records and packs. Recheck the mapping after
+   repacking or replication.
+2. [Hooks run before commit preparation](../../../crates/steward/src/guard.rs).
+   Overlay closed pending writes on the committed positions for hook
+   reads. Make the new lookup visible only with its committed root.
+   Abort leaves the old snapshot usable.
+3. Report and rebuild a missing or stale optional lookup from the
+   authoritative snapshot. Propagate unreadable records, contradictory
+   evidence and corrupt required metadata to the caller.
+
+Next, repeat the [six-file comparison](ordered-appends-plan.md#first-experiment-count-the-work)
+at 10, 100 and 1,000 versions. Count object opens and bytes separately
+for locating the committed root, finding heads and fetching rows. Compare
+grouped discovery with the direct lookup before choosing a persistent
+format. Charge index updates and cold recovery separately.
 
 ## Original documents
 

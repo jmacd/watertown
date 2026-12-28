@@ -261,6 +261,8 @@ The [single-writer clarification](0112-ordered-appends/README.md#reestablishing-
 
 The [range-index experiment](0112-ordered-appends/README.md#incremental-range-index) keeps append order and uses recorded ranges to find the latest eligible observation, select a time window and group overlapping versions. The prototype is confined to query-foundation tests; persistent lookup costs remain open.
 
+The [six-series control](0112-ordered-appends/README.md#six-heads-after-reopen) separates finding the last append from fetching its bytes after reopening a pond. The proposed lookup can reuse Steward's incremental manifest update; a grouped query still has to discover the winning versions.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |
