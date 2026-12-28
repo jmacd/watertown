@@ -8,8 +8,9 @@ Installing the image alone leaves capture off. [Testsuite recordings](#testsuite
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
 now support investigations from closed recordings. On the development
 branch, service and suite recordings share [one level of diagnostic
-detail](#diagnostic-coverage), including the byte ranges selected and
-staged by logfile ingestion. Comparison against new CI captures is pending.
+detail](#diagnostic-coverage), including logfile byte ranges and the
+lookups before `pond cat` plans SQL. Comparison against new CI captures
+is pending.
 
 ## Progress and next steps
 
@@ -667,6 +668,15 @@ to check the following questions.
   `success` and `error`, including help, version, usage and dispatch
   failures. Follow `span.outcome.error` to `watertown.command.usage_error`
   for a rejected invocation.
+- **Did `pond cat` resolve the same node twice?** In [fixture 100](../../../testsuite/tests/100-synthetic-timeseries-basic.sh),
+  compare [input inspection and provider resolution](https://github.com/jmacd/watertown/commit/2956c82e63368e36427035d9c1e719f1275c58e4)
+  before `plan SQL`. A [latest-record lookup](https://github.com/jmacd/watertown/commit/ec299654e25225bb53ad89b7ed47d2eb98974444)
+  selects a revision before fetching its payload. Both phases share
+  `watertown.requested_by`. Compare distinct requests by `watertown.file.id`,
+  `watertown.oplog.lookup`, `watertown.oplog.transaction_id` and
+  `watertown.oplog.snapshot`, then compare the selected version and timestamp.
+  [Whether the second lookup can safely be reused](https://github.com/jmacd/watertown/issues/253)
+  remains open.
 - **Why did the factory fail?** [Structured causes](https://github.com/jmacd/watertown/commit/7ed046f5ede83063f6991bfdf0ff5a30981943f3)
   distinguish a missing or unusable timestamp (056), a changed prefix
   (634) and an empty required export (049). Follow `watertown.run.outcome.error`
