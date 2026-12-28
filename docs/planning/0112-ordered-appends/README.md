@@ -27,9 +27,10 @@ and process only the new transitions after a verified append.
 [Measuring Delta reads](#measuring-delta-reads) separates the cost of
 finding the committed snapshot from fetching the new record. [Sprintr
 identified a growing scan](#finding-the-commit-tip) inside the first
-step. The branch now uses Delta file statistics to narrow that scan
-and [reuses the writer's metadata](#reserving-the-next-version) to
-avoid a second scan during an append.
+step. The branch now uses Delta file statistics to narrow that scan,
+[reuses the writer's metadata](#reserving-the-next-version) for allocation
+and [checks a suffix of the byte stream](#resuming-a-byte-stream)
+before reading older revisions.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -248,6 +249,39 @@ imports and reservations still advance its local position. The
 requires a single history scan, resuming bytes from version 3 while
 reserving 8 after an empty version 7. This removes the allocation scan;
 the first pass still grows with retained history.
+
+### Resuming a byte stream
+
+**2026-12-28 UTC.** [`f1cb3c1a`](https://github.com/jmacd/watertown/commit/f1cb3c1ac50f99a7e4c47810b7d53b13149f8fd7)
+uses the [Bao block size](../../../crates/utilities/src/bao_outboard.rs)
+to choose how far back to look. The previous outboard gives the cumulative
+length. Only the unfinished block needs bytes from prior appends. A full
+16 KiB of live data covers every possible remainder.
+
+The [commit writer](../../../crates/tlogfs/src/persistence/commit.rs)
+records logical sizes and collapse statistics in new Delta Add actions.
+Within the same
+64-file sample used for the commit tip, [TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
+counts `minimum size * row count` for files with known sizes and no
+merges. It works back from the greatest minimum version until it has
+one block. The query keeps that version and above, **plus every row
+carrying either collapse endpoint**, including older imports.
+
+After adding pending rows, the writer checks live bytes in stream order.
+Only loose rows before the chosen version could be missing. They cannot
+hide later content or affect the version and collapse maxima. If a merge
+leaves the suffix short, the writer repeats discovery over full metadata.
+With too little evidence it starts with full metadata. Old files without
+collapse statistics can still cost a read even on a hit.
+
+The [physical-read comparison](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+requires the cold writer to open three of four files: versions 5 and 7
+supply the partial block and empty version 12 requires reserving 13.
+A fresh full read must open all four and return the same outboard. A
+second case imports a merge at version 2 covering 3 through 7; the writer
+must recover the prefix before that merge. These are CI expectations.
+The [case 065 identity probe](#measuring-delta-reads) measures a separate
+read, not the cost of opening a byte writer.
 
 ## Reestablishing a single writer
 

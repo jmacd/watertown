@@ -117,8 +117,16 @@ To find the growing cost, separate **discovering what changed** from
 When reopening a byte series, TLogFS needs both the last live bytes and
 the greatest physical version. An empty version 7 after data at version 3
 means resume the bytes from 3 and reserve 8. The writer shares one
-metadata scan between these decisions. An allocator without a complete
-candidate set queries the committed maxima separately.
+set of metadata between these decisions. An allocator without evidence
+of the committed maxima queries them separately.
+
+To resume an append after reopening the pond, the writer needs at most
+one partial 16 KiB Bao block. Delta file statistics suggest where to
+start reading version metadata. The writer keeps every merge, applies
+pending writes and checks that the suffix still contains a full block
+of live bytes in stream order. Without enough evidence it reads the
+full metadata history. In either case it reads payloads backwards from
+the end of the stream until it has the partial block.
 
 1. **Identify the append.** TLogFS records a logical leaf for each
    nonempty native series append. A file leaf counts bytes; a table
