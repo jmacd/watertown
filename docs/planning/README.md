@@ -257,6 +257,8 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md) proposes inheriting the series contract while generating fresh evidence for each append. [Case 105](../../testsuite/tests/105-instrument-deployment.sh) distinguishes raw instrument history from the readings that belong to a deployment.
 
+The [single-writer clarification](0112-ordered-appends/README.md#reestablishing-a-single-writer) contrasts HydroVu's assumed complete prefix with a collector log whose points can arrive out of order. A change of writer and the arrival of a delayed point are separate events.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Proposed |
