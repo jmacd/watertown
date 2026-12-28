@@ -106,6 +106,35 @@ fn classify(work: ObjectStoreMetricsSnapshot, phase: &'static str, id: FileID) -
     reads
 }
 
+pub(super) struct TickMeter {
+    metrics: Arc<ObjectStoreMetrics>,
+    id: FileID,
+}
+
+impl TickMeter {
+    pub(super) async fn start(ship: &mut Ship) -> anyhow::Result<Self> {
+        // Identify the files before installing a fresh store for the whole tick.
+        let tx = ship
+            .begin_read(&PondUserMetadata::new(vec!["ledger-id".into()]))
+            .await?;
+        let id = tx.root().await?.get_node_path(LEDGER).await?.id();
+        _ = tx.commit().await?;
+        let metrics = Arc::new(ObjectStoreMetrics::default());
+        reopen(ship, metrics.clone()).await?;
+        metrics.reset();
+        Ok(Self { metrics, id })
+    }
+
+    pub(super) fn finish(self) -> anyhow::Result<serde_json::Value> {
+        let reads = classify(self.metrics.snapshot(), "quiet tick", self.id);
+        ensure!(
+            reads.commit_log > 0,
+            "meter missed the ledger identity lookup"
+        );
+        Ok(serde_json::to_value(reads)?)
+    }
+}
+
 pub async fn measure(ship: &mut Ship, count: u64, prior: &str) -> anyhow::Result<()> {
     ensure!(count >= 2, "expected a nonempty prefix");
     let metrics = Arc::new(ObjectStoreMetrics::default());

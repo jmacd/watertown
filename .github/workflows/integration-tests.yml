@@ -59,6 +59,7 @@ jobs:
               echo
               grep '^|' /tmp/test-065-monitor-cost.log | awk '
                 /^\| Versions \|/ { print "\nPhysical reads for one new transition (distinct files per phase).\n" }
+                /^\| Quiet tick after / { print "" }
                 { print }
               '
             fi

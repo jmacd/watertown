@@ -141,7 +141,14 @@ pub async fn run(
     mailbox: Option<Mailbox<'_>>,
 ) -> anyhow::Result<()> {
     let meta = PondUserMetadata::new(std::env::args().collect());
-    let result = if op != "snapshot" {
+    let (op, meter) = match op {
+        "measure-reads" => (
+            "measure",
+            Some(super::ledger_reads::TickMeter::start(ship).await?),
+        ),
+        _ => (op, None),
+    };
+    let mut result = if op != "snapshot" {
         let before = ship.last_write_seq();
         let started = Instant::now();
         let tx = if op == "baseline" {
@@ -201,6 +208,9 @@ pub async fn run(
         _ = tx.commit().await?;
         serde_json::json!({"report": report, "evaluation_us": elapsed.as_micros()})
     };
+    if let Some(meter) = meter {
+        result["reads"] = meter.finish()?;
+    }
     serde_json::to_writer(std::io::stdout().lock(), &result)?;
     Ok(())
 }

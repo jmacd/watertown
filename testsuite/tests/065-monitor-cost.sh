@@ -128,16 +128,25 @@ check 'jq -se "map(.[] | select(.phase == \"series identity\") | .commit_log) ==
     "finding the tip reads one commit-log object at each history size"
 
 pond copy host:///tmp/history.csv /unrelated.csv
-sample measure sibling
-check 'jq -e ".ledger_rows == 24 and .ledger_versions == 0 and .ledger_rows_read == 0 and (.committed | not)" /tmp/measure-sibling.json' \
-    "an unrelated commit leaves the ledger summary reusable"
+sample measure-reads sibling
 summary=("$POND"/cache/summary_*.json)
 [[ ${#summary[@]} == 1 && -f ${summary[0]} ]]
 mv "${summary[0]}" /tmp/saved-summary.json
-sample measure rebuild
-check 'jq -e ".ledger_rows == 24 and .ledger_versions == 24 and .ledger_rows_read == 24 and (.committed | not)" /tmp/measure-rebuild.json' \
-    "losing the summary replays the full ledger"
-check 'jq -se ".[0].snapshot == .[1].snapshot" /tmp/measure-{sibling,rebuild}.json' \
+sample measure-reads rebuild
+echo
+echo '| Quiet tick after unrelated commit | Prior rows | Versions listed | Rows decoded | Ledger files opened |'
+echo '|---|---:|---:|---:|---:|'
+for mode in sibling rebuild; do
+    jq -r --arg mode "$mode" '
+        ["| " + (if $mode == "sibling" then "Saved summary" else "Full replay" end),
+         .ledger_rows, .ledger_versions, .ledger_rows_read, .reads.ledger] | join(" | ") + " |"
+    ' "/tmp/measure-reads-$mode.json"
+done
+check 'jq -e ".ledger_rows == 24 and .ledger_versions == 0 and .ledger_rows_read == 0 and .reads.ledger == 0 and .committed == false" /tmp/measure-reads-sibling.json' \
+    "an unrelated commit leaves the ledger summary reusable without opening any ledger file"
+check 'jq -e ".ledger_rows == 24 and .ledger_versions == 24 and .ledger_rows_read == 24 and .reads.ledger == 24 and .committed == false" /tmp/measure-reads-rebuild.json' \
+    "losing the summary replays all 24 ledger files through the same meter"
+check 'jq -se "length == 2 and (.[0].snapshot.checks | length) == 6 and .[0].snapshot == .[1].snapshot" /tmp/measure-reads-{sibling,rebuild}.json' \
     "replay and reuse agree at the same committed snapshot"
 
 jq '.result = "null"' /tmp/saved-summary.json > "${summary[0]}"
