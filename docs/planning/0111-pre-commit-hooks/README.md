@@ -15,8 +15,9 @@ a fresh committed snapshot for read-only monitoring. The existing
 [read-after-write fixture](../../../crates/steward/tests/read_after_write_test.rs)
 demonstrates the underlying transaction behavior for a native series.
 
-The first increment of [the proposal](https://github.com/jmacd/watertown/commit/88830e8a)
-is on the development branch. A local producer calls
+[jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255) merged
+the first increment of [the proposal](https://github.com/jmacd/watertown/commit/88830e8a)
+on 2026-12-28. A local producer calls
 [`Ship::begin_write_with_hooks`](../../../crates/steward/src/ship.rs) with
 names under `/system/precommit/` and one evaluation time. Steward captures
 the committed configuration at begin and [runs the selected hooks](../../../crates/steward/src/guard/pre_commit.rs)
@@ -58,11 +59,26 @@ exercises [simulated email delivery](../0108-five-minute-water-monitoring/README
 after commit and on quiet ticks. Publication, email and delivery acknowledgments
 stay outside the hook.
 
+### A late pressure reading
+
+**2026-12-28 UTC · [Test producer](https://github.com/jmacd/watertown/commit/06981e97bc7771de1ff95b9b41f204dd3359d4c1).**
+The [pressure hook](../../../crates/steward/src/guard/series_identity/tests/pre_commit.rs)
+uses the last append, one sample per write. A quiet tick saves the
+committed reading of 40. The next write supplies 10 with an earlier
+timestamp. Reusing 40 would miss the alarm. The sample and the pressure
+decision must share a transaction sequence, and another tick after reopen
+must save 10 without repeating the decision.
+
+The [six-series comparison](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)
+checks the committed result against replay. The test threshold and the
+choice to act on every arrival belong to this fixture. The monitor
+experiment still uses one ledger per report.
+
 ## Original documents
 
 | Document | First record (UTC) | Merged into main |
 |---|---|---|
-| [Steward pre-commit hooks](pre-commit-hooks-plan.md) | 2026-12-27 | Pending |
+| [Steward pre-commit hooks](pre-commit-hooks-plan.md) | 2026-12-27 | [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255) on 2026-12-28 |
 
 Related: [0025 Transaction guard](../0025-transaction-guard/README.md) · [0049 Pending state](../0049-directory-snapshots/README.md) · [0108 Water monitoring](../0108-five-minute-water-monitoring/README.md)
 

@@ -8,12 +8,17 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-28 UTC · [Six decisions and their observation times](#six-decisions-and-their-observation-times).**
+Two test producers compare a late append with full replay. One grows
+pressure history while five series stay fixed. The other uses an
+[0111 hook](../0111-pre-commit-hooks/README.md#a-late-pressure-reading)
+to derive the decision from a pending sample.
+
 **2026-12-28 UTC · [Quiet-tick milestone](#quiet-tick-milestone).**
 [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255)
 stops at recovering the existing per-report ledger across processes.
-Each tick still evaluates all six checks and their freshness. The
-[six-series comparison](#compare-two-uses-of-the-same-prefix) is the
-next experiment for 0112. It can use this ledger as its reference.
+Each tick still evaluates all six checks and their freshness. This ledger
+remains the reference for the [six-series comparison](#compare-two-uses-of-the-same-prefix).
 The production alert rollout belongs to [0108](../0108-five-minute-water-monitoring/README.md).
 
 [0103](../0103-typed-queries/README.md) gave queries a vocabulary for
@@ -126,13 +131,9 @@ adds one final check to the two untimed runs. The [store meter](../../../crates/
 must see the commit-log lookup in both processes, **zero ledger files
 on reuse and all 24 on replay**. This distinguishes avoiding the reads
 from merely returning zero rows. The exact-hit path returns before
-segment discovery. The file counts await CI on the new fixture.
-
-For the next comparison, hold five series fixed and append a late
-observation to one. After reopen at 10, 100 and 1,000 versions, compare
-the last producer decision and the latest eligible observation with
-their respective full reads. Count discovery and payload work separately
-before choosing a new layout or index.
+segment discovery. [Case 065 at `cbe19cbe`](https://github.com/jmacd/watertown/actions/runs/52374750958/job/161999792053)
+confirmed **0 versus 24** for versions listed, rows decoded and ledger
+files opened after the unrelated commit.
 
 ### Reuse on a quiet tick
 
@@ -761,6 +762,34 @@ Neither comparison requires a chronological sensor stream. Evaluate the
 range prototype separately for observation-time queries where the last
 append may lose to an earlier one.
 
+### Six decisions and their observation times
+
+**2026-12-28 UTC · [Steward fixture](https://github.com/jmacd/watertown/commit/d2ee5ebeee6e6973528964c9c1b1c813acfd0c7e).**
+The [direct writer](../../../crates/steward/src/guard/series_identity/tests.rs)
+saves six answers in memory, appends one pressure decision and reopens
+the pond. At 10, 100 and 1,000 prior pressure versions the new decision
+opens an alarm at observation time 500. The latest observation by time
+still says clear at 2,000. Through the inclusive cutoff of 500 the new
+row wins, including ties settled by producer sequence. The original
+well alarm stays open.
+
+| Read after reopen | Comparison |
+|---|---|
+| Saved answers | Look up all six identities through one manifest root. Verify the changed series' suffix and read its exact record. Repeat with no change. |
+| Grouped Delta query | Find `MAX(version)` for each of the same six nodes and fetch each decision by its record name. |
+| Full replay | Decode every row and sort separately by producer sequence and by `(timestamp, producer_seq)`. Check all three answers per series. |
+
+The [store meter](../../../crates/steward/src/ship/tests.rs) starts from
+the same Delta version with file IDs in hand. The test checks distinct
+files opened for discovery, suffix metadata, payload and replay. The
+grouped query returns six positions but is expected to open the same
+files as replay. The saved-answer path should open one commit-log file
+and only the new pressure file, with no series reads on a repeat.
+Seeding a batch of versions in one commit separates version count from
+file count. Pond startup, saving the initial answers and work inside
+the [separate hook fixture](../0111-pre-commit-hooks/README.md#a-late-pressure-reading)
+are outside these measurements.
+
 ### Conditions for reusing a lookup
 
 Both [ordinary selection](../../../crates/provider/src/table_creation.rs)
@@ -808,8 +837,8 @@ and restart. Charge maintenance and recovery separately.
 
 | Document | First record (UTC) | Merged into main |
 |---|---|---|
-| [Ordered appends and latest-row reads](ordered-appends-plan.md) | 2026-12-27 | Pending |
-| [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md) | 2026-12-28 | Pending |
+| [Ordered appends and latest-row reads](ordered-appends-plan.md) | 2026-12-27 | [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255) on 2026-12-28 |
+| [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md) | 2026-12-28 | [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255) on 2026-12-28 |
 
 Related: [0048 Repeated record queries](../0048-repeated-record-queries/README.md) · [0094 Rollup storage](../0094-rollup-storage/README.md) · [0097 Logical series identity](../0097-logical-series/README.md) · [0103 Typed incremental queries](../0103-typed-queries/README.md) · [0108 Water monitoring](../0108-five-minute-water-monitoring/README.md)
 
