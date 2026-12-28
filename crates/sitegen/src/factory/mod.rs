@@ -33,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tinyfs::ResultExt;
+use utilities::sprintr;
 
 // ---------------------------------------------------------------------------
 // Clap command parsing
@@ -413,6 +414,7 @@ async fn build_site_from_root(
         }
         for (path, (page, region)) in requested {
             let data = root.read_file_path_to_vec(&path).await.map_err(|e| {
+                documentation::rejected("include_read", &page, &path);
                 tinyfs::Error::Other(format!(
                     "{page}: cannot include source '{path}' region '{}': {e}",
                     region.as_deref().unwrap_or("<complete file>")
@@ -691,12 +693,12 @@ fn check_export_result(
     source: &str,
     files: &[(Vec<String>, provider::export::ExportOutput)],
 ) -> Result<(), FactoryError> {
-    sprintr_prototype::attributes! {
+    sprintr::attributes! {
         /// Matched source for which a required export produced no files
         export_source: str = "watertown.sitegen.export_source";
     }
     if files.is_empty() && !stage.allow_empty {
-        return Err(sprintr_prototype::reason!(
+        return Err(sprintr::reason!(
             "Other: No files were exported for: {}",
             export_source = source
         )
@@ -4096,7 +4098,7 @@ routes:
             "site:\n  title: Readings\n  base_url: /\nexports:\n  - name: readings\n    pattern: /expired\n",
         ).unwrap();
         let error = check_export_result(&config.exports[0], "/expired", &[]).unwrap_err();
-        let cause = error.downcast::<sprintr_prototype::Reason>().unwrap();
+        let cause = error.downcast::<sprintr::Reason>().unwrap();
         assert_eq!(
             cause.to_string(),
             "Other: No files were exported for: /expired"

@@ -11,6 +11,24 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html::push_html};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
+/// Keep the failing relationship even when the renderer returns a string diagnostic.
+pub(crate) fn rejected(check: &str, source: &str, target: &str) {
+    utilities::sprintr::attributes! {
+        /// Documentation validation that rejected the input
+        validation: str = "watertown.sitegen.check";
+        /// Input or rendered page under validation
+        origin: str = "watertown.sitegen.source";
+        /// Referenced path, region or link
+        reference: str = "watertown.sitegen.target";
+    }
+    utilities::pond_trace_event!(
+        "sitegen rejected {}: {} -> {}",
+        validation = check,
+        origin = utilities::recording::redact_credentials(source).as_ref(),
+        reference = utilities::recording::redact_credentials(target).as_ref()
+    );
+}
+
 fn options() -> Options {
     Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES
 }
@@ -134,6 +152,7 @@ fn include_path(config: &DocumentationConfig, path: &str) -> Result<String, Stri
             return Ok(path);
         }
     }
+    rejected("include_roots", &config.source_root, &path);
     Err(format!(
         "source '{path}' is outside documentation include_roots"
     ))
@@ -223,7 +242,9 @@ pub(crate) fn register_source(
             let content = sources
                 .get(&path)
                 .ok_or_else(|| format!("missing source '{path}'"))?;
-            let text = region_text(content, region)?;
+            let text = region_text(content, region).inspect_err(|_| {
+                rejected("include_region", &path, region.unwrap_or("<complete file>"));
+            })?;
             let language = args.get_str("language").unwrap_or("text");
             if !language
                 .chars()
@@ -277,6 +298,7 @@ impl PageIndex {
                 ));
             }
             if let Some(previous) = outputs.insert(&job.output_path, &job.page_source) {
+                rejected("output_collision", &job.page_source, &job.output_path);
                 return Err(format!(
                     "output collision '{}': '{}' and '{}'",
                     job.output_path, previous, job.page_source
@@ -321,6 +343,7 @@ impl PageIndex {
         };
         let normalized = normalize(&joined)?;
         let target = self.sources.get(&normalized).ok_or_else(|| {
+            rejected("unpublished_source", source, destination);
             format!(
                 "{source}: Markdown link '{destination}' has no published source '{normalized}'"
             )
@@ -726,6 +749,7 @@ pub(crate) fn validate_output(output: &Path, base: &str) -> Result<(), String> {
                     .strip_prefix(base)
                     .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
                     .ok_or_else(|| {
+                        rejected("outside_base_url", &source, &destination);
                         format!("{source}: link '{destination}' is outside base_url '{base}/'")
                     })?;
                 normalize(suffix)?
@@ -747,6 +771,7 @@ pub(crate) fn validate_output(output: &Path, base: &str) -> Result<(), String> {
             target.push_str("index.html");
         }
         if !output.join(&target).is_file() {
+            rejected("broken_link", &source, &destination);
             return Err(format!(
                 "{source}: broken internal link '{destination}' (output '{target}')"
             ));
@@ -760,6 +785,7 @@ pub(crate) fn validate_output(output: &Path, base: &str) -> Result<(), String> {
                 .get(&target)
                 .is_some_and(|ids| !ids.contains(fragment.as_ref()))
         {
+            rejected("broken_fragment", &source, &destination);
             return Err(format!(
                 "{source}: broken fragment '{destination}' (output '{target}')"
             ));
@@ -916,19 +942,31 @@ mod tests {
         validate_output(dir.path(), "/watertown/").unwrap();
         std::fs::write(dir.path().join("a.html"), "<h2 id=\"a-b\"></h2><a title=\">\" href=\"/watertown/a.html#a%2Db\">yes</a><script>const text = '<a href=\"ignored\">';</script>").unwrap();
         validate_output(dir.path(), "/watertown/").unwrap();
-        for link in [
-            "/watertown/a.html#missing",
-            "/watertown/missing.html",
-            "/other/a.html",
+        use utilities::sprintr::{Argument, Logger, Message, span};
+        for (link, check) in [
+            ("/watertown/a.html#missing", "broken_fragment"),
+            ("/watertown/missing.html", "broken_link"),
+            ("/other/a.html", "outside_base_url"),
         ] {
             std::fs::write(
                 dir.path().join("a.html"),
                 format!("<a href=\"{link}\">no</a>"),
             )
             .unwrap();
+            let mut logger = Logger::new(Vec::new());
+            logger.start().unwrap();
+            logger.with_default(|| {
+                let _root = span!("validate").enter();
+                assert!(
+                    validate_output(dir.path(), "/watertown/").is_err(),
+                    "{link}"
+                );
+            });
+            let evidence = [check, "a.html", link].map(|s| Argument::String(s.into()));
             assert!(
-                validate_output(dir.path(), "/watertown/").is_err(),
-                "{link}"
+                serde_json::Deserializer::from_slice(&logger.into_inner())
+                    .into_iter::<Message>()
+                    .any(|event| event.unwrap().args == evidence)
             );
         }
     }
