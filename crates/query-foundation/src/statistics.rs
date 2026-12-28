@@ -7,6 +7,9 @@
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 
+#[cfg(test)]
+mod range_index;
+
 /// Inclusive minimum and maximum event time for one immutable chunk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimeInterval {

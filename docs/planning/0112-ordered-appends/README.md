@@ -1,6 +1,6 @@
 # 0112 - Ordered appends and latest-row reads
 
-**Proposed** · First record: 2026-12-27 (UTC)
+**Partial** · First record: 2026-12-27 (UTC)
 
 Can Watertown read the last observation from each of six independently
 updated table series without visiting their histories? When does that
@@ -21,10 +21,10 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
-This effort proposes a series-level contract and an experiment, starting
-with a declared, verified append key. Existing ponds keep their current
-semantics. No new order declaration, read optimization, physical layout
-or deployment has shipped.
+**Current direction:** [index version ranges and order at read time](#incremental-range-index).
+The prototype runs only in query-foundation tests. The strict writer
+contract, persistent index and production read path remain proposals.
+Existing ponds keep their current semantics.
 
 **2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
 develops the distinction between facts about an append, obligations of
@@ -96,9 +96,10 @@ measured against source progress, not elapsed wall time. Check any
 proposed advance against the source's clock policy first. One erroneous
 future timestamp must not close the window on the rest of the stream.
 
-Sort and reconcile the unsettled rows before appending a verified prefix.
-Readers needing fresh data can combine that prefix with the provisional
-tail. An alert need not wait for settlement. A change to settled history
+When materializing a strictly ordered output, sort and reconcile the
+unsettled rows before appending a verified prefix. A reader can instead
+order the relevant rows at query time and use the provisional tail.
+An alert need not wait for settlement. A change to settled history
 requires explicit repair or a diagnostic, never silent loss or a false
 ordering claim. The [rollup sealing policy](ordered-appends-plan.md#what-the-acceptance-window-means-today)
 and the pressure alarm duration remain independent of this window.
@@ -114,6 +115,81 @@ no revision information. A conflict needs an explicit rule or an error.
 For HydroVu, simulate a page split inside a second and a later read that
 reveals a previously absent point. Only the latter is a service violation
 once completeness of the original pull is established.
+
+## Incremental range index
+
+**2026-12-28 UTC · Experiment.** Ordering is a verified property.
+Lateness is a declared tolerance. Pruning is a consequence of evidence.
+Start with one origin, retain the observations in arrival order and
+answer three questions from the ranges of its nonempty versions:
+
+| Append | Earliest | Latest |
+|---|---|---|
+| A | 10:00 | 10:05 |
+| B | 10:06 | 10:10 |
+| C | 10:08 | 10:15 |
+
+1. **Where is the latest eligible observation?** Try C first. If it
+   returns 10:15, neither B nor A can improve the answer. If a deployment
+   ended before 10:12 and C returns only 10:08, B is still a candidate.
+   A recorded upper limit is not itself a qualifying observation.
+2. **Which versions can contribute to a window?** For `[10:05, 10:08)`
+   keep A and B. C starts on the excluded endpoint. Apply the exact
+   predicate to the selected rows.
+3. **Which versions need a merge?** For the full stream, A precedes
+   the group containing B and C. Sort individual inputs where row order
+   is unproven, merge overlapping inputs, then concatenate disjoint groups.
+   A later append spanning 10:05 to 10:06 would connect all three. A gap
+   in today's snapshot says nothing about future settlement.
+
+Strict event-time appends are the simplest case. Even zero permitted
+lateness does not certify order within a batch or resolve equal keys.
+Keep the [writer checks](ordered-appends-plan.md#verify-once-at-the-write-boundary)
+for a strict declaration. For ordinary input, do not use an expected
+lateness window as a reason to skip a version.
+
+### What the prototype does
+
+The [test-only index](../../../crates/query-foundation/src/statistics/range_index.rs)
+uses [0103's chunk descriptors](../../../crates/query-foundation/src/snapshot.rs)
+and [query predicates](../../../crates/query-foundation/src/statistics.rs).
+Each append adds one leaf and combines adjacent equal-sized trees, much
+like carrying a bit in a binary counter. Each parent covers the minimum
+and maximum of its children. One unknown child makes its parent unknown;
+the other child still has usable evidence. An empty chunk adds no leaf.
+The trees follow append order even when a new point is a month late.
+
+This representation has fewer than `2N` nodes for `N` nonempty chunks.
+It creates at most logarithmically many parents on one append, fewer
+than one per append on average. A reader starts at the remaining roots,
+skips proven misses and visits candidates by descending upper limit.
+For a latest read, stop only when the best remaining upper limit is
+strictly below an actual matching time. Preserve all tied versions for
+the caller's identity policy. Unknown ranges stay eligible. Broad or
+interleaved ranges can still require the whole history.
+
+The experiment compares candidate membership and winning versions with
+full scans after successive appends, including a late bridge, loose
+statistics, ties and a missing range. It checks actual object opens
+on three Parquet files and counts summary visits and payload requests
+on ordered histories of 10, 100 and 1,000 chunks. It identifies merge
+groups; it does not implement a new merge operator.
+
+### Next storage experiment
+
+The prototype starts with descriptors in memory. Rebuilding them on
+every open would pay the cost we want to remove. Persist or reuse the
+roots for an exact verified logical prefix, extend only from the new
+suffix and overlay pending writes without publishing them on abort.
+Never reuse a prefix across replacement, removal or a change of time
+axis without proving agreement. Treat a physical repack separately
+from a logical change.
+
+Run the [six-file comparison](ordered-appends-plan.md#first-experiment-count-the-work)
+on a reopened pond. Count the work of locating the roots as well as
+descending them. Compare a direct last-key lookup for proven strict
+series with range search for disordered data. Keep the result of an
+explicit full sort as the oracle and measure index maintenance separately.
 
 ## Original documents
 

@@ -259,9 +259,11 @@ The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md
 
 The [single-writer clarification](0112-ordered-appends/README.md#reestablishing-a-single-writer) contrasts HydroVu's assumed complete prefix with a collector log whose points can arrive out of order. A change of writer and the arrival of a delayed point are separate events.
 
+The [range-index experiment](0112-ordered-appends/README.md#incremental-range-index) keeps append order and uses recorded ranges to find the latest eligible observation, select a time window and group overlapping versions. The prototype is confined to query-foundation tests; persistent lookup costs remain open.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
-| 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Proposed |
+| 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |
 
 ## Current references
 
