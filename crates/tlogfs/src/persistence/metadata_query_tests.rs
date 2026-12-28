@@ -199,6 +199,7 @@ async fn startup_confirms_local_origin_only_with_an_active_partition()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("pond");
+    std::fs::create_dir_all(&path)?;
     let local = uuid7::uuid7();
     let foreign = uuid7::uuid7();
     let mut persistence = OpLogPersistence::create_empty(&path, local.to_string()).await?;
