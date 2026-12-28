@@ -8,7 +8,8 @@ Installing the image alone leaves capture off. [Testsuite recordings](#testsuite
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
 now support investigations from closed recordings. On the development
 branch, service and suite recordings share [one level of diagnostic
-detail](#diagnostic-coverage). Comparison against new CI captures is pending.
+detail](#diagnostic-coverage), including the byte ranges selected and
+staged by logfile ingestion. Comparison against new CI captures is pending.
 
 ## Progress and next steps
 
@@ -674,6 +675,12 @@ to check the following questions.
   In 213, [Sitegen validation](https://github.com/jmacd/watertown/commit/01e1765aa24e84ff7312599ae3459b1f7fa046fb)
   records `watertown.sitegen.check` with the source and target at the
   rejection site, even when the returned error loses that detail.
+- **Where did ingestion resume?** [Logfile decisions](https://github.com/jmacd/watertown/commit/f9274d4ffe00814d53579c2a4357a2a0bc431012)
+  record `[start_offset, end_offset)` and the bytes deferred at a partial
+  line. In 056, compare the first staged end with the next append's start.
+  In 633, follow `rotation_tail` from the [tracked prefix](../0085-logfile-prefix/README.md)
+  to the matched archive. `watertown.ingest.versions_staged` counts closed
+  writers. Steward reports whether the transaction committed.
 - **Which level did the work?** [Per-level decisions](https://github.com/jmacd/watertown/commit/11672c46713aa182fd8e75dcd9d032c621381cfd)
   identify the input, resolution and reason. In 732, compare the first
   and repeated hourly reads at 60, 600 and 3,600 seconds. Follow each

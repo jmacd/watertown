@@ -115,6 +115,7 @@ For repeated work, start with the decision and check the resulting work:
 
 | Question | Sprintr fields |
 |---|---|
+| Why did ingestion stop at this byte? | `watertown.ingest.decision` gives the selected range and `watertown.ingest.deferred_bytes`. Match the range to `watertown.ingest.versions_staged`, then check the transaction outcome. |
 | Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |
 | Why did an export scan earlier rows? | Compare `watertown.export.changed_since` with `watertown.export.rewrite_from` in Unix seconds. |
 | Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` |
