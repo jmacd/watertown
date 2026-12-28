@@ -37,8 +37,9 @@ reads the end of the local history; verification reads the whole file.
 
 **2026-12-28 UTC · [Reopening Delta](#reopening-delta).** The data-table
 snapshot still opened 9, 15 and 31 log files. Primary and factory writes
-now attempt a Delta checkpoint every ten versions. Sequence recovery
-on a fresh pond open still reads retained transaction metadata.
+now attempt a Delta checkpoint every ten versions. [Pond startup](#recovering-transaction-sequences)
+shares one data snapshot between identity and sequence recovery. A
+marked single-owner commit can supply the sequence in one read.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -290,12 +291,46 @@ within the Delta log totals. The target is fewer than ten JSON files
 per reopen and one checkpoint at 8 and 24 transitions. The checkpoint
 still represents the active file inventory. Results are pending.
 
-The next measurement belongs in [pond open](../../../crates/steward/src/ship/bootstrap.rs).
-It opens the data table for identity and again for persistence.
-[Sequence recovery](../../../crates/tlogfs/src/persistence.rs) reads
-retained commit metadata to find the maximum sequence for each pond.
-A maintenance commit can lack a sequence, and a foreign import can
-advance a different pond. Preserve both cases when reducing that work.
+### Recovering transaction sequences
+
+**2026-12-28 UTC.** The case 065 meter starts after the initial pond
+open. [0005](../0005-delta-table-reuse/README.md) addressed earlier
+repeated opens. [0063](../0063-cross-pond-import/README.md) and the
+[remote redesign](../0077-remote-redesign/README.md) explain why the
+data table may hold more than one pond's history.
+
+[`69dcdcad`](https://github.com/jmacd/watertown/commit/69dcdcad44cfe0e0a4080bc4d444ff7f932e162a)
+reuses the data table opened by [Steward](../../../crates/steward/src/ship/bootstrap.rs).
+With multiple pond partitions, the oldest named local transaction
+identifies the pond. The same pass recovers the maximum sequence for
+each owner. An empty restoration scaffold uses the cached control ID.
+Legacy transactions without a pond ID count toward the resolved local
+sequence.
+
+[`a2d6d7e8`](https://github.com/jmacd/watertown/commit/a2d6d7e8197b29b22932ccaa7f8fd8ebb924e41f)
+adds `pond_single_sequence_base` beside `pond_txn` in the Delta commit
+metadata. The [writer](../../../crates/tlogfs/src/persistence/commit.rs)
+can mark an advancing local write after an empty table or a prefix with
+one named sequence owner. A foreign data partition alone says nothing
+about who assigned the transaction sequence.
+
+[Recovery](../../../crates/tlogfs/src/persistence/startup.rs) starts at
+the loaded version. A marked commit at version `N` covers the earlier
+sequence history only if it was prepared at `N - 1`. A retry that
+lands later must include intervening imports. Unmarked commits still
+contribute their own sequences. If cleanup left a gap, list the
+remaining older JSON files rather than assuming they all expired.
+Malformed transaction metadata fails recovery.
+
+The [comparison](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+holds two snapshots open while a newer transaction lands. After snapshot
+loading it requires one GET for a marked tip, two for a maintenance
+commit after that tip, and no directory listings in either case. A
+second history includes foreign sequence 91, unnamed sequence 7, a
+retention gap and a retried local write. The next local write must
+advance to 8 and preserve 91 across reopen. CI results are pending.
+Enumerating the loaded file inventory to identify its ponds remains a
+separate cost.
 
 ### Reserving the next version
 
@@ -408,7 +443,7 @@ Both [tile writers](../../../crates/sync-store/src/tlog/tiles.rs) use
 It reads backwards in 1 KiB blocks until it can parse the last complete
 line. A malformed last record stops the append. A repeated or smaller
 size leaves the file alone, including any torn suffix. A larger size
-replaces only that suffix and adds one line. The comparison requires
+replaces only that suffix and adds one line. [The comparison passed at `07a88e9c`](https://github.com/jmacd/watertown/actions/runs/52356601049/job/161937571408):
 one block at both 100 and 1,000 ordinary checkpoints.
 
 Earlier malformed lines remain visible to [full inspection and verification](../../../crates/cmd/src/commands/tlog.rs).

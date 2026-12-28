@@ -275,6 +275,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Reopening Delta](0112-ordered-appends/README.md#reopening-delta) still opened 9, 15 and 31 log files. Both data writers now apply the ten-version checkpoint policy. Recovering transaction sequences remains separate from snapshot loading.
 
+[Pond startup](0112-ordered-appends/README.md#recovering-transaction-sequences) shares one data snapshot between identity and sequence recovery. A single-owner marker can stop the backward read at the latest transaction while preserving each pond's own sequence.
+
 [Reserving the next version](0112-ordered-appends/README.md#reserving-the-next-version) used to scan the same files again after the byte writer had read every version. The allocator now reuses those records, keeping the physical version distinct from the last live bytes.
 
 [Resuming a byte stream](0112-ordered-appends/README.md#resuming-a-byte-stream) uses Delta statistics on logical sizes and merges to seek one Bao block. The writer verifies live coverage after merges and pending writes, reading full metadata when needed.

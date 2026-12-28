@@ -163,12 +163,20 @@ This works for the highest version, not the highest sensor timestamp.
 
 ### Reopening the data table
 
-A Delta checkpoint describes the table's active files. Steward
-[periodically writes one](operations.md#housekeeping) so a fresh reader
-can reconstruct the snapshot from that checkpoint and newer commits.
-The checkpoint itself grows with the file inventory. Recovering each
-pond's transaction sequence is a separate read of retained commit
-metadata.
+Steward opens the data table once and uses that snapshot for both pond
+identity and transaction sequence recovery. A [periodic Delta checkpoint](operations.md#housekeeping)
+describes the active files. A fresh reader reconstructs the snapshot
+from the checkpoint and newer commits. The checkpoint itself grows
+with the file inventory.
+
+Transaction sequences belong to individual ponds. When a writer knows
+the preceding history has a single sequence owner, it records the
+previous Delta version alongside its new transaction. If the commit
+lands immediately after that version, the reader can recover the
+sequence from one JSON file. Otherwise it works backwards, retaining
+the highest sequence for each pond until it reaches such a record or
+exhausts the retained history. A maintenance commit can advance the
+Delta version without advancing a transaction sequence.
 
 ### How the transparency log follows a commit
 
