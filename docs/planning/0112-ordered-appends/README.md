@@ -26,11 +26,21 @@ with a declared, verified append key. Existing ponds keep their current
 semantics. No new order declaration, read optimization, physical layout
 or deployment has shipped.
 
+**2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
+develops the distinction between facts about an append, obligations of
+future writers and an operator's choice of site readings. It follows
+[0014](../0014-typed-metadata/README.md), the removal of
+[0030](../0030-temporal-overrides/README.md) and the [HydroVu archive](../0057-hydrovu-archive/README.md).
+[Case 105](../../../testsuite/tests/105-instrument-deployment.sh) records
+the compatibility expectations for today's inclusive joins. Exclusive
+handoffs and contract inheritance remain proposals.
+
 ## Original documents
 
 | Document | First record (UTC) | Merged into main |
 |---|---|---|
 | [Ordered appends and latest-row reads](ordered-appends-plan.md) | 2026-12-27 | Pending |
+| [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md) | 2026-12-28 | Pending |
 
 Related: [0048 Repeated record queries](../0048-repeated-record-queries/README.md) · [0094 Rollup storage](../0094-rollup-storage/README.md) · [0097 Logical series identity](../0097-logical-series/README.md) · [0103 Typed incremental queries](../0103-typed-queries/README.md) · [0108 Water monitoring](../0108-five-minute-water-monitoring/README.md)
 

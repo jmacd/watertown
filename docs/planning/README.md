@@ -255,6 +255,8 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 [0112](0112-ordered-appends/README.md) asks when the last appended row is also the latest observation. The proposal separates a writer's verified order from a consumer's late-data policy. Its first cost target is to read the latest state of six independently changing series without enumerating their histories.
 
+The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md) proposes inheriting the series contract while generating fresh evidence for each append. [Case 105](../../testsuite/tests/105-instrument-deployment.sh) distinguishes raw instrument history from the readings that belong to a deployment.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Proposed |
