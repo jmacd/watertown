@@ -36,7 +36,10 @@ pub async fn identity(ship: &mut Ship) -> anyhow::Result<()> {
 // Its backing store is the real on-disk table, rooted at the data directory.
 async fn reopen(ship: &mut Ship, metrics: Arc<ObjectStoreMetrics>) -> anyhow::Result<()> {
     let table = ship.data_persistence().table();
-    let store = Arc::new(InstrumentedObjectStore::new(table.object_store(), metrics));
+    // Delta sorts file:// listings itself but assumes memory:// is ordered.
+    let store = Arc::new(
+        InstrumentedObjectStore::new(table.object_store(), metrics).with_ordered_listing(),
+    );
     let url = Url::parse("memory:///")?;
     let measured = DeltaTableBuilder::from_url(url.clone())?
         .with_storage_backend(store, url)
