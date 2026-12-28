@@ -30,6 +30,13 @@ pub type TransactionMemo =
 /// Result type for tinyfs context operations
 pub type Result<T> = std::result::Result<T, crate::Error>;
 
+/// Sparse identity lookup for a live physical table series in this transaction.
+/// `None` requires an ordinary read, including when the series has pending writes.
+#[async_trait::async_trait]
+pub trait TableSeriesIdentity: Send + Sync {
+    async fn lookup(&self, id: FileID) -> Result<Option<String>>;
+}
+
 /// Hint published by an incremental reduction provider while building a node's
 /// table provider, consumed by the sitegen export layer to skip rewriting
 /// unchanged output partitions.
@@ -115,6 +122,8 @@ pub struct ProviderContext {
 
     transaction_memo: TransactionMemo,
 
+    series_identity: Option<Arc<dyn TableSeriesIdentity>>,
+
     /// TinyFS persistence layer for transaction management
     pub persistence: Arc<dyn PersistenceLayer>,
 
@@ -146,6 +155,7 @@ impl ProviderContext {
             table_provider_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             query_lineage_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             transaction_memo: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            series_identity: None,
             persistence,
             cache_dir: None,
             pond_path: None,
@@ -180,6 +190,20 @@ impl ProviderContext {
     pub fn with_transaction_memo(mut self, memo: TransactionMemo) -> Self {
         self.transaction_memo = memo;
         self
+    }
+
+    #[must_use]
+    pub fn with_table_series_identity(mut self, lookup: Arc<dyn TableSeriesIdentity>) -> Self {
+        self.series_identity = Some(lookup);
+        self
+    }
+
+    /// Return an opaque content identity, scoped to the supplied file.
+    pub async fn table_series_identity(&self, id: FileID) -> Result<Option<String>> {
+        match &self.series_identity {
+            Some(lookup) => lookup.lookup(id).await,
+            None => Ok(None),
+        }
     }
 
     /// A value memoized earlier in this transaction, if no mutation has

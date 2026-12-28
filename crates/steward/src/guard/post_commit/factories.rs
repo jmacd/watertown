@@ -526,6 +526,7 @@ impl PostCommit<'_> {
                         self.pond_path,
                         self.control_table.pond_id_uuid(),
                         metadata,
+                        &Default::default(),
                     )
                     .await?
                     .spine,

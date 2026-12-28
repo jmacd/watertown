@@ -48,6 +48,121 @@ fn monitor_state(max_value: f64) -> RecordBatch {
     .expect("monitor-state batch")
 }
 
+#[tokio::test]
+async fn series_identity_tracks_only_committed_contents_of_this_node() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "identity").await?;
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    _ = root
+        .write_series_from_batch("/input.series", &observations(), None)
+        .await?;
+    let id = root.get_node_path("/input.series").await?.id();
+    let context = tx.provider_context()?;
+    assert_eq!(context.table_series_identity(id).await?, None);
+    _ = tx.commit().await?;
+    assert!(context.table_series_identity(id).await.is_err());
+
+    let tx = ship.begin_write(&meta("sibling")).await?;
+    let context = tx.provider_context()?;
+    let original = context.table_series_identity(id).await?.expect("committed");
+    tx.root()
+        .await?
+        .write_file_path_from_slice("/other", b"new")
+        .await?;
+    assert_eq!(
+        context.table_series_identity(id).await?.as_ref(),
+        Some(&original)
+    );
+    _ = tx.commit().await?;
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_write(&meta("append")).await?;
+    let context = tx.provider_context()?;
+    assert_eq!(
+        context.table_series_identity(id).await?.as_ref(),
+        Some(&original)
+    );
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch("/input.series", &observations(), None)
+        .await?;
+    assert_eq!(context.table_series_identity(id).await?, None);
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta("verify")).await?;
+    let appended = tx
+        .provider_context()?
+        .table_series_identity(id)
+        .await?
+        .expect("appended");
+    assert_ne!(appended, original, "identical payload still adds a leaf");
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_summary_reuses_only_the_same_committed_input_and_recipe() -> anyhow::Result<()> {
+    use provider::version_cache::table_summary;
+
+    let temp = tempfile::tempdir()?;
+    let mut ship = Ship::create_pond(temp.path().join("pond"), "summary").await?;
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    let path = "/input.series";
+    _ = root
+        .write_series_from_batch(path, &observations(), None)
+        .await?;
+    let id = root.get_node_path(path).await?.id();
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_write(&meta("summarize")).await?;
+    let context = tx.provider_context()?;
+    let root = tx.root().await?;
+    let count = async || {
+        use tinyfs::ResultExt;
+        let provider = provider::create_table_provider(id, &context, Default::default())
+            .await
+            .map_other()?;
+        context
+            .datafusion_session
+            .read_table(provider)
+            .map_other()?
+            .count()
+            .await
+            .map_other()
+    };
+    assert_eq!(table_summary(&context, id, "count", &1, count).await?, 3);
+    _ = root
+        .write_series_from_batch(path, &observations(), None)
+        .await?;
+    assert_eq!(table_summary(&context, id, "count", &1, count).await?, 6);
+    _ = tx.abort("discard pending append").await;
+
+    let tx = ship.begin_read(&meta("verify")).await?;
+    let context = tx.provider_context()?;
+    // A warm fold must work without the session table used for version
+    // listings and payload reads. Steward resolves the tip on its pinned snapshot.
+    let delta = context
+        .datafusion_session
+        .deregister_table("delta_table")?
+        .expect("Delta table");
+    let hit: usize = table_summary(&context, id, "count", &1, async || {
+        panic!("a pending append replaced the committed summary")
+    })
+    .await?;
+    assert_eq!(hit, 3);
+    _ = context
+        .datafusion_session
+        .register_table("delta_table", delta)?;
+    let changed = table_summary(&context, id, "count", &2, async || Ok(6_usize)).await?;
+    assert_eq!(changed, 6);
+    _ = tx.commit().await?;
+    Ok(())
+}
+
 async fn register_pending_table(
     root: &tinyfs::WD,
     context: &tinyfs::ProviderContext,

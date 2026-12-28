@@ -41,6 +41,7 @@ pub(super) async fn write_reserved_nodes(
     pond_path: &Path,
     pond_id: uuid::Uuid,
     txn_meta: &PondTxnMetadata,
+    snapshot: &super::series_identity::ParentSnapshot,
 ) -> Result<PreparedCommit, StewardError> {
     use tokio::io::AsyncWriteExt;
 
@@ -50,24 +51,17 @@ pub(super) async fn write_reserved_nodes(
 
     let root = data_tx.root().await?;
     let local_store = crate::local_content::LocalContentStore::new(pond_path);
-    let parent_commit_hash = crate::content_tree::log_tip_commit_hash(
-        committed_table.clone(),
-        data_tx.persistence().store_path(),
-        &pond_id_str,
-    )
-    .await?;
+    let parent = snapshot
+        .roots(&data_tx.state()?, pond_path, &pond_id_str)
+        .await?;
+    let parent_commit_hash = parent.map(|(tip, _)| tip);
 
     // The fixed local cursor is the normal baseline. Recover it from one
     // bounded latest-index query after a crash/cache loss, validating it
     // against the authoritative parent commit before use.
-    let prior_manifest_bytes = match parent_commit_hash {
+    let prior_manifest_bytes = match parent {
         None => None,
-        Some(parent_hash) => {
-            let parent_bytes = local_store.read(parent_hash)?;
-            let parent = sync_store::content::Commit::decode(&parent_bytes).map_err(|error| {
-                StewardError::Content(format!("decode local parent commit {parent_hash}: {error}"))
-            })?;
-            let expected_root = parent.manifest_root;
+        Some((parent_hash, expected_root)) => {
             let cursor = local_store
                 .read_manifest_root_cursor(&pond_id_str)?
                 .filter(|bytes| {

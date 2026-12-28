@@ -1313,6 +1313,19 @@ impl State {
         (record_count, modified_dirs)
     }
 
+    /// External adds have no per-node inventory, so they conservatively
+    /// disable reuse of committed content identities.
+    pub async fn has_pending_content(&self, id: FileID) -> TinyFSResult<bool> {
+        self.coherence.ensure_open()?;
+        let inner = self.inner.lock().await;
+        let pond = id.pond_id().to_string();
+        Ok(!inner.external_add_actions.is_empty()
+            || inner.pending_files.contains_key(&id)
+            || inner.records.iter().any(|row| {
+                row.pond_id == pond && row.part_id == id.part_id() && row.node_id == id.node_id()
+            }))
+    }
+
     /// Synthesize the uncommitted live rows of the current transaction: every
     /// pending file/series record plus a full-snapshot row for each in-memory
     /// directory modified this transaction.  Combined with the committed Delta

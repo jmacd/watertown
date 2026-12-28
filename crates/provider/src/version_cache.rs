@@ -62,6 +62,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tinyfs::FileVersionInfo;
 
+mod summary;
+pub use summary::table_summary;
+
 type Result<T> = std::result::Result<T, crate::error::Error>;
 
 /// A batch stream of the shape both caches write.

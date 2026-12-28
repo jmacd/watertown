@@ -7,6 +7,7 @@
 mod post_commit;
 mod pre_commit;
 mod reserved_nodes;
+mod series_identity;
 
 use crate::{
     PondTxnMetadata, StewardError,
@@ -62,6 +63,7 @@ pub struct StewardTransactionGuard<'a> {
     /// Number of pending samples successfully added to this transaction.
     emitted_usage: usize,
     expected_content_roots: Option<ExpectedContentRoots>,
+    parent_snapshot: Arc<series_identity::ParentSnapshot>,
     pre_commit_hooks: Vec<pre_commit::Hook>,
     /// When set, [`Self::commit`] skips factory execution and remote publication.
     ///
@@ -101,6 +103,7 @@ impl<'a> StewardTransactionGuard<'a> {
             pending_usage,
             emitted_usage: 0,
             expected_content_roots: None,
+            parent_snapshot: Arc::default(),
             pre_commit_hooks: Vec::new(),
             suppress_post_commit: false,
         }
@@ -176,7 +179,15 @@ impl<'a> StewardTransactionGuard<'a> {
     /// exposing tlogfs internals (`State`) to callers that only need to
     /// create table providers or initialize factories.
     pub fn provider_context(&self) -> Result<tinyfs::ProviderContext, tlogfs::TLogFSError> {
-        Ok(self.state()?.as_provider_context())
+        let state = self.state()?;
+        Ok(state
+            .as_provider_context()
+            .with_table_series_identity(Arc::new(series_identity::Lookup {
+                state,
+                pond_id: self.control_table.pond_metadata().pond_id,
+                pond_path: self.pond_path.clone(),
+                parent: self.parent_snapshot.clone(),
+            })))
     }
 
     /// Look up the factory name associated with a filesystem node.
@@ -352,6 +363,7 @@ impl<'a> StewardTransactionGuard<'a> {
                         &self.pond_path,
                         self.control_table.pond_id_uuid(),
                         &self.txn_meta,
+                        &self.parent_snapshot,
                     )
                     .await?,
                 );
