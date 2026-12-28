@@ -30,7 +30,8 @@ identified a growing scan](#finding-the-commit-tip) inside the first
 step. The branch now uses Delta file statistics to narrow that scan,
 [reuses the writer's metadata](#reserving-the-next-version) for allocation
 and [checks a suffix of the byte stream](#resuming-a-byte-stream)
-before reading older revisions.
+before reading older revisions. After commit, [a matching export](#publishing-one-commit)
+can reuse the new leaf without recounting the log.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -282,6 +283,40 @@ second case imports a merge at version 2 covering 3 through 7; the writer
 must recover the prefix before that merge. These are CI expectations.
 The [case 065 identity probe](#measuring-delta-reads) measures a separate
 read, not the cost of opening a byte writer.
+
+### Publishing one commit
+
+**2026-12-28 UTC.** [0084](../0084-incremental-content-tree/unified-pond-storage-architecture.md)
+made the pond's commit log authoritative. The transparency-log tiles
+are a derived export. The [30-file scan](#reserving-the-next-version)
+after commit counted leaves and found the last version so that Steward
+could read back the commit it had just written.
+
+[`b3575521`](https://github.com/jmacd/watertown/commit/b3575521cef561068d010cdfc33d0e58e57d718d)
+passes the [reserved writer's bytes](../../../crates/steward/src/guard/reserved_nodes.rs)
+through both primary and factory commits. [TLogFS](../../../crates/tlogfs/src/persistence.rs)
+checks for a single local log row with the expected content hash in the
+root partition and no external Adds. The [exporter](../../../crates/steward/src/content_tree/commit_log.rs)
+checks that the finalized Delta snapshot immediately follows the one
+used for preparation.
+
+`cache/tlog-export` holds one digest of the last published checkpoint,
+Delta version and commit hash. The writer compares it with the checkpoint
+on disk, the previous snapshot version and the new commit's parent.
+A match permits publishing just the new leaf. The checkpoint counts
+leaves independently of both transaction sequences and Delta versions.
+Steward replaces the receipt only after the tile writer succeeds.
+Missing or stale evidence, ambiguous writes and compaction use the
+existing [reconciliation path](../../../crates/steward/tests/tlog_materialize_test.rs).
+A receipt I/O or decode failure also reports the error. A failed export
+leaves the data commit intact.
+
+The comparison starts the Delta meter after local commit and suppresses
+factory dispatch. It requires zero data-store GETs on a match, positive
+reads after receipt loss or damage, and identical tile leaves to a full
+read in every case. CI results are pending. The meter excludes local
+files: [checkpoint publication](../../../crates/sync-store/src/tlog/checkpoint.rs)
+still reads the full `checkpoints` history before appending a line.
 
 ## Reestablishing a single writer
 

@@ -277,6 +277,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Resuming a byte stream](0112-ordered-appends/README.md#resuming-a-byte-stream) uses Delta statistics on logical sizes and merges to seek one Bao block. The writer verifies live coverage after merges and pending writes, reading full metadata when needed.
 
+[Publishing one commit](0112-ordered-appends/README.md#publishing-one-commit) reuses the committed bytes when the transparency-log checkpoint, parent and Delta snapshot match the previous export receipt. Recovery still reads the authoritative commit log.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |

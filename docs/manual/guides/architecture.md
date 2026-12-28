@@ -161,6 +161,22 @@ that node can supply one from its minimum version. The reader keeps the
 latest-row query so newer files with missing statistics can still win.
 This works for the highest version, not the highest sensor timestamp.
 
+### How the transparency log follows a commit
+
+Each version of `.pond-commit-log` holds one commit object. After the
+write is durable, Steward publishes a Merkle tree over those objects in
+`{POND}/tlog/`. A checkpoint identifies the pond, the number of commits
+and the tree root. A reader can verify that a commit belongs to the tree
+and that an earlier checkpoint describes a prefix of the current history.
+`pond tlog verify` checks the local export. Checkpoints are unsigned.
+
+Steward saves a small receipt in `{POND}/cache/tlog-export` after
+publication. When the checkpoint, parent commit and previous Delta
+version match, a writer that added exactly one log entry can publish
+the bytes it just committed. Losing the receipt costs a lookup in the
+committed log. Losing the export costs a replay. Neither changes the
+committed data.
+
 ### What the reader still has to find
 
 The manifest identifies the **ordered contents of one series**. Its
