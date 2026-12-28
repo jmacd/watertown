@@ -2677,6 +2677,85 @@ async fn test_rollup_cascade_materializes_finer_levels_on_disk() {
     }
 }
 
+#[test]
+fn recording_distinguishes_each_fold_on_cold_warm_and_appended_reads() {
+    use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let persistence = tinyfs::MemoryPersistence::default();
+    let fs = rt.block_on(tinyfs::FS::new(persistence.clone())).unwrap();
+    rt.block_on(async {
+        _ = fs
+            .root()
+            .await
+            .unwrap()
+            .create_dir_path("/ingest")
+            .await
+            .unwrap();
+        append_day_series(&fs, "/ingest/weather.csv", 1).await;
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = lateness_config(Some("1d"));
+    config.resolutions = vec!["1h".into(), "6h".into(), "1d".into()];
+    let mut logger = Logger::new(Vec::new());
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let read = || {
+            span!("read daily").in_scope(|| {
+                rt.block_on(async {
+                    daily_max(&reduce_ctx(&persistence, cache.path()), config.clone())
+                        .await
+                        .unwrap()
+                })
+            })
+        };
+        let cold = read();
+        assert_eq!(read(), cold);
+        rt.block_on(append_day_series(&fs, "/ingest/weather.csv", 2));
+        assert_eq!(read().len(), 2);
+    });
+
+    let mut reader = Renderer::default();
+    let mut decisions = Vec::new();
+    let mut operations = std::collections::HashSet::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event.unwrap();
+        _ = reader.render(&event).unwrap();
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        let field = |key: &str| {
+            statement.refs.iter().find_map(|refs| {
+                refs.get(key)
+                    .map(|binding| event.args[binding.argument].clone())
+            })
+        };
+        if let Some(Argument::String(decision)) = field("watertown.rollup.decision") {
+            assert!(operations.insert(event.context["watertown.operation"].entity.clone()));
+            decisions.push((
+                field("watertown.rollup.resolution_seconds"),
+                field("watertown.rollup.finer_resolution_seconds"),
+                decision,
+            ));
+        }
+    }
+    let level = |secs| Some(Argument::Unsigned(secs));
+    let mut expected = Vec::new();
+    for (source, fold) in [
+        ("rebuild", "rebuild"),
+        ("reuse", "reuse"),
+        ("incremental", "advance"),
+    ] {
+        expected.extend([
+            (level(3600), None, source.to_owned()),
+            (level(21600), level(3600), fold.to_owned()),
+            (level(86400), level(21600), fold.to_owned()),
+        ]);
+    }
+    assert_eq!(decisions, expected);
+}
+
 fn range(min_us: i64, max_us: i64) -> crate::partial_aggregate_cache::SourceRange {
     crate::partial_aggregate_cache::SourceRange { min_us, max_us }
 }

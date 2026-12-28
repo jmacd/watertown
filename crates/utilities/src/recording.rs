@@ -5,8 +5,14 @@
 sprintr_prototype::attributes! {
     /// Resolution of the output time bucket, in seconds
     pub resolution: u64 = "watertown.rollup.resolution_seconds";
-    /// Plan selected from the current source map and the persisted manifest
+    /// Input to this level: original sources or the next-finer level
+    pub rollup_input: str = "watertown.rollup.input";
+    /// Resolution folded into this level, absent for direct source aggregation
+    pub finer_resolution: u64 = "watertown.rollup.finer_resolution_seconds";
+    /// Plan selected for this resolution
     pub decision: str = "watertown.rollup.decision";
+    /// Observation that determined this level's plan
+    pub decision_reason: str = "watertown.rollup.reason";
     /// Number of entries in the current source map
     pub current_sources: u64 = "watertown.rollup.current_sources";
     /// Number of entries in the previous source map
