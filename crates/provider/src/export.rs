@@ -15,6 +15,50 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod trace {
+    use utilities::sprintr::{attributes, instruments};
+
+    attributes! {
+        /// Series or matched provider input being exported
+        pub(super) source: str = "watertown.export.source";
+        /// Selected export strategy
+        pub(super) decision: str = "watertown.export.decision";
+        /// Evidence for the selected strategy
+        pub(super) reason: str = "watertown.export.reason";
+        /// Path of a seeded partition relative to the export root
+        pub(super) partition: str = "watertown.export.partition";
+        /// Treatment of a seeded partition during reconciliation
+        pub(super) action: str = "watertown.export.partition_action";
+        /// Verified files reused in the published manifest
+        pub(super) reused: u64 = "watertown.export.partitions_reused";
+        /// Newly written files in the published manifest
+        pub(super) written: u64 = "watertown.export.partitions_written";
+    }
+    instruments! {
+        /// Earliest changed input bucket, in Unix seconds
+        pub(super) changed_since: gauge<i64> = "watertown.export.changed_since", unit = "s";
+        /// Start of the earliest partition to rewrite, in Unix seconds
+        pub(super) rewrite_from: gauge<i64> = "watertown.export.rewrite_from", unit = "s";
+    }
+
+    pub(super) fn outcome(
+        label: &str,
+        strategy: &str,
+        evidence: &str,
+        retained: usize,
+        created: usize,
+    ) {
+        utilities::pond_trace_event!(
+            "export {}: {} ({}), {} reused, {} written",
+            source = label,
+            decision = strategy,
+            reason = evidence,
+            reused = retained as u64,
+            written = created as u64
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -349,6 +393,7 @@ pub async fn export_table_provider_to_parquet(
             source_label
         );
         provider_ctx.record_export_outcome(0, results.len(), 0);
+        trace::outcome(source_label, "reuse", "digest_match", results.len(), 0);
         return Ok((results, schema));
     }
 
@@ -377,6 +422,7 @@ pub async fn export_table_provider_to_parquet(
         write_series_manifest(&manifest_path, &manifest)?;
         let schema = read_parquet_schema(export_dir)?;
         provider_ctx.record_export_outcome(0, results.len(), 0);
+        trace::outcome(source_label, "reuse", "output_unchanged", results.len(), 0);
         return Ok((results, schema));
     }
 
@@ -460,6 +506,17 @@ pub async fn export_table_provider_to_parquet(
 
     write_series_manifest(&manifest_path, &manifest)?;
     provider_ctx.record_export_outcome(1, reused, written);
+    if can_reuse {
+        trace::outcome(source_label, "reconcile", "bounded_change", reused, written);
+    } else {
+        let reason = match (hint, &seed_manifest) {
+            (_, None) => "missing_manifest",
+            (None, _) => "missing_hint",
+            (_, Some(seed)) if seed.partitions.is_empty() => "empty_manifest",
+            _ => "unbounded_change",
+        };
+        trace::outcome(source_label, "rewrite", reason, reused, written);
+    }
 
     log::debug!(
         "export {}: {} partitions ({} reused, {} written)",
@@ -513,7 +570,15 @@ async fn reconcile_partitioned(
 
     for partition in &seed.partitions {
         let abs = base_output_dir.join(&partition.file);
-        if matches!(partition.end_time, Some(end) if end <= changed_since) {
+        let reusable = matches!(partition.end_time, Some(end) if end <= changed_since);
+        utilities::pond_trace_event!(
+            "export {}: {} seeded partition {}",
+            trace::source = source_label,
+            trace::action = if reusable { "verify_for_reuse" } else { "invalidate" },
+            trace::partition = partition.file.to_string_lossy().as_ref();
+            trace::changed_since = changed_since
+        );
+        if reusable {
             if !abs.exists() {
                 return Err(anyhow::anyhow!(
                     "Reusable export partition '{}' for '{}' is missing",
@@ -541,6 +606,20 @@ async fn reconcile_partitioned(
         }
     }
 
+    if let Some(start) = rewrite_from {
+        utilities::pond_trace_event!(
+            "export {}: changed since {}, scan from {}",
+            trace::source = source_label,
+            trace::changed_since = changed_since,
+            trace::rewrite_from = start
+        );
+    } else {
+        utilities::pond_trace_event!(
+            "export {}: changed since {}, scan all rows for unknown partition start",
+            trace::source = source_label,
+            trace::changed_since = changed_since
+        );
+    }
     let wrote_rows = stream_partitioned_export(
         ctx,
         table,
@@ -1878,8 +1957,42 @@ mod tests {
         assert!(manifest.partitions.is_empty());
     }
 
-    #[tokio::test]
-    async fn test_export_partial_reconcile_reuses_unchanged_partitions() {
+    #[test]
+    fn test_export_partial_reconcile_reuses_unchanged_partitions() {
+        use utilities::sprintr::{Argument, Logger, Message, span};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("export").enter();
+            runtime.block_on(reconcile_two_months());
+        });
+        let events: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .map(|event| event.unwrap().args)
+            .collect();
+        let text = |s: &str| Argument::String(s.to_owned());
+        assert!(events.contains(&vec![
+            text("wd"),
+            text("reconcile"),
+            text("bounded_change"),
+            Argument::Unsigned(1),
+            Argument::Unsigned(1)
+        ]));
+        for (month, action) in [(6, "verify_for_reuse"), (7, "invalidate")] {
+            let path = format!("WellDepth/res=1m/year=2025/month={month}/data.parquet");
+            assert!(events.iter().any(|args| args.starts_with(&[
+                text("wd"),
+                text(action),
+                text(&path)
+            ])));
+        }
+    }
+
+    async fn reconcile_two_months() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
         let export_dir = base.join("WellDepth/res=1m");
