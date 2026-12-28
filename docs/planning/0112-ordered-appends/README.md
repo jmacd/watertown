@@ -27,7 +27,9 @@ and process only the new transitions after a verified append.
 [Measuring Delta reads](#measuring-delta-reads) separates the cost of
 finding the committed snapshot from fetching the new record. [Sprintr
 identified a growing scan](#finding-the-commit-tip) inside the first
-step. The branch now uses Delta file statistics to narrow that scan.
+step. The branch now uses Delta file statistics to narrow that scan
+and [reuses the writer's metadata](#reserving-the-next-version) to
+avoid a second scan during an append.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -215,6 +217,37 @@ work this saves, never which row wins.
 Case 065 now requires the series-identity phase to open one commit-log
 object at each of its three history sizes. This is a target for the
 fixture's layout; the post-change measurements are pending.
+
+### Reserving the next version
+
+**2026-12-28 UTC.** The [same two captures](#finding-the-commit-tip)
+also show the cost of appending to `.pond-commit-log`. Before the write,
+the byte writer needs the end of the live stream and the version allocator
+needs the greatest physical version. A historical merge or an empty
+append can make those different rows.
+
+| Command | Metadata sort: root / scan end | Allocation aggregate: root / scan end | Files in each | Bytes scanned: sort / aggregate |
+|---|---|---|---:|---:|
+| Copy pressure | `464/229` / `469/70` | `464/268` / `467/157` | 4 | 1,256 / 468 |
+| Copy unrelated file | `1158/229` / `1161/189` | `1158/268` / `1163/232` | 29 | 9,106 / 3,393 |
+
+Compare the sets of `metadata get` paths on the completed source
+partitions, not just the counts. The sets match exactly in each pair.
+The [writer](../../../crates/tlogfs/src/persistence.rs) called both
+operations under the same transaction lock. The [candidate query](../../../crates/tlogfs/src/persistence/metadata.rs)
+already returned `version`, `collapsed_from` and `collapsed_through` for
+every committed revision, including the rows skipped during tail selection.
+The later aggregate at `1158/335` (scan end `1161/285`) saw **30** files:
+the [transparency-log export](../../../crates/steward/src/content_tree/commit_log.rs)
+runs after commit and needs the new snapshot.
+
+[`1eee4652`](https://github.com/jmacd/watertown/commit/1eee4652188327d924421634903ceebc98cab19b)
+uses the committed candidates to initialize the allocator. Pending
+imports and reservations still advance its local position. The
+[cold-writer case](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+requires a single history scan, resuming bytes from version 3 while
+reserving 8 after an empty version 7. This removes the allocation scan;
+the first pass still grows with retained history.
 
 ## Reestablishing a single writer
 

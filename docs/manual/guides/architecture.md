@@ -114,6 +114,12 @@ To find the growing cost, separate **discovering what changed** from
 
 ### How a commit reuses history
 
+When reopening a byte series, TLogFS needs both the last live bytes and
+the greatest physical version. An empty version 7 after data at version 3
+means resume the bytes from 3 and reserve 8. The writer shares one
+metadata scan between these decisions. An allocator without a complete
+candidate set queries the committed maxima separately.
+
 1. **Identify the append.** TLogFS records a logical leaf for each
    nonempty native series append. A file leaf counts bytes; a table
    leaf counts rows and records its schema fingerprint. A metadata-only

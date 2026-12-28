@@ -273,6 +273,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) returned one row but scanned 4 and then 29 commit-log rows in two Sprintr recordings. The reserved-node readers now use the pinned Delta snapshot's minimum versions to exclude older files when possible.
 
+[Reserving the next version](0112-ordered-appends/README.md#reserving-the-next-version) used to scan the same files again after the byte writer had read every version. The allocator now reuses those records, keeping the physical version distinct from the last live bytes.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |
