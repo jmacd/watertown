@@ -8,9 +8,9 @@ Installing the image alone leaves capture off. [Testsuite recordings](#testsuite
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
 now support investigations from closed recordings. On the development
 branch, service and suite recordings share [one level of diagnostic
-detail](#diagnostic-coverage), including `exec` output decisions, logfile
-byte ranges and the lookups before `pond cat` plans SQL. Comparison against new CI captures
-is pending.
+detail](#diagnostic-coverage), including `apply` validation, `exec` output
+decisions, logfile byte ranges and the lookups before `pond cat` plans SQL.
+Comparison against new CI captures is pending.
 
 ## Progress and next steps
 
@@ -668,6 +668,13 @@ to check the following questions.
   `success` and `error`, including help, version, usage and dispatch
   failures. Follow `span.outcome.error` to `watertown.command.usage_error`
   for a rejected invocation.
+- **Which validator rejected the document?** [Fixture 043](https://github.com/jmacd/watertown/issues/260)
+  originally failed on the outer `mknod` spec. The [revised fixture](https://github.com/jmacd/watertown/commit/c14fc6f2dbcc41730580de623cfcc7cadc1890e4)
+  supplies a valid spec with empty SQL patterns. In the mixed batch, look
+  for `preflight` / `validated` on `good.yaml[0]` and `factory_config` /
+  `rejected` on `bad.yaml[0]`. [Apply records](https://github.com/jmacd/watertown/commit/07885a1da059ef8fbd570f8d59f23e0643dd80f5)
+  keep the original file and document index through sorting. Check the
+  transaction outcome separately from each resource's local result.
 - **Did `pond cat` resolve the same node twice?** In [fixture 100](../../../testsuite/tests/100-synthetic-timeseries-basic.sh),
   compare [input inspection and provider resolution](https://github.com/jmacd/watertown/commit/2956c82e63368e36427035d9c1e719f1275c58e4)
   before `plan SQL`. A [latest-record lookup](https://github.com/jmacd/watertown/commit/ec299654e25225bb53ad89b7ed47d2eb98974444)
