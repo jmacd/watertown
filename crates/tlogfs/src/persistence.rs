@@ -144,6 +144,25 @@ struct VersionWatermark {
     max_collapse_bound: i64,
 }
 
+#[derive(Default, Deserialize)]
+struct CommittedMaxima {
+    version: Option<i64>,
+    range_start: Option<i64>,
+    range_end: Option<i64>,
+}
+
+impl VersionWatermark {
+    fn seed_committed(&mut self, maxima: CommittedMaxima) -> i64 {
+        let version = maxima.version.unwrap_or(0);
+        self.committed = Some(version);
+        self.max_collapse_bound = self
+            .max_collapse_bound
+            .max(maxima.range_start.unwrap_or(0))
+            .max(maxima.range_end.unwrap_or(0));
+        version
+    }
+}
+
 fn pending_record_owner(row: &OplogEntry) -> Result<FileID, TLogFSError> {
     let pond = row.pond_id.parse().map_err(|e| {
         TLogFSError::Internal(format!(
@@ -1784,7 +1803,7 @@ impl State {
                 Some(pending),
             ),
             _ => {
-                let (meta, rows) = inner.metadata_and_candidates(id).await?;
+                let (meta, rows) = inner.writer_metadata(id).await?;
                 (meta, rows, None)
             }
         };
@@ -2382,13 +2401,7 @@ impl InnerState {
         let committed = if let Some(version) = self.versions.get(&id).and_then(|v| v.committed) {
             version
         } else {
-            #[derive(Deserialize)]
-            struct Maxima {
-                version: Option<i64>,
-                range_start: Option<i64>,
-                range_end: Option<i64>,
-            }
-            let rows: Vec<Maxima> = self
+            let rows: Vec<CommittedMaxima> = self
                 .query_oplog_rows(&format!(
                     "SELECT MAX(version) AS version, MAX(collapsed_from) AS range_start, \
                  MAX(collapsed_through) AS range_end FROM delta_table \
@@ -2398,17 +2411,10 @@ impl InnerState {
                     id.node_id()
                 ))
                 .await?;
-            let maxima = rows.first().ok_or_else(|| {
+            let maxima = rows.into_iter().next().ok_or_else(|| {
                 TLogFSError::Internal(format!("missing version aggregate for {id}"))
             })?;
-            let committed = maxima.version.unwrap_or(0);
-            let watermark = self.versions.entry(id).or_default();
-            watermark.committed = Some(committed);
-            watermark.max_collapse_bound = watermark
-                .max_collapse_bound
-                .max(maxima.range_start.unwrap_or(0))
-                .max(maxima.range_end.unwrap_or(0));
-            committed
+            self.versions.entry(id).or_default().seed_committed(maxima)
         };
         committed
             .max(self.versions[&id].pending_or_reserved)

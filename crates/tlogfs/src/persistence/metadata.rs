@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{InnerState, State, error_utils};
+use super::{CommittedMaxima, InnerState, State, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -387,7 +387,29 @@ impl InnerState {
         self.metadata_and_candidates(id).await.map(|(meta, _)| meta)
     }
 
-    pub(super) async fn metadata_and_candidates(
+    pub(super) async fn writer_metadata(
+        &mut self,
+        id: FileID,
+    ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
+        let (metadata, candidates) = self.metadata_and_candidates(id).await?;
+        // Only byte-series discovery reads every physical revision. Allocation
+        // includes empty and superseded rows, even when the live tail is older.
+        if id.entry_type() == EntryType::FilePhysicalSeries && !candidates.is_empty() {
+            let watermark = self.versions.entry(id).or_default();
+            if watermark.committed.is_none() {
+                let mut maxima = CommittedMaxima::default();
+                for row in candidates.iter().filter(|row| row.pending_index.is_none()) {
+                    maxima.version = maxima.version.max(Some(row.version));
+                    maxima.range_start = maxima.range_start.max(row.collapsed_from);
+                    maxima.range_end = maxima.range_end.max(row.collapsed_through);
+                }
+                _ = watermark.seed_committed(maxima);
+            }
+        }
+        Ok((metadata, candidates))
+    }
+
+    async fn metadata_and_candidates(
         &self,
         id: FileID,
     ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {

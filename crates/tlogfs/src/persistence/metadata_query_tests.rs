@@ -2369,6 +2369,47 @@ async fn reservations_and_imports_share_one_node_scoped_version_watermark() {
 }
 
 #[tokio::test]
+async fn cold_byte_writer_reserves_above_empty_versions_without_a_second_history_scan() {
+    use utilities::bao_outboard::SeriesOutboard;
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let mut tail = OplogEntry::new_small_file(id, 10, 3, b"tail".to_vec(), 2);
+    tail.set_bao_outboard(SeriesOutboard::first_version(b"tail").to_bytes());
+    let empty = OplogEntry::new_small_file(id, 9, 7, Vec::new(), 2);
+    let foreign = id.with_pond_id(uuid7::uuid7());
+    commit_rows(&mut persistence, vec![tail, empty, row(foreign, 100)]).await;
+
+    let tx = persistence.begin_test().await.expect("begin append");
+    let state = tx.state().expect("state");
+    let scans = record_scans(&state).await;
+    let head = state.writer_head(id, false).await.expect("writer head");
+    assert_eq!(head.version, 8);
+    assert_eq!(head.pending_bytes, b"tail");
+    assert_eq!(
+        state
+            .allocate_version_for_write(id)
+            .await
+            .expect("next reservation"),
+        9
+    );
+
+    let scans = scans.lock().expect("scans");
+    let history_scans = scans
+        .iter()
+        .filter(|scan| {
+            scan.columns.iter().any(|c| c == "version")
+                && !scan.filters.contains("version = Int64(")
+        })
+        .count();
+    assert_eq!(history_scans, 1, "expected one metadata pass: {scans:?}");
+}
+
+#[tokio::test]
 async fn consecutive_series_writers_preserve_runs_without_history_scans() {
     use tokio::io::AsyncWriteExt;
     use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
