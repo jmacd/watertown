@@ -12,7 +12,7 @@ Companion script: [hydrovu-archive-sites.sh](hydrovu-archive-sites.sh), first ad
 |---|---|---|
 | [url-entry-type-casting.md](url-entry-type-casting.md) | [2026-06-12 · `9048c91a`](https://github.com/jmacd/watertown/blob/9048c91a2701c3ddf19ebac64fc44daaf7ac6f81/docs/url-entry-type-casting.md) | [jmacd/watertown#81][pr81] on 2026-06-12 |
 
-Related: [0063 Cross-pond imports](../0063-cross-pond-import/README.md)
+Related: [0063 Cross-pond imports](../0063-cross-pond-import/README.md) · [0112 Series metadata and deployment windows](../0112-ordered-appends/metadata-and-deployment-windows.md)
 
 Previous: [0056 Sitegen and the Caspar site](../0056-sitegen/README.md) · [Planning history](../README.md#from-experiments-to-sites) · Next: [0058 URL-based copy](../0058-copy-urls/README.md)
 

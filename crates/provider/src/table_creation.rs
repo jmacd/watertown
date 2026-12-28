@@ -118,13 +118,13 @@ struct SelectedVersion {
     retained: bool,
 }
 
-async fn selected_versions(
+fn selected_versions(
     file_id: FileID,
     context: &ProviderContext,
+    versions: &[tinyfs::FileVersionInfo],
     selection: &VersionSelection,
     bounds: tinyfs::SeriesReadBounds,
-) -> Result<Vec<SelectedVersion>> {
-    let versions = context.persistence.list_file_versions(file_id).await?;
+) -> Vec<SelectedVersion> {
     let trace = StoreTrace::for_session(context);
     if let Some(t) = &trace {
         t.selecting(file_id, selection, bounds);
@@ -168,7 +168,7 @@ async fn selected_versions(
     }
     if let Some(t) = trace {
         let mut choices = selected.iter_mut().enumerate().peekable();
-        for v in &versions {
+        for v in versions {
             if let Some((index, s)) = choices.next_if(|(_, s)| s.record == v.record_name()) {
                 let decision = if Some(index) == fallback {
                     "fallback"
@@ -197,7 +197,7 @@ async fn selected_versions(
         utilities::recording::retained = selected.iter().filter(|v| v.retained).count() as u64,
         utilities::recording::candidates = selected.len() as u64
     );
-    Ok(selected)
+    selected
 }
 
 async fn listing_config_with_merged_schema(
@@ -229,6 +229,31 @@ pub async fn create_table_provider(
     context: &ProviderContext,
     options: TableProviderOptions,
 ) -> Result<Arc<dyn TableProvider>> {
+    create_provider(file_id, context, options, None).await
+}
+
+/// A summary owns its exact membership. A suffix must never enter the
+/// transaction's all-versions provider cache or reuse an entry from it.
+pub(crate) async fn summary_provider(
+    file_id: FileID,
+    context: &ProviderContext,
+    versions: &[tinyfs::FileVersionInfo],
+) -> Result<Arc<dyn TableProvider>> {
+    create_provider(
+        file_id,
+        context,
+        TableProviderOptions::default(),
+        Some(versions),
+    )
+    .await
+}
+
+async fn create_provider(
+    file_id: FileID,
+    context: &ProviderContext,
+    options: TableProviderOptions,
+    membership: Option<&[tinyfs::FileVersionInfo]>,
+) -> Result<Arc<dyn TableProvider>> {
     debug!(
         "create_table_provider called for file_id: {}",
         file_id.node_id()
@@ -240,7 +265,8 @@ pub async fn create_table_provider(
     let provider_generation = coherence.as_ref().map(|state| state.generation());
 
     // Check cache first (only for simple cases without additional_urls)
-    if options.additional_urls.is_empty() {
+    let cacheable = membership.is_none() && options.additional_urls.is_empty();
+    if cacheable {
         let cache_key = TableProviderKey::with_bounds(
             file_id,
             options.version_selection.clone(),
@@ -264,11 +290,25 @@ pub async fn create_table_provider(
             );
         }
     } else {
-        debug!("[WARN] CACHE BYPASS: additional_urls present, creating fresh TableProvider");
+        debug!("CACHE BYPASS: explicit inputs, creating fresh TableProvider");
     }
 
     let selected_versions = if options.additional_urls.is_empty() {
-        Some(selected_versions(file_id, context, &options.version_selection, options.bounds).await?)
+        let listed;
+        let versions = match membership {
+            Some(versions) => versions,
+            None => {
+                listed = context.persistence.list_file_versions(file_id).await?;
+                &listed
+            }
+        };
+        Some(selected_versions(
+            file_id,
+            context,
+            versions,
+            &options.version_selection,
+            options.bounds,
+        ))
     } else {
         None
     };
@@ -387,7 +427,7 @@ pub async fn create_table_provider(
     log::debug!("[LIST] CREATED TableProvider: file_id={file_id}, urls={debug_info}");
 
     // Cache the result (only for simple cases without additional_urls)
-    if options.additional_urls.is_empty() {
+    if cacheable {
         let cache_key = TableProviderKey::with_bounds(
             file_id,
             options.version_selection.clone(),

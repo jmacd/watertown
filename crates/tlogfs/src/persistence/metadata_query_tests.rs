@@ -4,6 +4,7 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
+use query_foundation::metrics::ObjectStoreMetrics;
 
 #[derive(Debug)]
 struct Scan {
@@ -111,6 +112,25 @@ async fn commit_rows(persistence: &mut OpLogPersistence, rows: Vec<OplogEntry>) 
     tx.commit_test().await.expect("commit fixture");
 }
 
+async fn measured_snapshot(
+    table: &DeltaTable,
+) -> Result<(DeltaTable, Arc<ObjectStoreMetrics>), Box<dyn std::error::Error>> {
+    use deltalake::DeltaTableBuilder;
+    use query_foundation::testkit::InstrumentedObjectStore;
+
+    let metrics = Arc::new(ObjectStoreMetrics::default());
+    let store =
+        InstrumentedObjectStore::new(table.object_store(), metrics.clone()).with_ordered_listing();
+    let url = Url::parse("memory:///")?;
+    let measured = DeltaTableBuilder::from_url(url.clone())?
+        .with_storage_backend(Arc::new(store), url)
+        .load()
+        .await?;
+    assert_eq!(measured.version(), table.version());
+    metrics.reset();
+    Ok((measured, metrics))
+}
+
 fn row(id: FileID, version: i64) -> OplogEntry {
     // Decreasing mtimes must not override logical version ordering.
     OplogEntry::new_small_file(id, 1000 - version, version, vec![version as u8; 4096], 2)
@@ -199,6 +219,222 @@ fn recording_groups_revision_and_payload_by_lookup_in_one_snapshot() {
     }
     assert_ne!(phases[0].0, phases[2].0);
     assert_eq!(phases[4].1, text("revision"));
+}
+
+async fn append_metadata(
+    table: &mut DeltaTable,
+    info: HashMap<String, serde_json::Value>,
+) -> Result<(), TLogFSError> {
+    use deltalake::kernel::transaction::CommitBuilder;
+    use deltalake::protocol::DeltaOperation;
+
+    let committed = CommitBuilder::default()
+        .with_app_metadata(info)
+        .build(
+            Some(table.snapshot()?),
+            table.log_store().clone(),
+            DeltaOperation::Write {
+                mode: SaveMode::Append,
+                partition_by: None,
+                predicate: None,
+            },
+        )
+        .await?;
+    table.state = Some(committed.snapshot);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_reads_only_the_pinned_tip_until_maintenance_adds_a_suffix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, id) = fixture().await;
+    for v in 1..=8 {
+        commit_rows(&mut persistence, vec![row(id, v)]).await;
+    }
+    deltalake::checkpoints::create_checkpoint(persistence.table(), None).await?;
+    let (pinned, reads) = measured_snapshot(persistence.table()).await?;
+    let seq = persistence.last_txn_seq();
+    let owner = persistence.pond_id().to_owned();
+    let mut table = persistence.table().clone();
+    let maintenance = PondTxnMetadata::new(seq + 100, PondUserMetadata::new(vec![]));
+    append_metadata(&mut table, maintenance.to_delta_maintenance_metadata()).await?;
+    let (maintained, suffix_reads) = measured_snapshot(&table).await?;
+
+    // The directory now contains a newer local transaction than either reader.
+    let mut future = PondTxnMetadata::new(seq + 1, PondUserMetadata::new(vec![]));
+    future.pond_id = owner.clone();
+    append_metadata(&mut table, future.to_delta_metadata()).await?;
+    for (snapshot, meter, expected_gets) in [(&pinned, reads, 1), (&maintained, suffix_reads, 2)] {
+        let state = Startup::read(snapshot).await?;
+        assert_eq!(state.confirmed_owner(snapshot)?, Some((owner.as_str(), 1)));
+        let (local, seqs, _) = state
+            .resolve(snapshot, Identity::Cached(uuid7::uuid7().to_string()))
+            .await?;
+        assert_eq!(local, owner);
+        assert_eq!(seqs[&local], seq);
+        let work = meter.snapshot();
+        assert_eq!(work.object_gets, expected_gets, "{work:?}");
+        assert_eq!(work.list_calls, 0, "{work:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_confirms_local_origin_only_with_an_active_partition()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pond");
+    std::fs::create_dir_all(&path)?;
+    let local = uuid7::uuid7();
+    let foreign = uuid7::uuid7();
+    let mut persistence = OpLogPersistence::create_empty(&path, local.to_string()).await?;
+    let empty = OpLogPersistence::open_with_cached_id(&path, local.to_string()).await?;
+    assert_eq!(empty.pond_id(), local.to_string());
+    assert_eq!(OpLogPersistence::peek_pond_id(&path).await?, None);
+
+    // The commit belongs to the local writer, but the only active partition
+    // belongs to another pond. Neither the writer nor the cache can win here.
+    let id = FileID::new_in_partition(
+        FileID::root_for(local).part_id(),
+        EntryType::FilePhysicalVersion,
+        local,
+    );
+    commit_rows(&mut persistence, vec![row(id.with_pond_id(foreign), 1)]).await;
+    let table = persistence.table();
+    let startup = Startup::read(table).await?;
+    assert_eq!(startup.confirmed_owner(table)?, None);
+    let sole = OpLogPersistence::open_with_cached_id(&path, local.to_string()).await?;
+    assert_eq!(sole.pond_id(), foreign.to_string());
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(foreign.to_string())
+    );
+
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let table = persistence.table();
+    let startup = Startup::read(table).await?;
+    let (owner, examined) = startup.confirmed_owner(table)?.expect("active local file");
+    assert_eq!(owner, local.to_string());
+    assert!((1..=2).contains(&examined));
+    let mixed = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
+    assert_eq!(mixed.pond_id(), local.to_string());
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(local.to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_resolves_mixed_ponds_before_assigning_legacy_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, id) = fixture().await;
+    let path = persistence.store_path().to_owned();
+    let local = persistence.pond_id().to_owned();
+    let foreign = uuid7::uuid7();
+    commit_rows(&mut persistence, vec![row(id.with_pond_id(foreign), 1)]).await;
+
+    let mut table = persistence.table().clone();
+    for (owner, seq) in [(foreign.to_string(), 91), (String::new(), 7)] {
+        let mut meta = PondTxnMetadata::new(
+            seq,
+            PondUserMetadata::new(vec!["internal".into(), "apply_pulled_bundle".into()]),
+        );
+        meta.pond_id = owner;
+        append_metadata(&mut table, meta.to_delta_metadata()).await?;
+    }
+    append_metadata(&mut table, HashMap::new()).await?;
+    let gap = table.snapshot()?.version();
+    let mut retry = PondTxnMetadata::new(3, PondUserMetadata::new(vec!["retry".into()]));
+    retry.pond_id = local.clone();
+    let mut info = retry.to_delta_metadata();
+    // The append was prepared before the two imports and landed after them.
+    _ = info.insert(startup::SINGLE_POND_BASE.into(), 2.into());
+    append_metadata(&mut table, info).await?;
+    // An expired maintenance commit must not hide the retained foreign sequence.
+    deltalake::checkpoints::create_checkpoint(&table, None).await?;
+    std::fs::remove_file(path.join("_delta_log").join(format!("{gap:020}.json")))?;
+    let mut opened = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
+    assert_eq!(opened.pond_id(), local);
+    assert_eq!(opened.last_txn_seq(), 7);
+    assert_eq!(opened.last_txn_seq_for(&foreign.to_string()), 91);
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(local.clone())
+    );
+    commit_rows(&mut opened, vec![row(id, 2)]).await;
+    let reopened = OpLogPersistence::open(&path, local).await?;
+    assert_eq!(reopened.last_txn_seq(), 8);
+    assert_eq!(reopened.last_txn_seq_for(&foreign.to_string()), 91);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_transaction_cannot_reset_the_allocator() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_dir, persistence, _) = fixture().await;
+    let mut table = persistence.table().clone();
+    append_metadata(
+        &mut table,
+        HashMap::from([("pond_txn".into(), "damaged".into())]),
+    )
+    .await?;
+    let result =
+        OpLogPersistence::open(persistence.store_path(), persistence.pond_id().to_owned()).await;
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains("invalid pond_txn at Delta version 2"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_append_preserves_expired_commit_history_after_a_checkpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, SystemTime};
+
+    let (_dir, mut persistence, id) = fixture().await;
+    let log = persistence.store_path().join("_delta_log");
+    let root = log.join(format!("{:020}.json", 1));
+    let original = std::fs::read(&root)?;
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    deltalake::checkpoints::create_checkpoint(persistence.table(), None).await?;
+
+    // Leave the checkpoint and its commit current, but make the preceding
+    // commits older than Delta's default 30-day retention.
+    let old = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    for version in 0..=1 {
+        std::fs::File::open(log.join(format!("{version:020}.json")))?.set_modified(old)?;
+    }
+    commit_rows(&mut persistence, vec![row(id, 2)]).await;
+    assert_eq!(std::fs::read(root)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Result<(), TLogFSError>
+{
+    let (_dir, mut persistence, id) = fixture().await;
+    let pond = id.pond_id().to_string();
+    let part = id.part_id().to_string();
+    let node = id.node_id().to_string();
+    let floor = |table: &DeltaTable| latest_version_floor(table, &pond, &part, &node);
+    assert_eq!(floor(persistence.table())?, None);
+
+    let sibling = FileID::new_in_partition(id.part_id(), id.entry_type(), id.pond_id());
+    let mut foreign = row(id, 100);
+    foreign.pond_id = uuid7::uuid7().to_string();
+    let mut elsewhere = row(id, 200);
+    elsewhere.part_id = FileID::new_physical_dir_id(id.pond_id()).part_id();
+    commit_rows(
+        &mut persistence,
+        vec![row(id, 3), row(id, 7), row(sibling, 90), foreign, elsewhere],
+    )
+    .await;
+    let prior = persistence.table().clone();
+    commit_rows(&mut persistence, vec![row(id, 11)]).await;
+    assert_eq!(floor(&prior)?, Some(3));
+    assert_eq!(floor(persistence.table())?, Some(11));
+    Ok(())
 }
 
 #[tokio::test]
@@ -2427,6 +2663,144 @@ async fn reservations_and_imports_share_one_node_scoped_version_watermark() {
 }
 
 #[tokio::test]
+async fn cold_byte_writer_skips_objects_before_the_last_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let mut stream = Vec::new();
+    for (version, size) in [
+        (1, BLOCK_SIZE - 3),
+        (5, BLOCK_SIZE / 2),
+        (7, BLOCK_SIZE / 2),
+    ] {
+        let bytes = vec![version as u8; size];
+        stream.extend_from_slice(&bytes);
+        let mut outboard = SeriesOutboard::first_version(&stream);
+        outboard.version_size = size as u64;
+        let mut entry = OplogEntry::new_small_file(id, 100 - version, version, bytes, 2);
+        entry.set_bao_outboard(outboard.to_bytes());
+        commit_rows(&mut persistence, vec![entry]).await;
+    }
+    let empty = OplogEntry::new_small_file(id, 1, 12, Vec::new(), 2);
+    commit_rows(&mut persistence, vec![empty]).await;
+
+    let (measured, metrics) = measured_snapshot(persistence.table()).await?;
+    persistence.set_table(measured);
+    let node = format!("node-{}-", id.node_id());
+    let files_read = || {
+        metrics
+            .snapshot()
+            .opened_objects
+            .iter()
+            .filter(|path| path.contains(&node))
+            .count()
+    };
+    let tx = persistence.begin_test().await?;
+    metrics.reset();
+    let head = tx.state()?.writer_head(id, false).await?;
+    assert_eq!(head.version, 13);
+    assert_eq!(head.pending_bytes, &stream[BLOCK_SIZE..]);
+    assert_eq!(files_read(), 3, "two data files and the empty revision");
+    tx.commit_test().await?;
+
+    let tx = persistence.begin_test().await?;
+    metrics.reset();
+    let full = tx.state()?.metadata(id).await?;
+    assert_eq!(files_read(), 4);
+    assert_eq!(full.version, 7);
+    assert_eq!(
+        head.previous.expect("baseline").to_bytes(),
+        full.bao_outboard.expect("full outboard")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_merge_below_the_hint_can_hide_the_whole_candidate_block() {
+    use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let prefix = OplogEntry::new_small_file(id, 1, 1, b"prefix".to_vec(), 2);
+    let mut merged = OplogEntry::new_small_file(id, 2, 2, b"merge".to_vec(), 2);
+    merged.collapsed_from = Some(3);
+    merged.collapsed_through = Some(7);
+    let hidden = OplogEntry::new_small_file(id, 3, 7, vec![0; BLOCK_SIZE], 2);
+    let mut tail = OplogEntry::new_small_file(id, 4, 8, b"end".to_vec(), 2);
+    let mut outboard = SeriesOutboard::first_version(b"prefixmergeend");
+    outboard.version_size = 3;
+    tail.set_bao_outboard(outboard.to_bytes());
+    for entry in [prefix, merged, hidden, tail] {
+        commit_rows(&mut persistence, vec![entry]).await;
+    }
+
+    let tx = persistence.begin_test().await.expect("begin append");
+    let state = tx.state().expect("state");
+    let scans = record_scans(&state).await;
+    let head = state.writer_head(id, false).await.expect("writer head");
+    assert_eq!(head.version, 9);
+    assert_eq!(head.pending_bytes, b"prefixmergeend");
+    let scans = scans.lock().expect("scans");
+    assert!(
+        scans
+            .iter()
+            .any(|s| s.filters.contains("version >= Int64(7)")),
+        "{scans:?}"
+    );
+}
+
+#[tokio::test]
+async fn cold_byte_writer_reserves_above_empty_versions_without_a_second_history_scan() {
+    use utilities::bao_outboard::SeriesOutboard;
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::FilePhysicalSeries,
+        file.pond_id(),
+    );
+    let mut tail = OplogEntry::new_small_file(id, 10, 3, b"tail".to_vec(), 2);
+    tail.set_bao_outboard(SeriesOutboard::first_version(b"tail").to_bytes());
+    let empty = OplogEntry::new_small_file(id, 9, 7, Vec::new(), 2);
+    let foreign = id.with_pond_id(uuid7::uuid7());
+    commit_rows(&mut persistence, vec![tail, empty, row(foreign, 100)]).await;
+
+    let tx = persistence.begin_test().await.expect("begin append");
+    let state = tx.state().expect("state");
+    let scans = record_scans(&state).await;
+    let head = state.writer_head(id, false).await.expect("writer head");
+    assert_eq!(head.version, 8);
+    assert_eq!(head.pending_bytes, b"tail");
+    assert_eq!(
+        state
+            .allocate_version_for_write(id)
+            .await
+            .expect("next reservation"),
+        9
+    );
+
+    let scans = scans.lock().expect("scans");
+    let history_scans = scans
+        .iter()
+        .filter(|scan| {
+            scan.columns.iter().any(|c| c == "version")
+                && !scan.filters.contains("version = Int64(")
+        })
+        .count();
+    assert_eq!(history_scans, 1, "expected one metadata pass: {scans:?}");
+}
+
+#[tokio::test]
 async fn consecutive_series_writers_preserve_runs_without_history_scans() {
     use tokio::io::AsyncWriteExt;
     use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
@@ -2662,4 +3036,181 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
         2,
         "one metadata scan per partition"
     );
+}
+
+#[tokio::test]
+async fn table_suffix_pushes_the_version_cursor_into_delta()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(
+        &mut persistence,
+        vec![row(id, 1), row(id, 3), row(id, 8), row(file, 9)],
+    )
+    .await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let versions = state
+        .committed_table_suffix(id, 3)
+        .await?
+        .expect("unique native versions");
+    assert_eq!(versions.iter().map(|v| v.version).collect::<Vec<_>>(), [8]);
+    let scans = scans.lock().expect("scans");
+    assert_eq!(scans.len(), 1, "{scans:?}");
+    let scan = &scans[0];
+    assert!(scan.filters.contains("version > Int64(3)"), "{scan:?}");
+    assert!(
+        !scan
+            .columns
+            .iter()
+            .any(|c| c == "content" || c == "bao_outboard"),
+        "{scan:?}"
+    );
+    Ok(())
+}
+
+// Plan 0112: separate discovering six heads from reading six known records.
+// This control uses only nonempty, single-writer table appends, one row each.
+#[tokio::test]
+async fn six_series_heads_after_reopen() -> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Deserialize)]
+    struct Head {
+        node_id: String,
+        version: i64,
+    }
+
+    let (dir, mut persistence, _) = fixture().await;
+    let pond = persistence.pond_id().to_owned();
+    let mut heads = HashMap::new();
+    let updates: &[&[usize]] = &[&[0, 1, 2, 3, 4, 5], &[1, 3, 5], &[1, 5], &[1]];
+    for (tick, changed) in updates.iter().enumerate() {
+        let tx = persistence.begin_test().await?;
+        let root = tx.root().await?;
+        if tick == 0 {
+            _ = root.create_dir_path("/alerts").await?;
+        }
+        for &check in *changed {
+            // The last decision for check 1 refers to an older observation.
+            let time_ms = if tick == 3 {
+                500
+            } else {
+                (tick as i64 + 1) * 1000
+            };
+            let bytes = utilities::test_helpers::generate_parquet_with_timestamps(vec![(
+                time_ms,
+                check as f64,
+            )])?;
+            let mut writer = root
+                .async_writer_path_with_type(
+                    format!("/alerts/{check}.series"),
+                    EntryType::TablePhysicalSeries,
+                )
+                .await?;
+            writer.set_mtime(1_700_000_000_000_000 - tick as i64);
+            writer.write_all(&bytes).await?;
+            _ = writer.infer_temporal_bounds().await?;
+        }
+        root.write_file_path_from_slice("/alerts/unrelated", b"other")
+            .await?;
+        // Retain the writer's answers outside the pond as an oracle, not a cache.
+        for record in tx.state()?.uncommitted_live_rows().await? {
+            if record.file_type == EntryType::TablePhysicalSeries {
+                _ = heads.insert(pending_record_owner(&record)?, record);
+            }
+        }
+        tx.commit_test().await?;
+    }
+    drop(persistence);
+    let mut reopened = OpLogPersistence::open(dir.path().join("pond"), pond.clone()).await?;
+    let tx = reopened.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let ids: Vec<_> = heads.keys().copied().collect();
+    assert_eq!(ids.len(), 6);
+    let part = ids[0].part_id();
+    assert!(ids.iter().all(|id| id.part_id() == part));
+    let history = state.list_files_versions(&ids).await?;
+    assert_eq!(history.iter().map(Vec::len).sum::<usize>(), 12);
+    let mut late_heads = 0;
+    for (id, versions) in ids.iter().zip(&history) {
+        let last = versions.iter().max_by_key(|v| v.version).expect("nonempty");
+        let written = &heads[id];
+        assert_eq!(last.version, written.version as u64);
+        assert_eq!(last.timestamp, written.timestamp);
+        assert_eq!(
+            last.event_times(),
+            (written.min_event_time, written.max_event_time)
+        );
+        let newest = versions
+            .iter()
+            .map(|v| v.event_times().1.expect("one timed row"))
+            .max()
+            .expect("nonempty");
+        if last.event_times().1.expect("timed head") < newest {
+            late_heads += 1;
+        }
+    }
+    assert_eq!(late_heads, 1);
+
+    let inner = state.inner.lock().await;
+    let partition = format!("pond_id = '{pond}' AND part_id = '{part}'");
+    let nodes = ids
+        .iter()
+        .map(|id| format!("'{}'", id.node_id()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let discovered: Vec<Head> = inner
+        .query_oplog_rows(&format!(
+            "SELECT node_id, MAX(version) AS version FROM delta_table \
+             WHERE {partition} AND node_id IN ({nodes}) GROUP BY node_id"
+        ))
+        .await?;
+    assert_eq!(discovered.len(), heads.len());
+    let selected = discovered
+        .iter()
+        .map(|head| {
+            format!(
+                "(node_id = '{}' AND version = {})",
+                head.node_id, head.version
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let records: Vec<OplogEntry> = inner
+        .query_oplog_rows(&format!(
+            "SELECT * FROM delta_table WHERE {partition} AND ({selected})"
+        ))
+        .await?;
+    for record in records {
+        let expected = heads
+            .remove(&pending_record_owner(&record)?)
+            .expect("one record per head");
+        assert_eq!(record.version, expected.version);
+        assert_eq!(
+            record.content.expect("inline table"),
+            expected.content.expect("written table")
+        );
+    }
+    assert!(heads.is_empty());
+    let scans = scans.lock().expect("scans");
+    assert_eq!(
+        scans.len(),
+        3,
+        "list, grouped discovery, exact fetch: {scans:?}"
+    );
+    assert_eq!(
+        scans
+            .iter()
+            .map(|s| s.columns.iter().any(|c| c == "content"))
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    Ok(())
 }

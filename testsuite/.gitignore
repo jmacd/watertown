@@ -2,6 +2,7 @@
 
 # Temporary files copied for Docker build
 pond
+pre-commit-fixture
 watertown-emergency
 
 # Active experiment (work in progress)

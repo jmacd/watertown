@@ -15,7 +15,7 @@ The tracing quick start cites `performance-tracing.md`, which was not found in t
 | [perf-trace-quickstart.md](perf-trace-quickstart.md) | [2025-11-21 · `adf47db1`](https://github.com/jmacd/watertown/blob/adf47db1ac490b38c7749b982270b72fd98b165a/docs/perf-trace-quickstart.md) | [jmacd/watertown#15][pr15] on 2025-12-19 |
 | [query-optimization-opportunities.md](query-optimization-opportunities.md) | [2025-12-02 · `aae78374`](https://github.com/jmacd/watertown/blob/aae78374adaa8cdcc615caa3f924efe6750d6236/docs/query-optimization-opportunities.md) | [jmacd/watertown#15][pr15] on 2025-12-19 |
 
-Related: [0032 Partition-aware metadata lookup](../0032-partition-pruning/README.md) · [0038 Measuring derived-query cost](../0038-query-cost/README.md)
+Related: [0032 Partition-aware metadata lookup](../0032-partition-pruning/README.md) · [0038 Measuring derived-query cost](../0038-query-cost/README.md) · [0112 Ordered appends](../0112-ordered-appends/README.md)
 
 Previous: [0047 Missing columns in time-series pivots](../0047-pivot-null-padding/README.md) · [Planning history](../README.md#pipelines-and-replication) · Next: [0049 Directory snapshots and pending state](../0049-directory-snapshots/README.md)
 

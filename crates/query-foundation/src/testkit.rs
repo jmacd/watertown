@@ -12,7 +12,8 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::{SessionConfig, SessionContext};
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -36,14 +37,39 @@ const STORE_URL: &str = "memory://query-foundation";
 pub struct InstrumentedObjectStore {
     inner: Arc<dyn ObjectStore>,
     metrics: Arc<ObjectStoreMetrics>,
+    ordered_listing: bool,
 }
 
 impl InstrumentedObjectStore {
     /// Wrap an object store with shared counters.
     #[must_use]
     pub fn new(inner: Arc<dyn ObjectStore>, metrics: Arc<ObjectStoreMetrics>) -> Self {
-        Self { inner, metrics }
+        Self {
+            inner,
+            metrics,
+            ordered_listing: false,
+        }
     }
+
+    /// Match an ordered store URL when the underlying filesystem lists in
+    /// directory order. `list_with_offset` filters this stream.
+    #[must_use]
+    pub fn with_ordered_listing(mut self) -> Self {
+        self.ordered_listing = true;
+        self
+    }
+}
+
+fn ordered_listing(
+    entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
+) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    stream::once(async move {
+        let mut entries = entries.try_collect::<Vec<_>>().await?;
+        entries.sort_unstable_by(|a, b| a.location.cmp(&b.location));
+        Ok::<_, object_store::Error>(stream::iter(entries.into_iter().map(Ok)))
+    })
+    .try_flatten()
+    .boxed()
 }
 
 impl fmt::Display for InstrumentedObjectStore {
@@ -100,7 +126,12 @@ impl ObjectStore for InstrumentedObjectStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.metrics.record_list_call();
-        self.inner.list(prefix)
+        let entries = self.inner.list(prefix);
+        if self.ordered_listing {
+            ordered_listing(entries)
+        } else {
+            entries
+        }
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -259,5 +290,38 @@ impl FoundationFixture {
 
     fn object_url(&self, path: &str) -> Result<datafusion::datasource::listing::ListingTableUrl> {
         datafusion::datasource::listing::ListingTableUrl::parse(format!("{STORE_URL}/{path}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unordered_commit_listing_preserves_gaps_and_errors() -> object_store::Result<()> {
+        let commit = |v| ObjectMeta {
+            location: Path::from(format!("_delta_log/{v:020}.json")),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+        let input = stream::iter([Ok(commit(8)), Ok(commit(5)), Ok(commit(6))]);
+        let entries = ordered_listing(input.boxed())
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(entries, [commit(5), commit(6), commit(8)]);
+
+        let error = object_store::Error::Generic {
+            store: "fixture",
+            source: "listing failed".into(),
+        };
+        let partial = stream::iter([Ok(commit(8)), Err(error)]);
+        let failure = ordered_listing(partial.boxed())
+            .try_next()
+            .await
+            .expect_err("incomplete listing");
+        assert!(failure.to_string().contains("listing failed"));
+        Ok(())
     }
 }

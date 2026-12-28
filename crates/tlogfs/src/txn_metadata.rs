@@ -96,22 +96,31 @@ impl PondTxnMetadata {
     /// Extract from Delta Lake commit metadata (for reading backups)
     ///
     /// Returns None if pond_txn field is missing or malformed.
-    /// Note: txn_seq is stored in metadata but not returned (caller already knows it from context)
     #[must_use]
     pub fn from_delta_metadata(metadata: &HashMap<String, serde_json::Value>) -> Option<Self> {
-        let pond_txn = metadata.get("pond_txn")?;
-        let delta_metadata: Self = serde_json::from_value(pond_txn.clone()).ok()?;
-        Some(delta_metadata)
+        Self::try_from_delta_metadata(metadata).ok().flatten()
+    }
+
+    pub(crate) fn try_from_delta_metadata(
+        metadata: &HashMap<String, serde_json::Value>,
+    ) -> Result<Option<Self>, serde_json::Error> {
+        metadata
+            .get("pond_txn")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+    }
+
+    pub(crate) fn is_local_origin(&self) -> bool {
+        !self.pond_id.is_empty()
+            && !matches!(self.user.args.as_slice(), [a, b, ..] if a == "internal" && b == "apply_pulled_bundle")
     }
 
     /// Extract txn_seq from Delta Lake commit metadata
     ///
-    /// This is used when reopening an existing pond to determine the last transaction sequence.
+    /// As with `from_delta_metadata`, missing or malformed metadata returns `None`.
     #[must_use]
     pub fn extract_txn_seq(metadata: &HashMap<String, serde_json::Value>) -> Option<i64> {
-        let pond_txn = metadata.get("pond_txn")?;
-        let delta_metadata: PondTxnMetadata = serde_json::from_value(pond_txn.clone()).ok()?;
-        Some(delta_metadata.txn_seq)
+        Self::from_delta_metadata(metadata).map(|meta| meta.txn_seq)
     }
 }
 

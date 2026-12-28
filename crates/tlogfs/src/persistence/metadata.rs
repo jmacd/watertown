@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{InnerState, error_utils};
+use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -16,6 +16,102 @@ use std::path::PathBuf;
 use tinyfs::{
     EntryType, FileID, FileVersionInfo, NodeMetadata, RecordName, Result as TinyFSResult, ResultExt,
 };
+use utilities::bao_outboard::BLOCK_SIZE;
+
+/// A lower limit for an unfiltered latest-version lookup in this exact
+/// committed snapshot. A miss says nothing about whether the node exists.
+pub fn latest_version_floor(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    node: &str,
+) -> Result<Option<i64>, TLogFSError> {
+    let mut floor = None;
+    visit_node_files(table, pond, partition, node, |version, _| {
+        floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+    })?;
+    Ok(floor)
+}
+
+fn visit_node_files(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    node: &str,
+    mut visit: impl FnMut(i64, &serde_json::Value),
+) -> Result<(), TLogFSError> {
+    // Inspect only cached Add actions. Their order can affect pruning, never
+    // the answer. Limit metadata work even for absent or rarely updated nodes.
+    let files = table.snapshot()?.snapshot().try_log_data()?;
+    for file in files.iter().take(MAX_HINT_FILES) {
+        let values = file.partition_values_map();
+        if values.get("pond_id").and_then(Option::as_deref) != Some(pond)
+            || values.get("part_id").and_then(Option::as_deref) != Some(partition)
+            || file.deletion_vector_descriptor().is_some()
+        {
+            continue;
+        }
+        let Some(raw) = file.stats() else {
+            continue;
+        };
+        let stats: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+            TLogFSError::Internal(format!(
+                "decode Delta statistics for {}: {error}",
+                file.path()
+            ))
+        })?;
+        if let Some(version) = single_node_floor(&stats, node) {
+            visit(version, &stats);
+        }
+    }
+    Ok(())
+}
+
+/// Pick a suffix likely to contain the partial Bao block. A merge in a
+/// different file can still hide these bytes, so verify the live rows below.
+fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i64>, TLogFSError> {
+    let mut files = Vec::new();
+    visit_node_files(
+        table,
+        &id.pond_id().to_string(),
+        &id.part_id().to_string(),
+        &id.node_id().to_string(),
+        |version, stats| {
+            let nulls = &stats["nullCount"];
+            if let Some(count) = stats["numRecords"].as_u64()
+                && nulls["collapsed_from"] == count
+                && nulls["collapsed_through"] == count
+                && nulls["size"] == 0
+                && let Some(size) = stats["minValues"]["size"].as_u64()
+            {
+                files.push((version, size.saturating_mul(count)));
+            }
+        },
+    )?;
+    files.sort_unstable_by_key(|&(version, _)| std::cmp::Reverse(version));
+    let mut needed = BLOCK_SIZE as u64;
+    for (version, bytes) in files {
+        needed = needed.saturating_sub(bytes);
+        if needed == 0 {
+            return Ok(Some(version));
+        }
+    }
+    Ok(None)
+}
+
+fn single_node_floor(stats: &serde_json::Value, node: &str) -> Option<i64> {
+    // A nonempty file containing only this node proves at least one row
+    // reaches the minimum. A maximum can be a loose upper limit.
+    if stats["numRecords"].as_u64()? == 0
+        || stats["nullCount"]["node_id"].as_u64()? != 0
+        || stats["nullCount"]["version"].as_u64()? != 0
+        || stats["minValues"]["node_id"].as_str()? != node
+        || stats["maxValues"]["node_id"].as_str()? != node
+    {
+        return None;
+    }
+    stats["minValues"]["version"].as_i64()
+}
 
 #[derive(Deserialize)]
 pub(super) struct MetadataCandidate {
@@ -30,27 +126,35 @@ pub(super) struct MetadataCandidate {
 }
 
 impl MetadataCandidate {
+    fn range(&self) -> crate::schema::CollapseRange {
+        crate::schema::CollapseRange::new(self.version, self.collapsed_from, self.collapsed_through)
+    }
+
     fn live_content(rows: &[Self]) -> impl DoubleEndedIterator<Item = &Self> {
         // Rows sharing a version number take their record-name rank order.
         let mut rows: Vec<&Self> = rows.iter().collect();
         tinyfs::persistence::rank_records(&mut rows, |row| (row.timestamp, row.blake3.as_deref()));
-        let ranges: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.version,
-                    crate::schema::CollapseRange::new(
-                        row.version,
-                        row.collapsed_from,
-                        row.collapsed_through,
-                    ),
-                )
-            })
-            .collect();
+        let ranges: Vec<_> = rows.iter().map(|row| (row.version, row.range())).collect();
         crate::schema::live_series_indices(&ranges)
             .into_iter()
             .map(move |index| rows[index])
             .filter(|row| row.size.unwrap_or(0) > 0)
+    }
+
+    fn covers_tail(rows: &[Self], floor: i64) -> bool {
+        // Every omitted row is loose and sorts before this suffix. It can
+        // neither hide a retained row nor supply bytes in the last block.
+        let mut needed = BLOCK_SIZE as u64;
+        for row in Self::live_content(rows).rev() {
+            if row.range().sort_key() < floor {
+                break;
+            }
+            needed = needed.saturating_sub(row.size.expect("nonempty live row") as u64);
+            if needed == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn predicate(&self, id: FileID) -> String {
@@ -73,6 +177,49 @@ const VERSION_METADATA_COLUMNS: &str = "file_type, timestamp, version, blake3, s
 
 /// Upper bound on node ids in one batched version-listing predicate.
 const LIST_VERSIONS_BATCH_NODES: usize = 512;
+
+enum VersionFilter {
+    All,
+    Exact(u64),
+    After(u64),
+}
+
+impl State {
+    /// Candidate suffix for a native table. The caller must verify its
+    /// logical membership before reusing a prefix from another snapshot.
+    pub async fn committed_table_suffix(
+        &self,
+        id: FileID,
+        after: u64,
+    ) -> TinyFSResult<Option<Vec<FileVersionInfo>>> {
+        let generation = self.coherence.generation();
+        if id.entry_type() != EntryType::TablePhysicalSeries || self.has_pending_content(id).await?
+        {
+            return Ok(None);
+        }
+        let inner = self.inner.lock().await;
+        let mut records = inner
+            .query_committed_version_metadata(id, VersionFilter::After(after))
+            .await?;
+        self.coherence.ensure_generation(generation)?;
+        records.sort_by_key(|r| r.version);
+        let mut versions = Vec::with_capacity(records.len());
+        let mut previous = after;
+        for row in records {
+            if row.file_type != EntryType::TablePhysicalSeries
+                || row.collapsed_from.is_some()
+                || row.collapsed_through.is_some()
+                || row.size.is_none()
+                || row.version as u64 <= previous
+            {
+                return Ok(None);
+            }
+            previous = row.version as u64;
+            versions.push(file_version_info_from_metadata(id, row)?);
+        }
+        Ok(Some(versions))
+    }
+}
 
 fn assert_listable(id: FileID) {
     assert!(
@@ -198,6 +345,7 @@ impl InnerState {
     pub(super) async fn metadata_candidates(
         &self,
         id: FileID,
+        floor: Option<i64>,
     ) -> TinyFSResult<Vec<MetadataCandidate>> {
         let pond_id = id.pond_id().to_string();
         let predicate = format!(
@@ -207,13 +355,25 @@ impl InnerState {
         );
         let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
         let limit = if byte_series { "" } else { " LIMIT 1" };
+        // Even an older imported row can cover newer versions. Retain both
+        // range endpoints for tail selection and the allocator's watermark.
+        let suffix = floor.map_or_else(String::new, |v| {
+            format!(" AND (version >= {v} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)")
+        });
         let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
                 "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
-                 FROM delta_table WHERE {predicate} ORDER BY version DESC, timestamp DESC{limit}"
+                 FROM delta_table WHERE {predicate}{suffix} ORDER BY version DESC, timestamp DESC{limit}"
             ))
             .await
             .map_err(error_utils::to_tinyfs_error)?;
+        if let Some(v) = floor
+            && !candidates.iter().any(|row| row.version >= v)
+        {
+            return Err(tinyfs::Error::Other(format!(
+                "Delta statistics require a version >= {v} for {id}, but the snapshot returned none"
+            )));
+        }
         candidates.extend(
             self.records
                 .iter()
@@ -290,12 +450,44 @@ impl InnerState {
     }
 
     pub(super) async fn metadata(&self, id: FileID) -> TinyFSResult<NodeMetadata> {
-        self.metadata_and_candidates(id).await.map(|(meta, _)| meta)
+        self.metadata_and_candidates(id, None)
+            .await
+            .map(|(meta, _)| meta)
     }
 
-    pub(super) async fn metadata_and_candidates(
+    pub(super) async fn writer_metadata(
+        &mut self,
+        id: FileID,
+    ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
+        let floor = if id.entry_type() == EntryType::FilePhysicalSeries
+            && !self.pending_files.contains_key(&id)
+        {
+            byte_tail_floor(&self.table, id).map_err(error_utils::to_tinyfs_error)?
+        } else {
+            None
+        };
+        let (metadata, candidates) = self.metadata_and_candidates(id, floor).await?;
+        // Both the full and suffix queries retain the greatest physical
+        // version (even if empty or hidden) and every collapse endpoint.
+        if id.entry_type() == EntryType::FilePhysicalSeries && !candidates.is_empty() {
+            let watermark = self.versions.entry(id).or_default();
+            if watermark.committed.is_none() {
+                let mut maxima = CommittedMaxima::default();
+                for row in candidates.iter().filter(|row| row.pending_index.is_none()) {
+                    maxima.version = maxima.version.max(Some(row.version));
+                    maxima.range_start = maxima.range_start.max(row.collapsed_from);
+                    maxima.range_end = maxima.range_end.max(row.collapsed_through);
+                }
+                _ = watermark.seed_committed(maxima);
+            }
+        }
+        Ok((metadata, candidates))
+    }
+
+    async fn metadata_and_candidates(
         &self,
         id: FileID,
+        floor: Option<i64>,
     ) -> TinyFSResult<(NodeMetadata, Vec<MetadataCandidate>)> {
         if let Some(&entry_type) = self.pending_files.get(&id) {
             return Ok((
@@ -311,7 +503,13 @@ impl InnerState {
             ));
         }
 
-        let candidates = self.metadata_candidates(id).await?;
+        let mut candidates = self.metadata_candidates(id, floor).await?;
+        if let Some(floor) = floor
+            && !MetadataCandidate::covers_tail(&candidates, floor)
+        {
+            debug!("Live suffix from version {floor} for {id} is short; reading full metadata");
+            candidates = self.metadata_candidates(id, None).await?;
+        }
         // A merged historical run can have the highest version without
         // covering the end of the stream. Resume from the last live bytes.
         let selected = if id.entry_type() == EntryType::FilePhysicalSeries {
@@ -358,7 +556,9 @@ impl InnerState {
     ) -> TinyFSResult<Vec<FileVersionInfo>> {
         debug!("list_file_versions called for id={id}");
         assert_listable(id);
-        let records = self.query_committed_version_metadata(id, None).await?;
+        let records = self
+            .query_committed_version_metadata(id, VersionFilter::All)
+            .await?;
         self.finish_version_listing(id, records).await
     }
 
@@ -504,7 +704,7 @@ impl InnerState {
             .collect();
         if candidates.is_empty() {
             candidates = self
-                .query_committed_version_metadata(id, Some(name.version))
+                .query_committed_version_metadata(id, VersionFilter::Exact(name.version))
                 .await?;
         }
         let Some(record) = tinyfs::persistence::select_record(name, candidates, |record| {
@@ -521,10 +721,13 @@ impl InnerState {
     async fn query_committed_version_metadata(
         &self,
         id: FileID,
-        version: Option<u64>,
+        filter: VersionFilter,
     ) -> TinyFSResult<Vec<VersionMetadata>> {
-        let selection =
-            version.map_or_else(String::new, |version| format!(" AND version = {version}"));
+        let selection = match filter {
+            VersionFilter::All => String::new(),
+            VersionFilter::Exact(version) => format!(" AND version = {version}"),
+            VersionFilter::After(version) => format!(" AND version > {version}"),
+        };
         self.query_oplog_rows(&format!(
             "SELECT {VERSION_METADATA_COLUMNS} \
              FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}'{selection}",
@@ -560,5 +763,34 @@ impl InnerState {
             record.size = full.content.as_ref().map(|content| content.len() as i64);
         }
         file_version_info_from_metadata(id, record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_node_floor;
+    use serde_json::json;
+
+    #[test]
+    fn a_mixed_empty_or_unknown_file_cannot_establish_a_version() {
+        let stats = json!({
+            "numRecords": 2,
+            "minValues": {"node_id": "log", "version": 4},
+            "maxValues": {"node_id": "log", "version": 100},
+            "nullCount": {"node_id": 0, "version": 0}
+        });
+        assert_eq!(single_node_floor(&stats, "log"), Some(4));
+        for (path, value) in [
+            ("/numRecords", json!(0)),
+            ("/minValues/node_id", json!("index")),
+            ("/maxValues/node_id", json!("other")),
+            ("/nullCount/node_id", json!(1)),
+            ("/nullCount/version", json!(null)),
+            ("/minValues/version", json!(null)),
+        ] {
+            let mut uncertain = stats.clone();
+            *uncertain.pointer_mut(path).expect("fixture field") = value;
+            assert_eq!(single_node_floor(&uncertain, "log"), None, "{path}");
+        }
     }
 }

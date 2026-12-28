@@ -11,6 +11,22 @@ use super::{StewardTransactionGuard, recording::Trace};
 use crate::{PondTxnMetadata, StewardError, control_table::ControlTable};
 use std::path::Path;
 
+/// The primary write and each factory commit can independently cross a
+/// checkpoint boundary. Publish while the writer still owns the snapshot.
+pub(super) async fn publish_data_commit(
+    pond_path: &Path,
+    pond_id: uuid::Uuid,
+    table: &deltalake::DeltaTable,
+    log_update: Option<crate::content_tree::LogUpdate>,
+) {
+    if let Some(update) = log_update {
+        crate::content_tree::materialize_tlog(pond_path, table.clone(), pond_id, update).await;
+    }
+    if let Err(error) = crate::maintenance::checkpoint_if_due(table, "data", false).await {
+        log::error!("Pond {pond_id} committed; periodic checkpoint failed: {error}");
+    }
+}
+
 pub(super) struct PostCommit<'a> {
     pond_path: &'a Path,
     txn_meta: &'a PondTxnMetadata,

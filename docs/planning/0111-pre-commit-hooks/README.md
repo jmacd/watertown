@@ -1,0 +1,69 @@
+# 0111 - Steward pre-commit hooks
+
+**Partial** · First record: 2026-12-27 (UTC)
+
+Can a factory read observations just written by another factory and append
+derived records in the same commit? The first use is [monitoring](../0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery).
+If one monitor cannot evaluate, commit the observations, the other checks'
+transitions and a record of the failed evaluation together.
+
+## Starting point and outcome
+
+[0042](../0042-executable-factories/README.md) introduced executable factories
+and post-commit work. [0102](../0102-post-commit-monitoring/README.md) uses
+a fresh committed snapshot for read-only monitoring. The existing
+[read-after-write fixture](../../../crates/steward/tests/read_after_write_test.rs)
+demonstrates the underlying transaction behavior for a native series.
+
+The first increment of [the proposal](https://github.com/jmacd/watertown/commit/88830e8a)
+is on the development branch. A local producer calls
+[`Ship::begin_write_with_hooks`](../../../crates/steward/src/ship.rs) with
+names under `/system/precommit/` and one evaluation time. Steward captures
+the committed configuration at begin and [runs the selected hooks](../../../crates/steward/src/guard/pre_commit.rs)
+in name order before deciding whether the write changed anything. Ordinary
+writes and replay keep their existing paths.
+
+Only test fixtures are eligible. The [Steward tests](../../../crates/steward/tests/read_after_write/pre_commit.rs)
+and a [test-image producer](../../../crates/steward/tests/read_after_write/driver.rs)
+share the [native series fixture](../../../crates/steward/tests/read_after_write/fixture.rs).
+Each producer invocation opens the pond for one transaction.
+[058](../../../testsuite/tests/058-pre-commit-freshness.sh) checks the
+committed series and log across fresh, quiet and overdue ticks using the
+ordinary `pond` CLI. [059](../../../testsuite/tests/059-pre-commit-rollback.sh)
+fails a second hook after it reads a pending recovery, then checks the
+content root, commit log and retry from a fresh process.
+
+[060](../../../testsuite/tests/060-pre-commit-monitor.sh) uses synthetic
+OTLP readings with `logfile-ingest`. A [test hook](../../../crates/steward/tests/read_after_write/monitor.rs)
+calls the [monitor evaluator](../../../crates/sitegen/src/monitor/mod.rs)
+on the OTLP stream and a SQL-derived pressure ratio. A fresh process repeats
+the evaluation at the same instant. The comparison covers the full report,
+except for the proposed transaction sequence when an idle tick commits
+nothing. The fixture returns the pending report only after a successful
+commit or no-op. It stores no reports in the pond.
+
+The container job reports evaluation time inside the writer lock and after
+reopening, including a quiet tick. These are single observations on a tiny
+fixture, excluding hook discovery, ingestion and commit. The [065 comparison](../0108-five-minute-water-monitoring/README.md#quiet-tick-cost)
+pairs plain and hooked writes while varying sensor and transition history.
+Watershop costs remain open.
+
+[061](../../../testsuite/tests/061-monitor-transitions.sh) exercises the
+[0108 transition ledger](../0108-five-minute-water-monitoring/README.md#transition-experiment)
+with an evaluation failure and a recovery in one write, then verifies the
+file backup against that commit. [062](../../../testsuite/tests/062-monitor-ledger-error.sh)
+starts with an incompatible ledger and checks that ingest rolls back.
+The test producer alone selects this hook. [063](../../../testsuite/tests/063-monitor-email.sh)
+exercises [simulated email delivery](../0108-five-minute-water-monitoring/README.md#simulated-email-delivery)
+after commit and on quiet ticks. Publication, email and delivery acknowledgments
+stay outside the hook.
+
+## Original documents
+
+| Document | First record (UTC) | Merged into main |
+|---|---|---|
+| [Steward pre-commit hooks](pre-commit-hooks-plan.md) | 2026-12-27 | Pending |
+
+Related: [0025 Transaction guard](../0025-transaction-guard/README.md) · [0049 Pending state](../0049-directory-snapshots/README.md) · [0108 Water monitoring](../0108-five-minute-water-monitoring/README.md)
+
+Previous: [0110 Semantic instrumentation and agent-assisted observability](../0110-semantic-instrumentation/README.md) · [Planning history](../README.md#pre-commit-hooks) · Next: [0112 Ordered appends and latest-row reads](../0112-ordered-appends/README.md)

@@ -12,7 +12,7 @@ Read the history of Watertown, originally DuckPond, in the order the work first 
 | [January to April 2026](#from-experiments-to-sites) | Instrument data, logs and several ponds came together in static sites. |
 | [May to July 2026](#the-remote-rewrite) | Transfer costs and Selfmon measurements drove changes to replication and caching. |
 | [August to November 2026](#cost-recovery-and-operations) | The project added budgets, portable recovery, monitoring, a manual and analytics. |
-| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon) and [the cost of recording diagnostic evidence](#semantic-instrumentation). |
+| [December 2026](#december-cleanup-and-a-new-proposal) | An ingest failure prompted a broader cleanup. Separate efforts addressed alert evidence, [Selfmon maintenance costs](#revisiting-selfmon), [the cost of recording diagnostic evidence](#semantic-instrumentation), [pre-commit hooks](#pre-commit-hooks) and [ordered appends](#ordered-appends-and-latest-row-reads). |
 
 ## Reading the dates and outcomes
 
@@ -180,9 +180,13 @@ The [analytics follow-up](0106-site-analytics/README.md) distinguishes an empty 
 
 The OTLP retrospective and debt ledger describe one investigation, its repairs and the work still outstanding at the time. The ledger is a December snapshot, not a running list of new work.
 
-The next proposal is a **second monitoring effort**. [The first](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) would ingest new observations every five minutes and keep the readings behind an alert even after recovery. A faster refresh of yesterday's data cannot do that.
+The [first monitoring effort](0102-post-commit-monitoring/README.md) evaluated a committed snapshot. [Part two](0108-five-minute-water-monitoring/README.md) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page reads live reports delivered over SSH. The [five-minute staging trial](0108-five-minute-water-monitoring/README.md#watershop-staging-trial) started December 24. Production ingestion remains hourly.
 
-The [first implementation of 0108](0108-five-minute-water-monitoring/README.md#first-implementation) shipped status evidence and the `monitor_status` shortcode in Watertown 0.325.248. Caspar's Monitoring page now reads the live reports delivered over SSH. The five-minute staging trial is prepared but disabled. Stable alert links remain open.
+The [December 26 revision of 0108](0108-five-minute-water-monitoring/five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms) proposes local detection and SMS with a link to a replaceable status report. Alarm and recovery update the report independently of scheduled site builds. Operators can review the timeseries later. A future on-site display could read the local pond directly.
+
+[Experiment 216](0108-five-minute-water-monitoring/README.md#status-report-to-simulated-sms) checks that the operator can fetch the uploaded report before a simulated SMS goes out and see recovery through the same link. Late arrivals, restart safety and real SMS remain open.
+
+The [first delivery proposal](0108-five-minute-water-monitoring/README.md#email-alerts-and-recovery) now uses email for all eight checks. One message groups the changes in a report. A monitor that cannot evaluate raises its own alert, independently of the condition it watches. [Experiment 064](0108-five-minute-water-monitoring/README.md#eight-card-experiment) covers all eight cards across three disposable ponds, including a new pressure alarm while five other conditions remain open.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
@@ -239,11 +243,65 @@ On the development branch, [every `pond` build includes Sprintr](0110-semantic-i
 
 [Testsuite recordings](0110-semantic-instrumentation/README.md#testsuite-recordings) keep one OTAP capture per `pond` process for post-run inspection. Three local fixtures produced ten captures with 5,730 events.
 
+[Steward transaction links](0110-semantic-instrumentation/README.md#which-command-did-the-work) show why both manual runs in fixtures 030–032 made no changes: the automatic child of `mknod` had already committed the ingestion.
+
 The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-recording-and-access) include Sprintr. A private per-instance directory enables automatic `run` and `maintain` recordings. [Host provisioning](https://github.com/jmacd/caspar.water/issues/89) and [Selfmon access](0110-semantic-instrumentation/semantic-instrumentation-plan.md#watershop-and-selfmon) follow separately. Selfmon would ingest complete recordings, index executions and push its own pond to Watershop MinIO only, with no Azure mirror.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0110 | 2026-12-20 | [Semantic instrumentation and agent-assisted observability](0110-semantic-instrumentation/README.md) | Partial |
+
+## Pre-commit hooks
+
+[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. [060](../../testsuite/tests/060-pre-commit-monitor.sh) compares monitor decisions and evidence before and after commit over OTLP and SQL-derived data.
+
+The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#transition-experiment) distinguishes [a failed check alongside a recovery](../../testsuite/tests/061-monitor-transitions.sh) from [a ledger error that aborts the write](../../testsuite/tests/062-monitor-ledger-error.sh). [063](../../testsuite/tests/063-monitor-email.sh) exercises grouped email, restart and lost replies with a [simulated mailbox](0108-five-minute-water-monitoring/README.md#simulated-email-delivery). Production integration remains open.
+
+[065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook. With three days of readings and 24 committed transitions, reading the ledger took 1.78 seconds of a 2.64-second hook in the debug image. The plain write also slowed down.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0111 | 2026-12-27 | [Steward pre-commit hooks](0111-pre-commit-hooks/README.md) | Partial |
+
+## Ordered appends and latest-row reads
+
+**[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero warm rows and with a 24-row replay. The next comparison separates producer order from event time across six independently updated series.
+
+**2026-12-28 UTC · [0112: End-to-end incremental query planning](0112-ordered-appends/README.md#end-to-end-incremental-query-planning).** The agreed direction connects Parquet statistics, TLogFS version metadata and Delta Lake pruning with Steward's existing manifest lookups. Ordered appends and latest-row reads are the first use case. Start by recovering unchanged alert state without enumerating ledger history or reading ledger payloads.
+
+The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md) proposes inheriting the series contract while generating fresh evidence for each append. [Case 105](../../testsuite/tests/105-instrument-deployment.sh) distinguishes raw instrument history from the readings that belong to a deployment.
+
+The [single-writer clarification](0112-ordered-appends/README.md#reestablishing-a-single-writer) contrasts HydroVu's assumed complete prefix with a collector log whose points can arrive out of order. A change of writer and the arrival of a delayed point are separate events.
+
+The [range-index experiment](0112-ordered-appends/README.md#incremental-range-index) keeps append order and uses recorded ranges to find the latest eligible observation, select a time window and group overlapping versions. The prototype is confined to query-foundation tests; persistent lookup costs remain open.
+
+The [six-series control](0112-ordered-appends/README.md#six-heads-after-reopen) separates finding the last append from fetching its bytes after reopening a pond. The [architecture review](0112-ordered-appends/README.md#reuse-the-incremental-paths) traces what Steward already does for incremental pulls. Compare a verified summary of the existing ledger with six independent series before choosing a new index.
+
+The [quiet-tick implementation](0112-ordered-appends/README.md#reuse-on-a-quiet-tick) reuses the result of folding an unchanged ledger while reevaluating every check. Case 065 now reports rows replayed separately from the size of the history.
+
+The [verified append path](0112-ordered-appends/README.md#extending-a-saved-result) uses the local version to select candidate records and the series manifest to verify them. A six-series experiment compares manifest reads across reopen after 10, 100 and 1,000 versions.
+
+[Case 065 measured Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. Before tip pruning, finding the series opened 7, 13 and 29 commit-log files. Suffix metadata and the exact payload each reached one ledger file at every size.
+
+[Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) now uses the pinned Delta snapshot's minimum versions to exclude older files. The same case 065 probe opened one commit-log file at each size, reducing 116 GETs to 3 at 24 transitions.
+
+[Reopening Delta](0112-ordered-appends/README.md#reopening-delta) opened 9, 6 and 2 log files after periodic checkpoints, down from 9, 15 and 31. The last sample landed on a checkpoint boundary. Recovering transaction sequences remains separate from snapshot loading.
+
+[Pond startup](0112-ordered-appends/README.md#recovering-transaction-sequences) shares one data snapshot between identity and sequence recovery. A single-owner marker can stop the backward read at the latest transaction while preserving each pond's own sequence.
+
+[Confirming pond identity](0112-ordered-appends/README.md#confirming-pond-identity) can stop at one active file matching the oldest named local writer. An inconclusive sample still requires the full inventory.
+
+[Reserving the next version](0112-ordered-appends/README.md#reserving-the-next-version) used to scan the same files again after the byte writer had read every version. The allocator now reuses those records, keeping the physical version distinct from the last live bytes.
+
+[Resuming a byte stream](0112-ordered-appends/README.md#resuming-a-byte-stream) uses Delta statistics on logical sizes and merges to seek one Bao block. The writer verifies live coverage after merges and pending writes, reading full metadata when needed.
+
+[Publishing one commit](0112-ordered-appends/README.md#publishing-one-commit) reuses the committed bytes when the transparency-log checkpoint, parent and Delta snapshot match the previous export receipt. Recovery still reads the authoritative commit log.
+
+[Appending a checkpoint](0112-ordered-appends/README.md#appending-a-checkpoint) reads only the last complete record and any torn suffix. `pond tlog verify` checks the entire history.
+
+| No. | First record | Effort | Outcome |
+|---|---|---|---|
+| 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |
 
 ## Current references
 

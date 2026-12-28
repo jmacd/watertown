@@ -1,0 +1,15 @@
+pond: station
+title: Field station
+output_dir: /tmp/station
+checks:
+  - id: battery
+    label: Radio batteries
+    description: Station reports and both batteries have charge
+    href: /battery
+    type: stale-or-below-any-column
+    source: series:///sensors.series
+    value_column: temperature
+    threshold_columns: [Vulink1, Vulink2]
+    unit: "%"
+    threshold: 20
+    window: 24h

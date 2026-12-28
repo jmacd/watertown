@@ -23,7 +23,7 @@
 //! body is exactly the byte string a future signer will sign, so adding
 //! signatures later does not change the checkpoint's meaning.
 
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -44,6 +44,11 @@ pub const CHECKPOINT_FILE: &str = "checkpoint";
 /// derived, re-materializable index -- not the signed artifact -- so a compact
 /// one-line-per-record encoding is used rather than the note-body format.
 pub const CHECKPOINT_HISTORY_FILE: &str = "checkpoints";
+
+struct HistoryTail {
+    last_size: u64,
+    truncate_to: Option<u64>,
+}
 
 /// A parsed transparency-log checkpoint (unsigned tlog-checkpoint note body).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,33 +177,91 @@ impl Checkpoint {
     /// so re-emitting or repairing to an already-recorded size is a no-op and an
     /// empty log is never recorded.  A torn trailing append is truncated before
     /// the new record is written, so it never merges into the next line.
+    /// Only the last complete record is parsed. [`Self::read_history`] checks
+    /// every complete record for inspection and verification.
     ///
     /// # Errors
     ///
     /// Returns any I/O error from reading the existing history or appending the
-    /// new record, and `InvalidData` for a corrupt complete record.
+    /// new record, and `InvalidData` for a corrupt last complete record.
     pub fn append_to_history(&self, dir: &Path) -> io::Result<bool> {
         if self.size == 0 {
             return Ok(false);
         }
         let path = checkpoint_history_path(dir);
-        let (history, complete_len) = Self::read_history_with_len(&path)?;
-        if self.size <= history.last().map_or(0, |c| c.size) {
+        std::fs::create_dir_all(dir)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        let tail = Self::history_tail(&mut f, &path)?;
+        if self.size <= tail.last_size {
             return Ok(false);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
         }
         let mut line = self.encode_history_line();
         line.push('\n');
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        f.set_len(complete_len)?;
+        if let Some(len) = tail.truncate_to {
+            f.set_len(len)?;
+        }
         f.write_all(line.as_bytes())?;
         Ok(true)
+    }
+
+    fn history_tail(file: &mut (impl Read + Seek), path: &Path) -> io::Result<HistoryTail> {
+        let len = file.seek(SeekFrom::End(0))?;
+        let mut offset = len;
+        let mut complete_len = None;
+        let mut record = Vec::new();
+        let mut buf = [0; 1024];
+        // Scanning backwards, the first newline ends the last complete
+        // record. Discard the torn suffix without buffering it.
+        'scan: while offset > 0 {
+            let n = offset.min(buf.len() as u64) as usize;
+            offset -= n as u64;
+            _ = file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..n])?;
+            for (i, &byte) in buf[..n].iter().enumerate().rev() {
+                if byte == b'\n' {
+                    if complete_len.is_some() {
+                        break 'scan;
+                    }
+                    complete_len = Some(offset + i as u64 + 1);
+                } else if complete_len.is_some() {
+                    record.push(byte);
+                }
+            }
+        }
+        let Some(end) = complete_len else {
+            return Ok(HistoryTail {
+                last_size: 0,
+                truncate_to: (len > 0).then_some(0),
+            });
+        };
+        record.reverse();
+        let start = end - 1 - record.len() as u64;
+        let line = std::str::from_utf8(&record).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "checkpoint history at {} byte {start}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        let last = Self::parse_history_line(line).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt checkpoint history record at {} byte {start}: {line:?}",
+                    path.display()
+                ),
+            )
+        })?;
+        Ok(HistoryTail {
+            last_size: last.size,
+            truncate_to: (end < len).then_some(end),
+        })
     }
 
     /// Read the append-only checkpoint history from the log directory `dir`, in
@@ -211,18 +274,13 @@ impl Checkpoint {
     /// Returns an I/O error other than "not found", and `InvalidData` naming
     /// the line for a corrupt complete record.
     pub fn read_history(dir: &Path) -> io::Result<Vec<Self>> {
-        Self::read_history_with_len(&checkpoint_history_path(dir)).map(|(history, _)| history)
-    }
-
-    /// The history and the byte length of its complete lines.
-    fn read_history_with_len(path: &Path) -> io::Result<(Vec<Self>, u64)> {
-        let body = match std::fs::read_to_string(path) {
+        let path = checkpoint_history_path(dir);
+        let body = match std::fs::read_to_string(&path) {
             Ok(body) => body,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut history = Vec::new();
-        let mut complete_len = 0;
         for (index, line) in body.split_inclusive('\n').enumerate() {
             let Some(record) = line.strip_suffix('\n') else {
                 break;
@@ -237,9 +295,8 @@ impl Checkpoint {
                     ),
                 )
             })?);
-            complete_len += line.len() as u64;
         }
-        Ok((history, complete_len))
+        Ok(history)
     }
 }
 
@@ -397,7 +454,6 @@ mod tests {
         let cp = Checkpoint::new("watertown/pond-t", 4, hash_leaf(b"ok"));
         cp.append_to_history(dir.path()).expect("append");
         // Simulate a torn append leaving a partial trailing record.
-        use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(checkpoint_history_path(dir.path()))
@@ -418,17 +474,98 @@ mod tests {
     }
 
     #[test]
+    fn history_append_recovers_across_read_blocks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = checkpoint_history_path(dir.path());
+        let origin = "x".repeat(2100);
+        let cp = Checkpoint::new(&origin, 5, hash_leaf(b"first"));
+        let next = Checkpoint::new(&origin, 7, hash_leaf(b"second"));
+        let torn = "x".repeat(3100);
+        std::fs::write(&path, &torn)?;
+        assert!(cp.append_to_history(dir.path())?);
+        let interrupted = format!("{}\n{torn}", cp.encode_history_line());
+        std::fs::write(&path, &interrupted)?;
+        assert!(!cp.append_to_history(dir.path())?);
+        assert_eq!(std::fs::read_to_string(&path)?, interrupted);
+        assert!(next.append_to_history(dir.path())?);
+        assert_eq!(Checkpoint::read_history(dir.path())?, [cp, next]);
+        Ok(())
+    }
+
+    #[test]
+    fn normal_history_append_reads_one_block_as_the_prefix_grows() -> io::Result<()> {
+        struct Meter {
+            file: io::Cursor<Vec<u8>>,
+            bytes: usize,
+        }
+        impl Read for Meter {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.file.read(buf)?;
+                self.bytes += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Meter {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.file.seek(position)
+            }
+        }
+
+        let mut history = Vec::new();
+        for size in 1..=1000 {
+            let cp = Checkpoint::new("watertown/pond", size, hash_leaf(&size.to_le_bytes()));
+            writeln!(history, "{}", cp.encode_history_line())?;
+            if matches!(size, 100 | 1000) {
+                let mut meter = Meter {
+                    file: io::Cursor::new(history),
+                    bytes: 0,
+                };
+                let tail = Checkpoint::history_tail(&mut meter, Path::new("checkpoints"))?;
+                assert_eq!(tail.last_size, size);
+                assert_eq!(tail.truncate_to, None);
+                assert_eq!(meter.bytes, 1024);
+                history = meter.file.into_inner();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_full_history_reads_diagnose_an_older_malformed_line() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = checkpoint_history_path(dir.path());
+        let last = Checkpoint::new("o", 5, hash_leaf(b"last"));
+        let next = Checkpoint::new("o", 7, hash_leaf(b"next"));
+        let prefix = format!("bad\n{}\n", last.encode_history_line());
+        std::fs::write(&path, &prefix)?;
+        assert!(next.append_to_history(dir.path())?);
+        assert_eq!(
+            std::fs::read_to_string(path)?,
+            format!("{prefix}{}\n", next.encode_history_line())
+        );
+        let error = Checkpoint::read_history(dir.path()).expect_err("bad prefix");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(":1:"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn history_rejects_a_corrupt_complete_record() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = Checkpoint::new("watertown/pond-c", 4, hash_leaf(b"ok"));
         cp.append_to_history(dir.path()).expect("append");
-        use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(checkpoint_history_path(dir.path()))
             .expect("open");
-        f.write_all(b"watertown/pond-c five bad\n")
+        f.write_all(b"watertown/pond-c five bad\ntorn")
             .expect("corrupt write");
+        let path = checkpoint_history_path(dir.path());
+        let before = std::fs::read(&path).expect("before");
+        let next = Checkpoint::new("watertown/pond-c", 6, hash_leaf(b"next"));
+        let error = next.append_to_history(dir.path()).expect_err("bad tail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).expect("after"), before);
         let error = Checkpoint::read_history(dir.path()).expect_err("corrupt record");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains(":2:"), "{error}");

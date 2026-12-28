@@ -2,14 +2,14 @@
 # Build the experiment container image
 #
 # This script:
-# 1. Cross-compiles pond for linux (matching host arch)
+# 1. Cross-compiles pond and the isolated pre-commit fixture for Linux
 # 2. Builds the experiment Docker image
 #
 # Options:
 #   --release    Build in release mode (default: debug)
 #   --quiet      Suppress build output
 #
-set -e
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -45,7 +45,9 @@ HOST_ARCH=$(uname -m)
 
 echo "Host: ${HOST_OS} ${HOST_ARCH}"
 
-# Build pond binary for the container target
+CARGO_TARGETS=(--bin pond --example pre-commit-fixture)
+
+# Build both binaries for the container target
 # Match the host architecture for native container execution
 if [[ "${HOST_ARCH}" == "arm64" ]] || [[ "${HOST_ARCH}" == "aarch64" ]]; then
     CONTAINER_TARGET="aarch64-unknown-linux-gnu"
@@ -77,9 +79,9 @@ if [[ "${HOST_OS}" == "Darwin" ]]; then
         echo "Using cargo-zigbuild (${BUILD_MODE})..."
         cd "${REPO_ROOT}"
         if [[ "${QUIET}" == "true" ]]; then
-            cargo zigbuild ${CARGO_PROFILE} --bin pond --target ${CONTAINER_TARGET} 2>&1 | tail -5
+            cargo zigbuild ${CARGO_PROFILE} "${CARGO_TARGETS[@]}" --target ${CONTAINER_TARGET} 2>&1 | tail -5
         else
-            cargo zigbuild ${CARGO_PROFILE} --bin pond --target ${CONTAINER_TARGET}
+            cargo zigbuild ${CARGO_PROFILE} "${CARGO_TARGETS[@]}" --target ${CONTAINER_TARGET}
         fi
     else
         echo "ERROR: cargo-zigbuild and/or zig not found."
@@ -100,18 +102,18 @@ else
     if command -v cargo-zigbuild &> /dev/null && cargo-zigbuild zig cc -- --version &> /dev/null; then
         echo "Using cargo-zigbuild targeting glibc 2.36 (${BUILD_MODE})..."
         if [[ "${QUIET}" == "true" ]]; then
-            cargo zigbuild ${CARGO_PROFILE} --bin pond --target ${CONTAINER_TARGET}.2.36 2>&1 | tail -5
+            cargo zigbuild ${CARGO_PROFILE} "${CARGO_TARGETS[@]}" --target ${CONTAINER_TARGET}.2.36 2>&1 | tail -5
         else
-            cargo zigbuild ${CARGO_PROFILE} --bin pond --target ${CONTAINER_TARGET}.2.36
+            cargo zigbuild ${CARGO_PROFILE} "${CARGO_TARGETS[@]}" --target ${CONTAINER_TARGET}.2.36
         fi
     else
         echo "WARNING: cargo-zigbuild/zig not found, using plain cargo build."
         echo "  Binary may not run in debian:bookworm-slim if host glibc is newer."
         echo "  Install with: cargo install cargo-zigbuild && pip3 install ziglang"
         if [[ "${QUIET}" == "true" ]]; then
-            cargo build ${CARGO_PROFILE} --bin pond 2>&1 | tail -5
+            cargo build ${CARGO_PROFILE} "${CARGO_TARGETS[@]}" 2>&1 | tail -5
         else
-            cargo build ${CARGO_PROFILE} --bin pond
+            cargo build ${CARGO_PROFILE} "${CARGO_TARGETS[@]}"
         fi
         if [[ "${BUILD_MODE}" == "release" ]]; then
             BINARY_PATH="${REPO_ROOT}/target/release/pond"
@@ -132,8 +134,10 @@ echo "=== Binary info ==="
 file "${BINARY_PATH}"
 ls -lh "${BINARY_PATH}"
 
-# Copy binary to experiments directory for Docker build
+# Cargo puts examples beside the selected profile's binaries in examples/.
+trap 'rm -f "${SCRIPT_DIR}/pond" "${SCRIPT_DIR}/pre-commit-fixture"' EXIT
 cp "${BINARY_PATH}" "${SCRIPT_DIR}/pond"
+cp "$(dirname "${BINARY_PATH}")/examples/pre-commit-fixture" "${SCRIPT_DIR}/pre-commit-fixture"
 
 echo ""
 echo "=== Building Docker image ==="
@@ -159,9 +163,6 @@ ${CONTAINER_RT} build \
     --target minio-server \
     -t watertown-minio-test:latest \
     .
-
-# Clean up copied binary
-rm -f "${SCRIPT_DIR}/pond"
 
 echo ""
 echo "=== Build complete ==="

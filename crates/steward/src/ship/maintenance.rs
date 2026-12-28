@@ -455,6 +455,7 @@ impl Ship {
             &self.pond_path,
             self.data_persistence.table().clone(),
             pond_id,
+            crate::content_tree::LogUpdate::Reconcile,
         )
         .await;
         info!(

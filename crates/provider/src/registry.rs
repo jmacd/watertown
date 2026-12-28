@@ -172,6 +172,14 @@ impl ExecutionContext {
 // Re-export QueryableFile from tinyfs for backward compatibility
 pub use tinyfs::QueryableFile;
 
+/// Trusted in-transaction derivation. The context belongs to the producer's
+/// open write. Only stage pond changes here; external effects belong after commit.
+pub type PreCommitFn = fn(
+    Value,
+    FactoryContext,
+    chrono::DateTime<chrono::Utc>,
+) -> futures::future::BoxFuture<'static, TinyFSResult<()>>;
+
 /// A factory descriptor that can create dynamic nodes
 ///
 /// Factories are registered at compile-time using the `register_dynamic_factory!`
@@ -238,6 +246,9 @@ pub struct DynamicFactory {
         ) -> Pin<Box<dyn Future<Output = Result<(), FactoryError>> + Send>>,
     >,
 
+    /// Separate entry point: normal execution never grants pre-commit access.
+    pub pre_commit: Option<PreCommitFn>,
+
     /// Access required for automatic execution from `/system/run/*`.
     pub post_commit_access: Option<PostCommitAccess>,
 
@@ -259,6 +270,16 @@ pub struct DynamicFactory {
             >,
         >,
     >,
+}
+
+impl DynamicFactory {
+    /// Resolve a stored config before passing it to the factory's validator.
+    pub fn resolve_config(&self, config: &[u8]) -> TinyFSResult<Value> {
+        let config = std::str::from_utf8(config).map_other_context("Config is not valid UTF-8")?;
+        let expanded = utilities::env_substitution::substitute_env_vars(config)
+            .map_other_context("Env expansion failed")?;
+        (self.validate_config)(expanded.as_bytes())
+    }
 }
 
 /// Distributed slice containing all registered factories
@@ -398,15 +419,7 @@ impl FactoryRegistry {
         let factory = Self::get_factory(factory_name)
             .ok_or_else(|| tinyfs::Error::Other(format!("Unknown factory: {}", factory_name)))?;
 
-        // Expand ${env:VAR} placeholders before validation/deserialization.
-        // Configs are stored raw; `pond run` expands them for executable
-        // factories, but create_directory is called at filesystem-open time.
-        let config_str =
-            std::str::from_utf8(config).map_other_context("Config is not valid UTF-8")?;
-        let expanded = utilities::env_substitution::substitute_env_vars(config_str)
-            .map_other_context("Env expansion failed")?;
-
-        let config_value = (factory.validate_config)(expanded.as_bytes())?;
+        let config_value = factory.resolve_config(config)?;
 
         if let Some(create_fn) = factory.create_directory {
             create_fn(config_value, context)
@@ -427,13 +440,7 @@ impl FactoryRegistry {
         let factory = Self::get_factory(factory_name)
             .ok_or_else(|| tinyfs::Error::Other(format!("Unknown factory: {}", factory_name)))?;
 
-        // Expand ${env:VAR} placeholders (same as create_directory).
-        let config_str =
-            std::str::from_utf8(config).map_other_context("Config is not valid UTF-8")?;
-        let expanded = utilities::env_substitution::substitute_env_vars(config_str)
-            .map_other_context("Env expansion failed")?;
-
-        let config_value = (factory.validate_config)(expanded.as_bytes())?;
+        let config_value = factory.resolve_config(config)?;
 
         if let Some(create_fn) = factory.create_file {
             create_fn(config_value, context).await
@@ -583,6 +590,7 @@ macro_rules! register_dynamic_factory {
                 try_as_queryable: None,
                 initialize: None,
                 execute: None,
+                pre_commit: None,
                 post_commit_access: None,
                 apply_table_transform: None,
             };
@@ -616,6 +624,7 @@ macro_rules! register_dynamic_factory {
                 try_as_queryable: None,
                 initialize: None,
                 execute: None,
+                pre_commit: None,
                 post_commit_access: None,
                 apply_table_transform: None,
             };
@@ -648,6 +657,7 @@ macro_rules! register_dynamic_factory {
                 try_as_queryable: None,
                 initialize: None,
                 execute: None,
+                pre_commit: None,
                 post_commit_access: None,
                 apply_table_transform: None,
             };
@@ -681,6 +691,7 @@ macro_rules! register_dynamic_factory {
                 try_as_queryable: Some($queryable_fn),
                 initialize: None,
                 execute: None,
+                pre_commit: None,
                 post_commit_access: None,
                 apply_table_transform: None,
             };
@@ -731,6 +742,7 @@ macro_rules! register_executable_factory {
                 try_as_queryable: None,
                 initialize: Some([<initialize_wrapper_ $name:snake>]),
                 execute: Some([<execute_wrapper_ $name:snake>]),
+                pre_commit: None,
                 post_commit_access: Some($crate::registry::PostCommitAccess::ReadOnly),
                 apply_table_transform: None,
             };
@@ -776,6 +788,7 @@ macro_rules! register_executable_factory {
                 try_as_queryable: None,
                 initialize: Some([<initialize_wrapper_ $name:snake>]),
                 execute: Some([<execute_wrapper_ $name:snake>]),
+                pre_commit: None,
                 post_commit_access: Some($crate::registry::PostCommitAccess::ReadWrite),
                 apply_table_transform: None,
             };
@@ -814,6 +827,7 @@ macro_rules! register_table_transform_factory {
                 try_as_queryable: None,
                 initialize: None,
                 execute: None,
+                pre_commit: None,
                 post_commit_access: None,
                 apply_table_transform: Some([<transform_wrapper_ $name:snake>]),
             };

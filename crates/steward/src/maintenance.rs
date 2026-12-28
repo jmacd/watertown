@@ -9,8 +9,8 @@
 //! parsing *all* log files from scratch, causing linear growth in CPU and
 //! memory.
 //!
-//! This module provides best-effort maintenance that runs after successful
-//! write transactions:
+//! Changed data writes attempt only the periodic checkpoint. Explicit
+//! maintenance also runs retention and vacuum:
 //!
 //! - **Checkpoint** -- collapse the JSON delta log into a single parquet
 //!   checkpoint file.  Created every `CHECKPOINT_INTERVAL` versions (default 10).
@@ -74,8 +74,7 @@ impl Drop for PhaseTimer<'_> {
     }
 }
 
-/// How often to create checkpoints (every N versions).
-/// Delta Lake standard is 10.
+/// How often to create local data checkpoints (every N Delta versions).
 const CHECKPOINT_INTERVAL: u64 = 10;
 
 /// Default retention period for vacuum.
@@ -205,6 +204,71 @@ impl std::fmt::Display for MaintenanceReport {
     }
 }
 
+utilities::sprintr::attributes! {
+    /// Delta table receiving maintenance
+    maintained_table: str = "watertown.maintenance.table";
+    /// Delta version when maintenance began
+    start_version: u64 = "watertown.maintenance.version";
+    /// Reason to checkpoint or skip this version
+    checkpoint_plan: str = "watertown.maintenance.checkpoint";
+    /// Reason to vacuum or skip this version
+    vacuum_plan: str = "watertown.maintenance.vacuum";
+    /// Expired Delta log files removed
+    expired_logs: u64 = "watertown.maintenance.logs_cleaned";
+    /// Stale data files removed by vacuum
+    stale_files: u64 = "watertown.maintenance.files_vacuumed";
+}
+
+fn committed_version(table: &DeltaTable, table_name: &str) -> Result<u64, crate::StewardError> {
+    table.version().ok_or_else(|| {
+        crate::StewardError::DeltaLake(format!("no committed Delta version for {table_name}"))
+    })
+}
+
+/// Publish a snapshot without changing the committed version or deleting
+/// anything. Ordinary writes call only this part of maintenance.
+pub(crate) async fn checkpoint_if_due(
+    table: &DeltaTable,
+    table_name: &str,
+    force: bool,
+) -> Result<bool, crate::StewardError> {
+    let version = committed_version(table, table_name)?;
+    let checkpoint = if version == 0 {
+        None
+    } else if force {
+        Some("forced")
+    } else if version.is_multiple_of(CHECKPOINT_INTERVAL) {
+        Some("interval")
+    } else {
+        None
+    };
+    utilities::pond_trace_event!(
+        "maintain {} at version {}: checkpoint {}",
+        maintained_table = table_name,
+        start_version = version,
+        checkpoint_plan = checkpoint.unwrap_or(if version == 0 {
+            "initial_version"
+        } else {
+            "not_due"
+        })
+    );
+    if checkpoint.is_none() {
+        return Ok(false);
+    }
+    let phase = PhaseTimer::start(table_name, "checkpoint");
+    debug!("[MAINTAIN] Creating checkpoint for {table_name} at version {version}");
+    checkpoints::create_checkpoint(table, None)
+        .await
+        .map_err(|e| {
+            crate::StewardError::DeltaLake(format!(
+                "checkpoint {table_name} at version {version}: {e}"
+            ))
+        })?;
+    info!("[MAINTAIN] Checkpoint created for {table_name} at version {version}");
+    phase.finish(format_args!("version={version}"));
+    Ok(true)
+}
+
 /// Run checkpoint and vacuum on a Delta table.
 ///
 /// When `force` is true, checkpoint is always created (for explicit `pond maintain`).
@@ -231,79 +295,28 @@ pub async fn maintain_table(
     do_compact: bool,
     log_retention: Option<Duration>,
 ) -> Result<(DeltaTable, MaintenanceResult), crate::StewardError> {
-    utilities::sprintr::attributes! {
-        /// Delta table receiving maintenance
-        maintained_table: str = "watertown.maintenance.table";
-        /// Delta version when maintenance began
-        start_version: u64 = "watertown.maintenance.version";
-        /// Reason to checkpoint or skip this version
-        checkpoint_plan: str = "watertown.maintenance.checkpoint";
-        /// Reason to vacuum or skip this version
-        vacuum_plan: str = "watertown.maintenance.vacuum";
-        /// Expired Delta log files removed
-        expired_logs: u64 = "watertown.maintenance.logs_cleaned";
-        /// Stale data files removed by vacuum
-        stale_files: u64 = "watertown.maintenance.files_vacuumed";
-    }
-    let mut result = MaintenanceResult {
-        table_name: table_name.to_string(),
-        version: i64::try_from(table.version().unwrap_or(0)).map_err(|_| {
-            crate::StewardError::DeltaLake("Delta table version exceeds i64".to_string())
-        })?,
-        ..Default::default()
-    };
-
     let mut table = table;
 
     // 1. Checkpoint if needed (or forced)
-    let version = table.version().unwrap_or(0);
-    let checkpoint = if version == 0 {
-        None
-    } else if force {
-        Some("forced")
-    } else if version.is_multiple_of(CHECKPOINT_INTERVAL) {
-        Some("interval")
-    } else {
-        None
-    };
-    utilities::pond_trace_event!(
-        "maintain {} at version {}: checkpoint {}",
-        maintained_table = table_name,
-        start_version = version,
-        checkpoint_plan = checkpoint.unwrap_or(if version == 0 {
-            "initial_version"
-        } else {
-            "not_due"
+    let version = committed_version(&table, table_name)?;
+    let report_version = |v| {
+        i64::try_from(v).map_err(|_| {
+            crate::StewardError::DeltaLake("Delta table version exceeds i64".to_string())
         })
-    );
-    if checkpoint.is_some() {
-        let phase = PhaseTimer::start(table_name, "checkpoint");
-        debug!(
-            "[MAINTAIN] Creating checkpoint for {} at version {}",
-            table_name, version
-        );
-        match checkpoints::create_checkpoint(&table, None).await {
-            Ok(()) => {
-                info!(
-                    "[MAINTAIN] Checkpoint created for {} at version {}",
-                    table_name, version
-                );
-                result.checkpoint_created = true;
-                phase.finish(format_args!("version={version}"));
+    };
+    let mut result = MaintenanceResult {
+        table_name: table_name.to_string(),
+        version: report_version(version)?,
+        checkpoint_created: match checkpoint_if_due(&table, table_name, force).await {
+            Ok(created) => created,
+            Err(error) if force => return Err(error),
+            Err(error) => {
+                warn!("[MAINTAIN] {error}");
+                false
             }
-            Err(e) => {
-                if force {
-                    return Err(crate::StewardError::DeltaLake(format!(
-                        "checkpoint {table_name} at version {version}: {e}"
-                    )));
-                }
-                warn!(
-                    "[MAINTAIN] Checkpoint failed for {} at version {}: {}",
-                    table_name, version, e
-                );
-            }
-        }
-    }
+        },
+        ..Default::default()
+    };
 
     // 2. Clean up expired log files (only meaningful after a checkpoint exists)
     if result.checkpoint_created {
@@ -464,9 +477,7 @@ pub async fn maintain_table(
         }
     }
 
-    result.version = i64::try_from(table.version().unwrap_or(0)).map_err(|_| {
-        crate::StewardError::DeltaLake("Delta table version exceeds i64".to_string())
-    })?;
+    result.version = report_version(committed_version(&table, table_name)?)?;
     utilities::pond_trace_event!(
         "maintained {}: removed {} expired logs and {} stale files",
         maintained_table = table_name,

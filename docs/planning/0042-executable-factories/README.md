@@ -12,7 +12,7 @@
 | [steward-run-factory.md](steward-run-factory.md) | [2025-10-19 · `9292415c`](https://github.com/jmacd/watertown/blob/9292415c00feb101493c7d84d48926f49be62354/docs/steward-run-factory.md) | [jmacd/watertown#14][pr14] on 2025-11-12 |
 | [factory-subcommands.md](factory-subcommands.md) | [2025-10-26 · `b487ea3f`](https://github.com/jmacd/watertown/blob/b487ea3fd52e182e8d9a60d00eaf8194e305ce8e/docs/factory-subcommands.md) | [jmacd/watertown#14][pr14] on 2025-11-12 |
 
-Related: [0025 Steward and the transaction guard](../0025-transaction-guard/README.md) · [0104 External programs as factories](../0104-exec-factory/README.md)
+Related: [0025 Steward and the transaction guard](../0025-transaction-guard/README.md) · [0104 External programs as factories](../0104-exec-factory/README.md) · [0111 Steward pre-commit hooks](../0111-pre-commit-hooks/README.md)
 
 Previous: [0041 Transaction sequences and Delta versions](../0041-transaction-versions/README.md) · [Planning history](../README.md#pipelines-and-replication) · Next: [0043 Control-table lifecycle](../0043-control-table/README.md)
 

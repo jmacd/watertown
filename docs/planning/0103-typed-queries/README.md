@@ -10,7 +10,7 @@
 |---|---|---|
 | [timeseries-datafusion-correctness-plan.md](timeseries-datafusion-correctness-plan.md) | [2026-09-27 · `4ce99e90`](https://github.com/jmacd/watertown/blob/4ce99e9099ef12933045a47c9491505c795159c2/docs/timeseries-datafusion-correctness-plan.md) | [jmacd/watertown#173][pr173] on 2026-10-03 |
 
-Related: [0092 Scriptable pond analysis](../0092-analysis-cli/README.md) · [0094 Rollup storage redesign](../0094-rollup-storage/README.md) · [0106 First-party site analytics](../0106-site-analytics/README.md) · [0107 December 2026 cleanup](../0107-cleanup-dec-2026/README.md)
+Related: [0092 Scriptable pond analysis](../0092-analysis-cli/README.md) · [0094 Rollup storage redesign](../0094-rollup-storage/README.md) · [0106 First-party site analytics](../0106-site-analytics/README.md) · [0107 December 2026 cleanup](../0107-cleanup-dec-2026/README.md) · [0112 Ordered appends](../0112-ordered-appends/README.md)
 
 Previous: [0102 Post-commit monitoring](../0102-post-commit-monitoring/README.md) · [Planning history](../README.md#cost-recovery-and-operations) · Next: [0104 External programs as factories](../0104-exec-factory/README.md)
 

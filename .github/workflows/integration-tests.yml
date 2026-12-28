@@ -41,8 +41,29 @@ jobs:
         run: ./build-image.sh --quiet
 
       - name: Run container tests
+        id: cases
         working-directory: testsuite
         run: ./run-all.sh --no-rebuild --skip-browser
+
+      - name: Report fixed-clock monitor evaluation times
+        if: ${{ !cancelled() && steps.cases.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          {
+            if [[ '${{ steps.cases.outcome }}' == success ]] || grep -q '^=== Results: .* 0 failed ===' /tmp/test-060-pre-commit-monitor.log; then
+              grep '^Monitor evaluation ' /tmp/test-060-pre-commit-monitor.log
+              echo
+            fi
+            if [[ '${{ steps.cases.outcome }}' == success ]] || grep -q '^=== Results: .* 0 failed ===' /tmp/test-065-monitor-cost.log; then
+              echo 'Quiet water monitor: median of three fresh processes per mode (debug image).'
+              echo
+              grep '^|' /tmp/test-065-monitor-cost.log | awk '
+                /^\| Versions \|/ { print "\nPhysical reads for one new transition (distinct files per phase).\n" }
+                /^\| Quiet tick after / { print "" }
+                { print }
+              '
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Retain Sprintr recordings
         if: ${{ !cancelled() }}

@@ -178,4 +178,6 @@ remains open.
 |---|---|---|
 | [incremental-pack-maintenance-plan.md](incremental-pack-maintenance-plan.md) | [2026-12-18 · `a299fd21`](https://github.com/jmacd/watertown/blob/a299fd21f142b32d83a03d8c7b32d233de97885a/docs/planning/0109-selfmon-incremental-packing/incremental-pack-maintenance-plan.md) | [jmacd/watertown#244](https://github.com/jmacd/watertown/pull/244) on 2026-12-19 |
 
+Related: [0112 Finding the last append to a quiet series](../0112-ordered-appends/README.md#which-step-is-missing)
+
 Previous: [0108 Five-minute water monitoring](../0108-five-minute-water-monitoring/README.md) · [Planning history](../README.md#revisiting-selfmon) · Next: [0110 Semantic instrumentation and agent-assisted observability](../0110-semantic-instrumentation/README.md)

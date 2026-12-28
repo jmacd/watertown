@@ -645,12 +645,10 @@ Event volume alone does not establish unnecessary work.
 
 ### Diagnostic coverage
 
-**2026-12-28 UTC, development branch.** [Steward's transaction records](https://github.com/jmacd/watertown/pull/265)
-answered [who ingested the file](https://github.com/jmacd/watertown/issues/258)
-in tests 030-032. In [the follow-up run](https://github.com/jmacd/watertown/actions/runs/52240705377),
-`mknod` triggered a child write before either manual `pond run`. Both
-manual attempts saw unchanged input. The fixtures still need independent
-assertions about persisted data.
+**2026-12-28 UTC, development branch.** The [follow-up run](https://github.com/jmacd/watertown/actions/runs/52240705377)
+and [main-branch recording](#which-command-did-the-work) agree on which
+command ingested the file in tests 030-032. The fixtures still need
+independent assertions about persisted data.
 
 **One recording policy, 2026-12-28 UTC.** [Automatic and grouped capture](https://github.com/jmacd/watertown/commit/ea8523c546a5eda9a3434b1c59fd7187cda1ea05)
 now retain the same evidence. This supersedes the restricted service
@@ -738,10 +736,33 @@ to check the following questions.
   an object already present from one newly created. A blob stream opening
   establishes neither the bytes consumed nor the physical network cost.
 
+### Which command did the work?
+
+**2026-12-28 UTC.** [jmacd/watertown#265](https://github.com/jmacd/watertown/pull/265)
+moved transaction recording into Steward. The [main-branch capture](https://github.com/jmacd/watertown/actions/runs/52329061421/artifacts/18068067414)
+at `8780ae50`, attempt 1, answers the open question in
+[jmacd/watertown#258](https://github.com/jmacd/watertown/issues/258).
+In 030, 031 and 032, `mknod` committed Delta version 4. Its automatic
+`logfile-ingest` child committed version 5 before either manual run.
+Both manual runs reported zero pending records and `unchanged`.
+
+In 030, execution `e9c3bab972704d8ab31cfda27da0ce9c`, follow the child
+begin at thread/record `46/709` back to `46/54` through
+`watertown.transaction.parent`. Its commit at `46/1063` points to
+`46/709`. Match the parent and execution sequence 1 to the successful
+factory result at `46/1114`. The manual attempts both proposed sequence
+6, so sequence alone cannot identify the attempt.
+
+The corresponding [Sprintr query guide](https://github.com/jmacd/sprintr/blob/9302292c/.github/skills/sprintr-debug/queries.md)
+explains how to join these records. Check coverage before comparing
+work: [case 065](../0112-ordered-appends/README.md#measuring-delta-reads)
+also runs `pre-commit-fixture`, which does not start the `pond` CLI
+recorder. Its own counters cover the hook and Delta probe.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
 |---|---|---|
 | [semantic-instrumentation-plan.md](semantic-instrumentation-plan.md) | 2026-12-20 · [`fa63ea8f`](https://github.com/jmacd/watertown/commit/fa63ea8f18d6a94c5cef1a320c2744dd8370f430) | [jmacd/watertown#245](https://github.com/jmacd/watertown/pull/245) on 2026-12-22 |
 
-Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation)
+Previous: [0109 Incremental pack maintenance](../0109-selfmon-incremental-packing/README.md) · [Planning history](../README.md#semantic-instrumentation) · Next: [0111 Steward pre-commit hooks](../0111-pre-commit-hooks/README.md)

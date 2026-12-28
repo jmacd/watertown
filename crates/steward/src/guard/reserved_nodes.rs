@@ -5,6 +5,7 @@
 //! Stamp the reserved manifest index and commit log in the data transaction they describe.
 
 use super::{ExpectedContentRoots, PreparedCommit};
+use crate::content_tree::LogUpdate;
 use crate::{PondTxnMetadata, StewardError};
 use std::path::Path;
 use tlogfs::transaction_guard::TransactionGuard;
@@ -41,6 +42,7 @@ pub(super) async fn write_reserved_nodes(
     pond_path: &Path,
     pond_id: uuid::Uuid,
     txn_meta: &PondTxnMetadata,
+    snapshot: &super::series_identity::ParentSnapshot,
 ) -> Result<PreparedCommit, StewardError> {
     use tokio::io::AsyncWriteExt;
 
@@ -50,24 +52,17 @@ pub(super) async fn write_reserved_nodes(
 
     let root = data_tx.root().await?;
     let local_store = crate::local_content::LocalContentStore::new(pond_path);
-    let parent_commit_hash = crate::content_tree::log_tip_commit_hash(
-        committed_table.clone(),
-        data_tx.persistence().store_path(),
-        &pond_id_str,
-    )
-    .await?;
+    let parent = snapshot
+        .roots(&data_tx.state()?, pond_path, &pond_id_str)
+        .await?;
+    let parent_commit_hash = parent.map(|(tip, _)| tip);
 
     // The fixed local cursor is the normal baseline. Recover it from one
     // bounded latest-index query after a crash/cache loss, validating it
     // against the authoritative parent commit before use.
-    let prior_manifest_bytes = match parent_commit_hash {
+    let prior_manifest_bytes = match parent {
         None => None,
-        Some(parent_hash) => {
-            let parent_bytes = local_store.read(parent_hash)?;
-            let parent = sync_store::content::Commit::decode(&parent_bytes).map_err(|error| {
-                StewardError::Content(format!("decode local parent commit {parent_hash}: {error}"))
-            })?;
-            let expected_root = parent.manifest_root;
+        Some((parent_hash, expected_root)) => {
             let cursor = local_store
                 .read_manifest_root_cursor(&pond_id_str)?
                 .filter(|bytes| {
@@ -171,7 +166,7 @@ pub(super) async fn write_reserved_nodes(
     let commit_hash = sync_store::content::ObjectHash::from_hex(&spine.commit_hash)
         .map_err(StewardError::Content)?;
     let _ = local_store.put(commit_hash, &commit_object)?;
-    let mut log_writer = if root.exists(LOG_NODE_NAME).await {
+    let mut log_writer = if root.entry(LOG_NODE_NAME).await?.is_some() {
         root.async_writer_path_with_type(LOG_NODE_NAME, tinyfs::EntryType::FilePhysicalSeries)
             .await?
     } else {
@@ -182,8 +177,24 @@ pub(super) async fn write_reserved_nodes(
     log_writer.write_all(&commit_object).await?;
     log_writer.shutdown().await?;
 
+    let log_update = if let (Some(previous_delta), Some(parent)) =
+        (committed_table.version(), parent_commit_hash)
+        && data_tx
+            .state()?
+            .is_single_log_append(&spine.commit_hash)
+            .await?
+    {
+        LogUpdate::Append {
+            previous_delta,
+            parent,
+            bytes: commit_object,
+        }
+    } else {
+        LogUpdate::Reconcile
+    };
     Ok(PreparedCommit {
         spine,
+        log_update,
         index_bytes: inputs.index_bytes,
         content_roots: ExpectedContentRoots {
             root_tree_hash: inputs.root_tree_hash.to_hex(),

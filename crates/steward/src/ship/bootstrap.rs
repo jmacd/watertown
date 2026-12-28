@@ -117,11 +117,10 @@ impl Ship {
         let control_path = get_control_path(pond_path);
         std::fs::create_dir_all(&data_path)?;
         std::fs::create_dir_all(&control_path)?;
-        let data_id = OpLogPersistence::peek_pond_id(&data_path).await?;
         let mut control = ControlTable::open(&control_path).await?;
         let cached_id = control.pond_metadata().pond_id.to_string();
-        // A restoration scaffold has a control identity before it has data rows.
-        let pond_id = data_id.unwrap_or_else(|| cached_id.clone());
+        let data = OpLogPersistence::open_with_cached_id(&data_path, cached_id.clone()).await?;
+        let pond_id = data.pond_id();
         if pond_id != cached_id {
             log::warn!(
                 "Pond identity disagreement: using data pond_id={pond_id} to repair control pond_id={cached_id}"
@@ -136,7 +135,6 @@ impl Ship {
             };
             control.set_pond_metadata(&healed).await?;
         }
-        let data = OpLogPersistence::open(&data_path, pond_id).await?;
         Ok(Self::from_stores(pond_path, control, data))
     }
 
