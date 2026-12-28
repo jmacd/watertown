@@ -4,7 +4,7 @@
 
 //! Resolve local identity and recover independent transaction sequences.
 
-use super::{PondTxnMetadata, TLogFSError};
+use super::{MAX_HINT_FILES, PondTxnMetadata, TLogFSError};
 use arrow::array::StringArray;
 use deltalake::{DeltaTable, kernel::Action};
 use futures::TryStreamExt;
@@ -130,10 +130,44 @@ impl Startup {
         *seq = (*seq).max(meta.txn_seq);
     }
 
+    /// One active file owned by the first local writer proves both identity
+    /// rules agree: it is either the sole partition owner or the local origin
+    /// of a mixed table. The control cache alone cannot supply this evidence.
+    pub(super) fn confirmed_owner(
+        &self,
+        table: &DeltaTable,
+    ) -> Result<Option<(&str, usize)>, TLogFSError> {
+        let Some(local) = self.first_local.as_deref() else {
+            return Ok(None);
+        };
+        let snapshot = table.snapshot()?;
+        if !snapshot
+            .schema()
+            .field("pond_id")
+            .is_some_and(|field| field.data_type() == &deltalake::kernel::DataType::STRING)
+        {
+            return Ok(None);
+        }
+        let files = snapshot.snapshot().try_log_data()?;
+        for (index, file) in files.iter().take(MAX_HINT_FILES).enumerate() {
+            let values = file.partition_values_map();
+            if values.get("pond_id").and_then(Option::as_deref) == Some(local) {
+                return Ok(Some((local, index + 1)));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn pond_id(
         table: &DeltaTable,
         startup: Option<&Self>,
     ) -> Result<Option<String>, TLogFSError> {
+        if let Some(known) = startup
+            && let Some((local, examined)) = known.confirmed_owner(table)?
+        {
+            log::debug!("Confirmed local pond {local} after {examined} active Delta files");
+            return Ok(Some(local.to_owned()));
+        }
         let batch = table.snapshot()?.add_actions_table(true)?;
         if batch.num_rows() == 0 {
             return Ok(None);

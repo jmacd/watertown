@@ -48,6 +48,9 @@ use tinyfs::{
 use tokio::sync::Mutex;
 use url::Url;
 
+/// Maximum number of cached Delta Add actions sampled before an exact lookup.
+const MAX_HINT_FILES: usize = 64;
+
 pub struct OpLogPersistence {
     pub(crate) path: PathBuf,
     pub(crate) table: DeltaTable,

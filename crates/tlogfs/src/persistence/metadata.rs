@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{CommittedMaxima, InnerState, State, error_utils};
+use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -42,7 +42,6 @@ fn visit_node_files(
 ) -> Result<(), TLogFSError> {
     // Inspect only cached Add actions. Their order can affect pruning, never
     // the answer. Limit metadata work even for absent or rarely updated nodes.
-    const MAX_HINT_FILES: usize = 64;
     let files = table.snapshot()?.snapshot().try_log_data()?;
     for file in files.iter().take(MAX_HINT_FILES) {
         let values = file.partition_values_map();

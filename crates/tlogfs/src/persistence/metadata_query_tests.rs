@@ -181,6 +181,7 @@ async fn startup_reads_only_the_pinned_tip_until_maintenance_adds_a_suffix()
     append_metadata(&mut table, future.to_delta_metadata()).await?;
     for (snapshot, meter, expected_gets) in [(&pinned, reads, 1), (&maintained, suffix_reads, 2)] {
         let state = Startup::read(snapshot).await?;
+        assert_eq!(state.confirmed_owner(snapshot)?, Some((owner.as_str(), 1)));
         let (local, seqs, _) = state
             .resolve(snapshot, Identity::Cached(uuid7::uuid7().to_string()))
             .await?;
@@ -190,6 +191,51 @@ async fn startup_reads_only_the_pinned_tip_until_maintenance_adds_a_suffix()
         assert_eq!(work.object_gets, expected_gets, "{work:?}");
         assert_eq!(work.list_calls, 0, "{work:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_confirms_local_origin_only_with_an_active_partition()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pond");
+    let local = uuid7::uuid7();
+    let foreign = uuid7::uuid7();
+    let mut persistence = OpLogPersistence::create_empty(&path, local.to_string()).await?;
+    let empty = OpLogPersistence::open_with_cached_id(&path, local.to_string()).await?;
+    assert_eq!(empty.pond_id(), local.to_string());
+    assert_eq!(OpLogPersistence::peek_pond_id(&path).await?, None);
+
+    // The commit belongs to the local writer, but the only active partition
+    // belongs to another pond. Neither the writer nor the cache can win here.
+    let id = FileID::new_in_partition(
+        FileID::root_for(local).part_id(),
+        EntryType::FilePhysicalVersion,
+        local,
+    );
+    commit_rows(&mut persistence, vec![row(id.with_pond_id(foreign), 1)]).await;
+    let table = persistence.table();
+    let startup = Startup::read(table).await?;
+    assert_eq!(startup.confirmed_owner(table)?, None);
+    let sole = OpLogPersistence::open_with_cached_id(&path, local.to_string()).await?;
+    assert_eq!(sole.pond_id(), foreign.to_string());
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(foreign.to_string())
+    );
+
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let table = persistence.table();
+    let startup = Startup::read(table).await?;
+    let (owner, examined) = startup.confirmed_owner(table)?.expect("active local file");
+    assert_eq!(owner, local.to_string());
+    assert!((1..=2).contains(&examined));
+    let mixed = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
+    assert_eq!(mixed.pond_id(), local.to_string());
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(local.to_string())
+    );
     Ok(())
 }
 
