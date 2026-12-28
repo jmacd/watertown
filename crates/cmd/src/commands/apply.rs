@@ -1489,12 +1489,18 @@ mod tests {
         let setup = TestSetup::new().await?;
 
         let path = setup.write_resource("bad.yaml",
-            "version: v1\nkind: mknod\nmetadata:\n  path: /data/bad\nspec:\n  factory: nonexistent-factory\n  foo: bar\n",
+            "version: v1\nkind: mknod\nmetadata:\n  path: /data/bad\nspec:\n  factory: nonexistent-factory\n  config: {}\n",
         );
 
         let result =
             apply_command(&setup.ship_context, &[path.to_string_lossy().to_string()]).await;
-        assert!(result.is_err());
+        let error = result.expect_err("unknown factory must fail validation");
+        assert!(
+            error
+                .to_string()
+                .contains("Unknown factory: nonexistent-factory"),
+            "{error}"
+        );
         assert!(!setup.node_exists("/data/bad").await);
         Ok(())
     }
