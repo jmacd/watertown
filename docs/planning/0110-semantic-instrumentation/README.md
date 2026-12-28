@@ -4,9 +4,10 @@
 
 **Next: verify the installed builds on Watershop.** The first producer
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
-Installing the image alone leaves capture off. [Runtime recording](#runtime-recording),
-[fluent scopes](#fluent-scopes), the [recorded `pond run` lifecycle](#following-a-pond-run)
-and [testsuite recordings](#testsuite-recordings) are development changes.
+Installing the image alone leaves capture off. [Testsuite recordings](#testsuite-recordings)
+and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
+now support investigations from closed recordings. [Command outcomes, factory
+causes and rollup decisions](#diagnostic-coverage) await comparison in CI.
 
 ## Progress and next steps
 
@@ -638,6 +639,39 @@ events joined to their statement definitions. In 001, `pond init` recorded
 24 events and the first `pond list /` recorded 449. Of those 449 events,
 152 reported DataFusion metrics and 48 started operator partitions.
 Event volume alone does not establish unnecessary work.
+
+### Diagnostic coverage
+
+**2026-12-28 UTC, development branch.** [Steward's transaction records](https://github.com/jmacd/watertown/pull/265)
+answered [who ingested the file](https://github.com/jmacd/watertown/issues/258)
+in tests 030-032. In [the follow-up run](https://github.com/jmacd/watertown/actions/runs/52240705377),
+`mknod` triggered a child write before either manual `pond run`. Both
+manual attempts saw unchanged input. The fixtures still need independent
+assertions about persisted data.
+
+Use the next [suite recordings](../../../testsuite/README.md#inspect-sprintr-recordings)
+to check three questions. These revisions add observations; readback of
+the new CI captures is pending.
+
+- **What did the command return?** [Root completion](https://github.com/jmacd/watertown/commit/ebb4fa070ba0256475d1f802590fafb63831a72f)
+  records `span.outcome`. Compare `ok` and `err` with the manifest's
+  `success` and `error`, including help, version, usage and dispatch
+  failures. In detailed recordings, follow `span.outcome.error` to
+  `watertown.command.usage_error` for a rejected invocation. Service
+  recordings keep only the status.
+- **Why did the factory fail?** [Structured causes](https://github.com/jmacd/watertown/commit/7ed046f5ede83063f6991bfdf0ff5a30981943f3)
+  distinguish a missing or unusable timestamp (056), a changed prefix
+  (634) and an empty required export (049). Follow `watertown.run.outcome.error`
+  through `exception.cause`. Check the field and absolute byte offset
+  against the fixture and confirm that the optional export still succeeds.
+  Other failures, including strict documentation checks, can still end in
+  an opaque Rust error.
+- **Which level did the work?** [Per-level decisions](https://github.com/jmacd/watertown/commit/11672c46713aa182fd8e75dcd9d032c621381cfd)
+  identify the input, resolution and reason. In 732, compare the first
+  and repeated hourly reads at 60, 600 and 3,600 seconds. Follow each
+  `watertown.rollup.decision` to its operation and check which level
+  recomputed the hot window. Reuse at 60 seconds alone cannot settle that
+  question.
 
 ## Original documents
 
