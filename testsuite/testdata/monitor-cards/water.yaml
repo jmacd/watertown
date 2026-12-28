@@ -1,0 +1,69 @@
+pond: water
+title: Water
+output_dir: /tmp/water
+checks:
+  - id: pressure
+    label: System pressure
+    description: Five-minute mean
+    href: /pressure
+    type: average-range
+    source: table:///pressure.parquet
+    value_column: pressure
+    unit: psi
+    window: 5m
+    lower_bound: 0.5
+    upper_bound: 2.2
+  - id: well
+    label: Well depth
+    description: Well recovers within three hours
+    href: /well
+    type: stale-or-all-below
+    source: series:///sensors.series
+    value_column: depth
+    unit: m
+    window: 3h
+    stale_window: 24h
+    threshold: 40
+  - id: tank
+    label: Tank level
+    description: Tank remains full
+    href: /tank
+    type: any-observed-below
+    source: series:///sensors.series
+    value_column: tank
+    unit: m
+    window: 3h
+    threshold: 3
+  - id: chlorine
+    label: Chlorine
+    description: Feed while pumping
+    href: /chlorine
+    type: rate-while
+    measurement: { source: "series:///sensors.series", column: chlorine, accumulation: positive-deltas }
+    condition:
+      source: series:///sensors.series
+      predicate: { column: phase, operator: eq, value: pumping }
+    alignment: { method: previous, tolerance: 2m }
+    window: 24h
+    minimum_active_time: 30m
+    alarm: { operator: lt, value: 2.5, unit: units/hour }
+  - id: leak
+    label: Leak score
+    description: Overnight score
+    href: /leak
+    type: graded-score
+    source: series:///sensors.series
+    value_column: score
+    window: 3d
+    good_max: 0.25
+    watch_max: 0.5
+    concern_max: 0.75
+  - id: ph
+    label: pH
+    description: Recent readings above the minimum
+    href: /ph
+    type: stale-or-below
+    source: series:///sensors.series
+    value_column: ph
+    window: 3h
+    threshold: 6.5

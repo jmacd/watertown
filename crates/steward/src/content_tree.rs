@@ -41,7 +41,7 @@ mod incremental;
 mod series;
 
 pub(crate) use commit_log::{
-    build_commit_spine, index_root_pointer_bytes, log_tip_commit_hash, materialize_tlog,
+    LogUpdate, build_commit_spine, index_root_pointer_bytes, log_tip_commit_hash, materialize_tlog,
     read_log_leaves, read_log_spines,
 };
 use datafusion::execution::context::SessionContext;

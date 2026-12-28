@@ -18,6 +18,10 @@ description.workspace = true
 [lib]
 doctest = false
 
+[[example]]
+name = "pre-commit-fixture"
+path = "tests/read_after_write/driver.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 arrow = { workspace = true }
@@ -60,7 +64,9 @@ arrow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 env_logger = { workspace = true }
+linkme = { workspace = true }
 query-foundation = { workspace = true }
+sitegen = { workspace = true }
 
 [lints]
 workspace = true

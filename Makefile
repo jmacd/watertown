@@ -177,4 +177,4 @@ site-cross: release sites
 clean:
 	cargo clean
 	rm -rf crates/sitegen/vendor/dist crates/sitegen/vendor/.work
-	rm -f testsuite/pond testsuite/watertown-emergency
+	rm -f testsuite/pond testsuite/pre-commit-fixture testsuite/watertown-emergency

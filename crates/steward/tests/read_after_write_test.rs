@@ -11,6 +11,9 @@ use steward::Ship;
 use tinyfs::arrow::ParquetExt;
 use tlogfs::PondUserMetadata;
 
+#[path = "read_after_write/pre_commit.rs"]
+mod pre_commit;
+
 fn meta(label: &str) -> PondUserMetadata {
     PondUserMetadata::new(vec!["test".into(), label.into()])
 }
@@ -43,6 +46,205 @@ fn monitor_state(max_value: f64) -> RecordBatch {
         ],
     )
     .expect("monitor-state batch")
+}
+
+#[tokio::test]
+async fn series_identity_tracks_only_committed_contents_of_this_node() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "identity").await?;
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    _ = root
+        .write_series_from_batch("/input.series", &observations(), None)
+        .await?;
+    let id = root.get_node_path("/input.series").await?.id();
+    let context = tx.provider_context()?;
+    assert_eq!(context.table_series_identity(id).await?, None);
+    _ = tx.commit().await?;
+    assert!(context.table_series_identity(id).await.is_err());
+
+    let tx = ship.begin_write(&meta("sibling")).await?;
+    let context = tx.provider_context()?;
+    let original = context.table_series_identity(id).await?.expect("committed");
+    tx.root()
+        .await?
+        .write_file_path_from_slice("/other", b"new")
+        .await?;
+    assert_eq!(
+        context.table_series_identity(id).await?.as_ref(),
+        Some(&original)
+    );
+    _ = tx.commit().await?;
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_write(&meta("append")).await?;
+    let context = tx.provider_context()?;
+    assert_eq!(
+        context.table_series_identity(id).await?.as_ref(),
+        Some(&original)
+    );
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch("/input.series", &observations(), None)
+        .await?;
+    assert_eq!(context.table_series_identity(id).await?, None);
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta("verify")).await?;
+    let appended = tx
+        .provider_context()?
+        .table_series_identity(id)
+        .await?
+        .expect("appended");
+    assert_ne!(appended, original, "identical payload still adds a leaf");
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_summary_reuses_only_the_same_committed_input_and_recipe() -> anyhow::Result<()> {
+    use provider::version_cache::table_summary;
+
+    let temp = tempfile::tempdir()?;
+    let mut ship = Ship::create_pond(temp.path().join("pond"), "summary").await?;
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    let path = "/input.series";
+    _ = root
+        .write_series_from_batch(path, &observations(), None)
+        .await?;
+    let id = root.get_node_path(path).await?.id();
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_write(&meta("summarize")).await?;
+    let context = tx.provider_context()?;
+    let root = tx.root().await?;
+    let count = async || {
+        use tinyfs::ResultExt;
+        let provider = provider::create_table_provider(id, &context, Default::default())
+            .await
+            .map_other()?;
+        context
+            .datafusion_session
+            .read_table(provider)
+            .map_other()?
+            .count()
+            .await
+            .map_other()
+    };
+    assert_eq!(table_summary(&context, id, "count", &1, count).await?, 3);
+    _ = root
+        .write_series_from_batch(path, &observations(), None)
+        .await?;
+    assert_eq!(table_summary(&context, id, "count", &1, count).await?, 6);
+    _ = tx.abort("discard pending append").await;
+
+    let tx = ship.begin_read(&meta("verify")).await?;
+    let context = tx.provider_context()?;
+    // A warm fold must work without the session table used for version
+    // listings and payload reads. Steward resolves the tip on its pinned snapshot.
+    let delta = context
+        .datafusion_session
+        .deregister_table("delta_table")?
+        .expect("Delta table");
+    let hit: usize = table_summary(&context, id, "count", &1, async || {
+        panic!("a pending append replaced the committed summary")
+    })
+    .await?;
+    assert_eq!(hit, 3);
+    _ = context
+        .datafusion_session
+        .register_table("delta_table", delta)?;
+    let changed = table_summary(&context, id, "count", &2, async || Ok(6_usize)).await?;
+    assert_eq!(changed, 6);
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn summary_resumes_across_reopen_and_replays_schema_changes() -> anyhow::Result<()> {
+    use provider::version_cache::{Fold, incremental_table_summary};
+    use tinyfs::ResultExt;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "suffix").await?;
+    let file = "/samples.series";
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    _ = root
+        .write_series_from_batch(file, &observations(), None)
+        .await?;
+    let id = root.get_node_path(file).await?.id();
+    _ = tx.commit().await?;
+
+    let count = |prior: Option<usize>, frame: datafusion::prelude::DataFrame| async move {
+        Ok(Fold::Complete(
+            prior.unwrap_or_default() + frame.count().await.map_other()?,
+        ))
+    };
+    let tx = ship.begin_read(&meta("checkpoint")).await?;
+    let context = tx.provider_context()?;
+    let original = context.table_series_identity(id).await?.expect("committed");
+    let (rows, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!((rows, work.versions, work.resumed), (3, 1, false));
+    _ = tx.commit().await?;
+    for start in [1, 0] {
+        let tx = ship.begin_write(&meta("late")).await?;
+        _ = tx
+            .root()
+            .await?
+            .write_series_from_batch(file, &observations().slice(start, 1), None)
+            .await?;
+        _ = tx.commit().await?;
+    }
+    drop(ship);
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_read(&meta("resume")).await?;
+    let context = tx.provider_context()?;
+    let current = context.table_series_identity(id).await?.expect("appended");
+    assert!(
+        context
+            .verified_table_suffix(id, &original, 2, &current)
+            .await?
+            .is_none(),
+        "skipping a leaf must fail prefix verification"
+    );
+    let (rows, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!((rows, work.versions, work.resumed), (5, 2, true));
+    register_pending_table(&tx.root().await?, &context, file, "all_samples").await;
+    assert_eq!(query_count(&context, "all_samples").await, 5);
+    let (_, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!(work.versions, 0);
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_write(&meta("evolve")).await?;
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(file, &monitor_state(20.0), None)
+        .await?;
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta("replay")).await?;
+    let (rows, work) = incremental_table_summary(
+        &tx.provider_context()?,
+        id,
+        "rows",
+        &1,
+        |prior: Option<usize>, frame| async move {
+            assert!(prior.is_none());
+            assert!(frame.schema().field_with_unqualified_name("value").is_ok());
+            assert!(frame.schema().field_with_unqualified_name("firing").is_ok());
+            Ok(Fold::Complete(frame.count().await.map_other()?))
+        },
+    )
+    .await?;
+    assert_eq!(rows, 6);
+    assert!(!work.resumed);
+    _ = tx.commit().await?;
+    Ok(())
 }
 
 async fn register_pending_table(

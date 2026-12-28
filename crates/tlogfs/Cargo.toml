@@ -61,6 +61,7 @@ utilities = { workspace = true }
 uuid7 = { workspace = true }
 
 [dev-dependencies]
+query-foundation = { workspace = true }
 tempfile = { workspace = true }
 utilities = { workspace = true }
 

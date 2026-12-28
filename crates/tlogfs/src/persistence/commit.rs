@@ -5,11 +5,12 @@
 //! Publish pending records and external Parquet files in one Delta commit,
 //! then install the snapshot and version returned by that commit.
 
-use super::{InnerState, OpLogPersistence, State};
+use super::{InnerState, OpLogPersistence, State, startup::SINGLE_POND_BASE};
 use crate::error::TLogFSError;
 use crate::schema::{DirectoryEntry, ForArrow, OplogEntry};
 use crate::txn_metadata::PondTxnMetadata;
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
+use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use deltalake::DeltaTable;
 use log::{debug, info};
@@ -32,23 +33,46 @@ pub struct ExternalAddAction {
     pub part_id: String,
 }
 
+fn node_stats(node: &str, batch: &RecordBatch) -> String {
+    let mut stats = serde_json::json!({
+        "numRecords": batch.num_rows(),
+        "minValues": { "node_id": node },
+        "maxValues": { "node_id": node },
+        "nullCount": { "node_id": 0 }
+    });
+    for name in ["version", "size", "collapsed_from", "collapsed_through"] {
+        let column = batch
+            .column_by_name(name)
+            .expect("oplog column")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 oplog column");
+        stats["nullCount"][name] = column.null_count().into();
+        if let Some(min) = arrow::compute::min(column) {
+            stats["minValues"][name] = min.into();
+            stats["maxValues"][name] = arrow::compute::max(column).expect("non-null value").into();
+        }
+    }
+    stats.to_string()
+}
+
 impl OpLogPersistence {
     /// Commit a transaction with metadata and return the committed version
     pub(crate) async fn commit(
         &mut self,
         mut metadata: PondTxnMetadata,
     ) -> Result<Option<i64>, TLogFSError> {
-        // Stamp pond_id into commit metadata
-        let pond_id = self.pond_id.clone();
-        metadata.pond_id = pond_id.clone();
-
+        metadata.pond_id.clone_from(&self.pond_id);
         let new_seq = metadata.txn_seq;
+        let base = self
+            .single_pond_base
+            .filter(|_| metadata.is_local_origin() && new_seq > self.local_seq());
         self.fs = None;
         let res = self
             .state
             .take()
             .ok_or(TLogFSError::Missing)?
-            .commit_impl(metadata, self.table.clone(), pond_id)
+            .commit_impl(metadata, self.table.clone(), base)
             .await?;
 
         let version = match res {
@@ -59,6 +83,9 @@ impl OpLogPersistence {
                 // guarantees subsequent reads see exactly the state we
                 // just wrote, not some racing peer's view.
                 let version = finalized.version;
+                self.single_pond_base = base
+                    .and_then(|base| base.checked_add(1))
+                    .filter(|next| *next == version);
                 self.table.state = Some(finalized.snapshot);
                 debug!(
                     "[SYNC] Installed post-commit snapshot, version: {}",
@@ -93,7 +120,7 @@ impl State {
         &mut self,
         metadata: PondTxnMetadata,
         table: DeltaTable,
-        pond_id: String,
+        single_pond_base: Option<u64>,
     ) -> Result<Option<deltalake::kernel::transaction::FinalizedCommit>, TLogFSError> {
         // begin_commit has closed reads. Do this before awaiting storage I/O
         // so cancellation also releases transaction-owned handles.
@@ -101,7 +128,7 @@ impl State {
         self.inner
             .lock()
             .await
-            .commit_impl(metadata, table, pond_id)
+            .commit_impl(metadata, table, single_pond_base)
             .await
     }
 }
@@ -112,7 +139,7 @@ impl InnerState {
         &mut self,
         metadata: PondTxnMetadata,
         table: DeltaTable,
-        pond_id: String,
+        single_pond_base: Option<u64>,
     ) -> Result<Option<deltalake::kernel::transaction::FinalizedCommit>, TLogFSError> {
         // Check if transaction is poisoned (failed write)
         if let Some(reason) = &self.poisoned {
@@ -140,7 +167,7 @@ impl InnerState {
         if has_records {
             for record in &mut records {
                 if record.pond_id.is_empty() {
-                    record.pond_id = pond_id.clone();
+                    record.pond_id.clone_from(&metadata.pond_id);
                 }
             }
         }
@@ -155,7 +182,7 @@ impl InnerState {
         // Build all Add actions for a single Delta commit
         use deltalake::kernel::Action;
         use deltalake::kernel::models::Add;
-        use deltalake::kernel::transaction::CommitBuilder;
+        use deltalake::kernel::transaction::{CommitBuilder, CommitProperties};
         use deltalake::protocol::SaveMode;
 
         let mut all_actions: Vec<Action> = Vec::new();
@@ -221,20 +248,7 @@ impl InnerState {
                     .map(|(i, _)| i)
                     .collect();
                 let filtered = filtered.project(&indices)?;
-                let versions = filtered
-                    .column_by_name("version")
-                    .expect("version column")
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("version is Int64Array");
-                let minimum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .min()
-                    .expect("node group is non-empty");
-                let maximum_version = (0..versions.len())
-                    .map(|index| versions.value(index))
-                    .max()
-                    .expect("node group is non-empty");
+                let stats = node_stats(node, &filtered);
 
                 let mut parquet_buf = Vec::new();
                 let mut writer = parquet::arrow::ArrowWriter::try_new(
@@ -253,23 +267,6 @@ impl InnerState {
                     uuid7::uuid7()
                 );
                 let file_size = parquet_buf.len() as i64;
-                let stats = serde_json::json!({
-                    "numRecords": filtered.num_rows(),
-                    "minValues": {
-                        "node_id": node,
-                        "version": minimum_version
-                    },
-                    "maxValues": {
-                        "node_id": node,
-                        "version": maximum_version
-                    },
-                    "nullCount": {
-                        "node_id": 0,
-                        "version": 0
-                    }
-                })
-                .to_string();
-
                 let obj_path = object_store::path::Path::from(file_name.as_str());
                 _ = store
                     .put(&obj_path, parquet_buf.into())
@@ -326,18 +323,23 @@ impl InnerState {
             predicate: None,
         };
 
-        let snapshot_ref: Option<&dyn deltalake::kernel::transaction::TableReference> = table
-            .snapshot()
-            .ok()
-            .map(|s| s as &dyn deltalake::kernel::transaction::TableReference);
-
-        // Build commit metadata (pond_txn)
-        let commit_metadata = metadata.to_delta_metadata();
-
-        let finalized = CommitBuilder::default()
+        let mut info = metadata.to_delta_metadata();
+        if let Some(base) = single_pond_base {
+            _ = info.insert(SINGLE_POND_BASE.into(), base.into());
+        }
+        // Delta otherwise attempts expired-log cleanup even with no checkpoint
+        // hook. Steward owns checkpoint publication and explicit retention.
+        let properties = CommitProperties::default()
+            .with_metadata(info)
+            .with_create_checkpoint(false)
+            .with_cleanup_expired_logs(Some(false));
+        let finalized = CommitBuilder::from(properties)
             .with_actions(all_actions)
-            .with_app_metadata(commit_metadata)
-            .build(snapshot_ref, table.log_store().clone(), operation)
+            .build(
+                Some(table.snapshot()?),
+                table.log_store().clone(),
+                operation,
+            )
             .await?;
 
         debug!(

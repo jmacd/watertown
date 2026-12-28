@@ -1,0 +1,12 @@
+pond: septic
+title: Septic
+output_dir: /tmp/septic
+checks:
+  - id: septic
+    label: Septic station
+    description: Pump telemetry is recent
+    href: /septic
+    type: stale-after
+    source: series:///sensors.series
+    value_column: pump
+    window: 24h

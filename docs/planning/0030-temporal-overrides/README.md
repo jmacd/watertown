@@ -11,7 +11,7 @@
 | [temporal-overlap-detection.md](temporal-overlap-detection.md) | [2025-09-07 · `97b5312c`](https://github.com/jmacd/watertown/blob/97b5312c66371f8a65149ea6ee57d39d571bce0d/crates/docs/temporal-overlap-detection.md) | [jmacd/watertown#11][pr11] on 2025-09-15 |
 | [temporal-filter-debug.md](temporal-filter-debug.md) | [2025-09-12 · `8e45301c`](https://github.com/jmacd/watertown/blob/8e45301c7276edd80d9e923cbad857b5b5c2c889/crates/docs/temporal-filter-debug.md) | [jmacd/watertown#11][pr11] on 2025-09-15 |
 
-Related: [0032 Partition-aware metadata lookup](../0032-partition-pruning/README.md)
+Related: [0032 Partition-aware metadata lookup](../0032-partition-pruning/README.md) · [0112 Series metadata and deployment windows](../0112-ordered-appends/metadata-and-deployment-windows.md)
 
 Previous: [0029 File and table duality](../0029-file-table-duality/README.md) · [Planning history](../README.md#queries-and-transactions) · Next: [0031 September development and debugging notes](../0031-development-notes-sep-2025/README.md)
 

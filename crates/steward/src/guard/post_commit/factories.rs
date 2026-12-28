@@ -552,7 +552,7 @@ impl PostCommit<'_> {
         trace: Trace,
     ) -> Result<(), StewardError> {
         // A child write stamps the same reserved nodes as the primary write.
-        let factory_spine = {
+        let prepared_commit = {
             let counts = factory_tx
                 .state()
                 .inspect_err(|_| trace.stopped("dropped", "prepare"))?
@@ -566,10 +566,10 @@ impl PostCommit<'_> {
                         self.pond_path,
                         self.control_table.pond_id_uuid(),
                         metadata,
+                        &Default::default(),
                     )
                     .await
-                    .inspect_err(|_| trace.stopped("dropped", "prepare"))?
-                    .spine,
+                    .inspect_err(|_| trace.stopped("dropped", "prepare"))?,
                 )
             } else {
                 None
@@ -594,7 +594,9 @@ impl PostCommit<'_> {
                 // The factory commit appended a commit-log leaf exactly when it
                 // wrote reserved nodes (content changed).  Record its spine into
                 // the disposable control-table cache and reconcile the tlog.
-                let has_leaf = factory_spine.is_some();
+                let (factory_spine, log_update) = prepared_commit
+                    .map(|prepared| (prepared.spine, prepared.log_update))
+                    .unzip();
 
                 // DataCommitted + Completed (factory txn) + PostPush* (parent)
                 // in a single batched control-table commit.
@@ -616,15 +618,13 @@ impl PostCommit<'_> {
                             e
                         ))
                     })?;
-                if has_leaf {
-                    let pond_id = self.control_table.pond_id_uuid();
-                    crate::content_tree::materialize_tlog(
-                        self.pond_path,
-                        persistence.table().clone(),
-                        pond_id,
-                    )
-                    .await;
-                }
+                super::publish_data_commit(
+                    self.pond_path,
+                    self.control_table.pond_id_uuid(),
+                    persistence.table(),
+                    log_update,
+                )
+                .await;
                 debug!(
                     "Post-commit factory transaction {} committed (seq={}, version={})",
                     metadata.user.txn_id, metadata.txn_seq, new_version

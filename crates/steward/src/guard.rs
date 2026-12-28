@@ -5,8 +5,10 @@
 //! Steward Transaction Guard - Wraps tlogfs transaction with audit logging
 
 mod post_commit;
+mod pre_commit;
 mod recording;
 mod reserved_nodes;
+mod series_identity;
 
 use crate::{
     PondTxnMetadata, StewardError,
@@ -27,6 +29,7 @@ struct ExpectedContentRoots {
 
 struct PreparedCommit {
     spine: CommitSpine,
+    log_update: crate::content_tree::LogUpdate,
     content_roots: ExpectedContentRoots,
     index_bytes: Vec<u8>,
 }
@@ -63,6 +66,8 @@ pub struct StewardTransactionGuard<'a> {
     /// Number of pending samples successfully added to this transaction.
     emitted_usage: usize,
     expected_content_roots: Option<ExpectedContentRoots>,
+    parent_snapshot: Arc<series_identity::ParentSnapshot>,
+    pre_commit_hooks: Vec<pre_commit::Hook>,
     /// When set, [`Self::commit`] skips factory execution and remote publication.
     ///
     /// A staged capsule import recreates namespace content that includes
@@ -102,6 +107,8 @@ impl<'a> StewardTransactionGuard<'a> {
             pending_usage,
             emitted_usage: 0,
             expected_content_roots: None,
+            parent_snapshot: Arc::default(),
+            pre_commit_hooks: Vec::new(),
             suppress_post_commit: false,
         }
     }
@@ -176,7 +183,15 @@ impl<'a> StewardTransactionGuard<'a> {
     /// exposing tlogfs internals (`State`) to callers that only need to
     /// create table providers or initialize factories.
     pub fn provider_context(&self) -> Result<tinyfs::ProviderContext, tlogfs::TLogFSError> {
-        Ok(self.state()?.as_provider_context())
+        let state = self.state()?;
+        Ok(state
+            .as_provider_context()
+            .with_table_series_identity(Arc::new(series_identity::Lookup {
+                state,
+                pond_id: self.control_table.pond_metadata().pond_id,
+                pond_path: self.pond_path.clone(),
+                parent: self.parent_snapshot.clone(),
+            })))
     }
 
     /// Look up the factory name associated with a filesystem node.
@@ -361,6 +376,7 @@ impl<'a> StewardTransactionGuard<'a> {
                         &self.pond_path,
                         self.control_table.pond_id_uuid(),
                         &self.txn_meta,
+                        &self.parent_snapshot,
                     )
                     .await?,
                 );
@@ -458,27 +474,16 @@ impl<'a> StewardTransactionGuard<'a> {
             self.txn_meta.user.txn_id, args_fmt
         );
 
-        // Calculate duration for recording
-        let duration_ms = self.start_time.elapsed().as_millis() as i64;
-
-        let quiescent = if let Some(data_tx) = self.data_tx.as_ref() {
-            data_tx
-                .state()?
-                .coherence_state()
-                .ensure_quiescent()
-                .map_err(tlogfs::TLogFSError::from)
-                .map_err(StewardError::DataInit)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = quiescent {
-            return Err(self.abort_at(error, "quiescence").await);
+        // Hooks can turn an idle tick into a real write. Finish them before
+        // checking for pending changes or computing the authoritative roots.
+        if let Err(error) = self.ensure_quiescent_and_run_hooks().await {
+            let stage = match &error {
+                StewardError::PreCommit(_) => "pre_commit",
+                _ => "quiescence",
+            };
+            return Err(self.abort_at(error, stage).await);
         }
-
-        // Step 1: Transaction metadata was already provided at begin().
-        // (Legacy per-import watermark callbacks were removed alongside
-        // the chunked-parquet remote factory in D4.5; cross-pond import
-        // is planned for D5 via row-level `pond_id` partitioning.)
+        let duration_ms = self.start_time.elapsed().as_millis() as i64;
 
         // Incremental content tree (Phase 2, Approach A): persist the pond's
         // node manifest into the reserved index node as part of this same
@@ -532,20 +537,10 @@ impl<'a> StewardTransactionGuard<'a> {
                 // same Delta transaction as the data, by `write_reserved_nodes`.
                 // The control-table copy recorded below is a disposable,
                 // rebuildable cache -- not the source of truth.
-                let (commit_spine, index_bytes) = prepared_commit
-                    .map_or((None, None), |prepared| {
-                        (Some(prepared.spine), Some(prepared.index_bytes))
-                    });
-
-                // The leaf appended to the transparency log is the commit
-                // object of this commit; a spine is present exactly when the
-                // reserved commit-log node got a new leaf this transaction.
-                let has_leaf = commit_spine.is_some();
-
-                if let Some(index_bytes) = index_bytes
+                if let Some(prepared) = &prepared_commit
                     && let Err(error) =
                         crate::local_content::LocalContentStore::new(&self.pond_path)
-                            .write_manifest_root_cursor(&pond_id.to_string(), &index_bytes)
+                            .write_manifest_root_cursor(&pond_id.to_string(), &prepared.index_bytes)
                 {
                     log::warn!(
                         "committed manifest-root cursor could not be refreshed; the next \
@@ -553,6 +548,9 @@ impl<'a> StewardTransactionGuard<'a> {
                     );
                 }
 
+                let (commit_spine, log_update) = prepared_commit
+                    .map(|prepared| (prepared.spine, prepared.log_update))
+                    .unzip();
                 self.control_table
                     .record_data_committed(
                         &self.txn_meta,
@@ -572,22 +570,13 @@ impl<'a> StewardTransactionGuard<'a> {
                 );
                 local_complete();
 
-                // Materialize/reconcile the transparency-log tiles for this
-                // commit (Decision D5/D9).  This is a best-effort publishing
-                // step after the authoritative Delta commit: a failure here is
-                // logged but never unwinds the commit, matching the post-commit
-                // factory/remote model below.  It reconciles the tile export
-                // against the pond-resident commit-log node, so a previously
-                // dropped append (crash, I/O error, unwritable `{POND}/tlog`)
-                // self-heals on the next commit.
-                if has_leaf {
-                    crate::content_tree::materialize_tlog(
-                        &self.pond_path,
-                        persistence.table().clone(),
-                        pond_id,
-                    )
-                    .await;
-                }
+                post_commit::publish_data_commit(
+                    &self.pond_path,
+                    pond_id,
+                    persistence.table(),
+                    log_update,
+                )
+                .await;
 
                 // Mark as committed
                 self.committed = true;

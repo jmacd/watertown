@@ -1,5 +1,10 @@
 # Pressure alerts: what can the recipient see?
 
+> **2026-12-26 UTC — revised direction.** [Local monitoring and SMS](five-minute-water-monitoring-plan.md#current-direction-local-monitoring-and-sms)
+> uses a replaceable status report for immediate response and the timeseries
+> for later investigation. The December 22 proposal below records the earlier
+> requirements for immutable reports, permanent links and a cloud evaluation trial.
+
 ## Handoff: resume after the Watertown monitoring PR merges
 
 **2026-12-22 UTC.** Stop this PR at the [status evidence and Sitegen

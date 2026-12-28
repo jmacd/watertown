@@ -244,6 +244,30 @@ impl Ship {
         self.start_write(&txn, WriteOrigin::Local).await
     }
 
+    /// Opt this producer write into the named local `/system/precommit/` factories.
+    /// Names are single directory entries. Configuration is captured before the
+    /// caller can write; commit runs the hooks in lexical order, even on idle ticks.
+    pub async fn begin_write_with_hooks(
+        &mut self,
+        meta: &PondUserMetadata,
+        names: &[&str],
+        evaluation_time: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StewardTransactionGuard<'_>, StewardError> {
+        if names.is_empty() {
+            return self.begin_write(meta).await;
+        }
+        if self.control_table.post_commit_dispatch_suppressed() {
+            return Err(StewardError::PreCommit(
+                "cannot enable hooks while pond dispatch is suppressed".into(),
+            ));
+        }
+        let mut tx = self.begin_write(meta).await?;
+        if let Err(error) = tx.prepare_hooks(names, evaluation_time).await {
+            return Err(tx.abort_preserving(error).await);
+        }
+        Ok(tx)
+    }
+
     /// Begin a write transaction whose commit will not trigger post-commit
     /// factory execution or remote auto-push (see
     /// [`StewardTransactionGuard::suppressing_post_commit`]).

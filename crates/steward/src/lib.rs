@@ -126,6 +126,9 @@ pub enum StewardError {
     #[error("Transaction aborted: {0}")]
     Aborted(String),
 
+    #[error("Pre-commit hook error: {0}")]
+    PreCommit(String),
+
     /// A rate limiter refused the action.  Distinct from [`Self::Aborted`] so
     /// callers can tell a governed throttle -- expected, transient, and safe to
     /// retry once the window slides -- from a genuine failure.
