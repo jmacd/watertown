@@ -203,6 +203,10 @@ Each pressure transition added a row, a version and a commit. Even the
 plain write slowed down. [0112](../0112-ordered-appends/README.md) separates
 these costs before choosing how to retrieve current state.
 
+**2026-12-28 UTC.** The [quiet-tick experiment](../0112-ordered-appends/README.md#reuse-on-a-quiet-tick)
+now distinguishes 24 prior transitions from the rows replayed on a
+warm read. The table above records the earlier full-replay baseline.
+
 These are debug-image measurements over synthetic Parquet inputs. The
 sensor files have one version each. Production OTLP decoding, derived
 queries, storage latency and the cost of longer histories need separate
@@ -211,7 +215,7 @@ measurements.
 ## Next steps
 
 1. Compare the first 24 hours of staging with the [hourly baseline](five-minute-water-monitoring-plan.md#1-measure-one-five-minute-writer-on-staging). Measure local evaluation, backup and delivery costs separately. Decide whether timely detection needs a replicated transaction every five minutes.
-2. Compare the current ledger with [one ordered series per check](../0112-ordered-appends/ordered-appends-plan.md#start-with-six-files) before changing how the monitor reads prior transitions.
+2. Compare the current ledger and its summary with [one ordered series per check](../0112-ordered-appends/ordered-appends-plan.md#start-with-six-files) before changing storage layout.
 3. [Replay late arrivals](five-minute-water-monitoring-plan.md#next-experiment) with a fixed clock. Distinguish time outside the pressure range from telemetry age. Agree on the pressure rule, initial state and delivery failure policy before enabling real messages.
 
 ## Original documents

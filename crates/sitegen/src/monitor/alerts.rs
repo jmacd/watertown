@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tinyfs::arrow::{ForArrow, ParquetExt};
-use tinyfs::{EntryType, Error, Result, ResultExt, WD};
+use tinyfs::{EntryType, Error, FileID, Result, ResultExt, WD};
 
 mod delivery;
 pub use delivery::AlertEmail;
@@ -25,6 +25,8 @@ pub struct AlertEvaluation {
     pub latest_transition: Option<i64>,
     #[serde(skip)]
     pub ledger_rows: usize,
+    #[serde(skip)]
+    pub ledger_rows_read: usize,
     #[serde(skip)]
     pub ledger_elapsed: Duration,
     #[serde(skip)]
@@ -84,13 +86,13 @@ impl ForArrow for Transition {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Prior {
     condition: Signal,
     monitor: Signal,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Signal {
     sequence: i64,
     active: bool,
@@ -105,11 +107,7 @@ struct StateRow {
     active: bool,
 }
 
-async fn ledger_frame(
-    root: &WD,
-    context: &FactoryContext,
-    name: &str,
-) -> Result<Option<DataFrame>> {
+async fn ledger_id(root: &WD, name: &str) -> Result<Option<FileID>> {
     let Some(entry) = root.entry(name).await? else {
         return Ok(None);
     };
@@ -122,6 +120,10 @@ async fn ledger_frame(
             "expected a local alert series at /{name}"
         )));
     }
+    Ok(Some(id))
+}
+
+async fn ledger_frame(id: FileID, context: &FactoryContext, name: &str) -> Result<DataFrame> {
     let table = provider::create_table_provider(id, &context.context, Default::default())
         .await
         .map_other_context(format!("open alert ledger /{name}"))?;
@@ -129,23 +131,20 @@ async fn ledger_frame(
         .context
         .datafusion_session
         .read_table(table)
-        .map(Some)
         .map_other_context(format!("open alert ledger /{name}"))
 }
 
 // A series version holds only the checks that changed in that transaction.
 // Fold the full series by commit sequence, independent of evaluation time.
 async fn read_prior(
-    root: &WD,
+    id: FileID,
     context: &FactoryContext,
     name: &str,
     pond: &str,
 ) -> Result<(HashMap<String, Prior>, usize)> {
     let mut states = HashMap::<String, Prior>::new();
-    let Some(frame) = ledger_frame(root, context, name).await? else {
-        return Ok((states, 0));
-    };
-    let batches = frame
+    let batches = ledger_frame(id, context, name)
+        .await?
         .select_columns(&["transaction_sequence", "pond", "check_id", "kind", "active"])
         .map_other_context(format!("plan alert ledger /{name}"))?
         .collect()
@@ -207,11 +206,32 @@ impl MonitorConfig {
         }
         let root = context.root().await?;
         let started = Instant::now();
-        let (mut prior, ledger_rows) = read_prior(&root, context, ledger, &self.pond).await?;
+        let mut ledger_rows_read = 0;
+        let (mut prior, ledger_rows) = match ledger_id(&root, ledger).await? {
+            None => (HashMap::new(), 0),
+            Some(id) => provider::version_cache::table_summary(
+                &context.context,
+                id,
+                "alert-transitions",
+                &(1, self),
+                async || {
+                    let result = read_prior(id, context, ledger, &self.pond).await?;
+                    ledger_rows_read = result.1;
+                    Ok(result)
+                },
+            )
+            .await
+            .map_other_context(format!("recover alert ledger /{ledger}"))?,
+        };
         let mut latest_transition = prior
             .values()
             .map(|state| state.condition.sequence.max(state.monitor.sequence))
             .max();
+        if latest_transition.is_some_and(|sequence| sequence >= context.txn_seq) {
+            return Err(Error::Other(format!(
+                "unexpected sequence in alert ledger /{ledger}"
+            )));
+        }
         let ledger_elapsed = started.elapsed();
         let started = Instant::now();
         let mut failed_checks = Vec::new();
@@ -282,6 +302,7 @@ impl MonitorConfig {
             transitions: rows.len(),
             latest_transition,
             ledger_rows,
+            ledger_rows_read,
             ledger_elapsed,
             checks_elapsed,
             report_id: context.file_id,

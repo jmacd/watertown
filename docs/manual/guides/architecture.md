@@ -159,6 +159,7 @@ unknown, the work depends on the reader:
 | Batched version listing | A separate query for each file in a partition | Returns the requested files' version histories and resolves live membership. |
 | Native table provider with `LatestVersion` | Reading every version's table rows | Lists versions before selecting the highest nonempty version. |
 | TinyFS snapshot adapter for the query foundation | Decoding table rows during capture | Lists versions and reads Parquet footers to establish membership, schemas and ranges. |
+| Provider `table_summary` with an exact cache hit | Listing table versions and reading their rows | Resolves the committed series identity and checks the computation's recipe and saved result. |
 | Sitegen journal status | Folding old messages again on a warm update | Lists versions to discover the maximum, then requests versions beyond its saved position. |
 | Series materialization | Executing an unchanged source with a matching checkpoint | Checks target versions, source lineage and recipe before deciding to reuse the result. |
 
@@ -168,6 +169,13 @@ process and event time to decide which message to display. Its initial
 seed covers a recent window. A reader that must recover a long-standing
 condition after losing its cache needs a complete history or an exact
 checkpoint for the missing prefix.
+
+Use `provider::version_cache::table_summary` for a small, deterministic
+result over one local physical table series. Get the provider context
+from the Steward transaction guard. Include every other input and the
+interpretation of the rows in the recipe. Keep time-dependent decisions
+outside the fold. An append or cache miss runs the full fold; pending
+content bypasses the checkpoint so an abort cannot publish it.
 
 ### Check the work as well as the result
 

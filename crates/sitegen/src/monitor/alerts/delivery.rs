@@ -56,12 +56,13 @@ impl AlertEvaluation {
             return Ok(Vec::new());
         }
         let root = context.root().await?;
-        let frame = ledger_frame(&root, context, &self.ledger)
+        let id = super::ledger_id(&root, &self.ledger)
             .await?
             .ok_or_else(|| {
                 Error::Other(format!("missing committed alert ledger /{}", self.ledger))
             })?;
-        let batches = frame
+        let batches = ledger_frame(id, context, &self.ledger)
+            .await?
             .filter(col("transaction_sequence").gt_eq(lit(last_sent)))
             .map_other_context("plan pending alert groups")?
             .collect()

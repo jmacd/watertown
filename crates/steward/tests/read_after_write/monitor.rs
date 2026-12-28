@@ -177,6 +177,7 @@ pub async fn run(
                     "ledger_us": alerts.ledger_elapsed.as_micros(),
                     "checks_us": alerts.checks_elapsed.as_micros(),
                     "ledger_rows": alerts.ledger_rows,
+                    "ledger_rows_read": alerts.ledger_rows_read,
                     "snapshot": alerts.snapshot(if committed { sequence } else { before })?,
                 })
             }

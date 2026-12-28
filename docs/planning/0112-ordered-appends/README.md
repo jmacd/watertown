@@ -21,6 +21,11 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
+**2026-12-28 UTC · [Quiet-tick implementation](#reuse-on-a-quiet-tick).**
+The experimental alert hook can reuse a summary of an unchanged ledger.
+An append still requires a full replay. The comparison with six files
+and the cost of locating the committed snapshot remain open.
+
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
 [passed in CI at `2b2e4f4a`](https://github.com/jmacd/watertown/actions/runs/52223548460/job/161494815996).
@@ -70,6 +75,30 @@ at 10, 100 and 1,000 versions. Check the last decision by producer sequence
 and the latest eligible observation by event time against their respective
 full reads. Keep late arrivals, ties and read failures visible. Choose
 the ledger layout and any additional persistent index from those results.
+
+### Reuse on a quiet tick
+
+[`20cc56e0`](https://github.com/jmacd/watertown/commit/20cc56e0980d260ff622713a71fa4e70df546977)
+shares the [committed parent](../../../crates/steward/src/guard/series_identity.rs)
+between the query and commit preparation. A point lookup in the parent's
+manifest map identifies the series even when a sibling changed. The
+[provider checkpoint](../../../crates/provider/src/version_cache/summary.rs)
+holds one checksummed result per file and computation. Its key includes
+the complete file identity, series hash and recipe. Pending appends
+bypass both reads and writes of that checkpoint.
+
+The [alert hook](../../../crates/sitegen/src/monitor/alerts.rs) saves only
+the result of replaying committed transitions: the active flag and last
+sequence for each check and signal, plus the total row count. It always
+evaluates the readings again. Delivery continues to read the original
+transitions. A missing checkpoint or changed input requires replay.
+Unreadable metadata and damaged summaries fail the operation.
+
+[Case 065](../../../testsuite/tests/065-monitor-cost.sh) distinguishes
+prior transitions from rows read in this invocation. It compares reuse
+after an unrelated commit with a fresh replay after removing the summary.
+The ledger timer includes finding the parent commit and traversing the
+map. Zero replayed rows does not establish constant cost for that lookup.
 
 ## Reestablishing a single writer
 
