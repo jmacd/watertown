@@ -244,7 +244,9 @@ pub async fn cat_command(
 
     let mut ship = match &target {
         TargetContext::Host(_) => ship_context.open_host()?,
-        TargetContext::Pond(_) => ship_context.open_pond().await?,
+        TargetContext::Pond(_) => {
+            utilities::pond_trace_await!(ship_context.open_pond(), "open pond")?
+        }
     };
 
     crate::common::with_read_transaction(
@@ -259,6 +261,14 @@ pub async fn cat_command(
         },
     )
     .await
+}
+
+async fn inspect_input(root: &tinyfs::WD, path: &str) -> tinyfs::Result<tinyfs::NodeMetadata> {
+    utilities::pond_trace_await!(
+        root.metadata_for_path(path),
+        "inspect cat input {}",
+        utilities::recording::file_path = path
+    )
 }
 
 /// Internal implementation of cat command
@@ -301,8 +311,7 @@ async fn cat_impl(
         let root = fs.root().await?;
         let file_path = parsed_url.path();
 
-        let metadata = root
-            .metadata_for_path(file_path)
+        let metadata = inspect_input(&root, file_path)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to get metadata for '{}': {}", path, e))?;
 
@@ -319,7 +328,10 @@ async fn cat_impl(
                     metadata.entry_type
                 ));
             }
-            return stream_file_to_stdout(&root, file_path, output).await;
+            return utilities::pond_trace_await!(
+                stream_file_to_stdout(&root, file_path, output),
+                "stream raw file"
+            );
         }
     }
 
@@ -408,7 +420,7 @@ async fn explain_impl(
         let root = fs.root().await?;
         let file_path = parsed_url.path();
 
-        match root.metadata_for_path(file_path).await {
+        match inspect_input(&root, file_path).await {
             Ok(metadata) => {
                 let type_name = match metadata.entry_type {
                     tinyfs::EntryType::DirectoryPhysical => "directory",
@@ -450,10 +462,11 @@ async fn explain_impl(
     let provider = provider::Provider::with_context(fs_arc, provider_context.clone());
     let ctx = provider_context.datafusion_session.as_ref().clone();
 
-    let unified_table_provider = provider
-        .create_provider_for_url(&url, &ctx)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
+    let unified_table_provider = utilities::pond_trace_await!(
+        provider.create_provider_for_url(&url, &ctx),
+        "resolve table provider"
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
 
     let schema = unified_table_provider.schema();
     println!("\nSchema: {} fields", schema.fields().len());
@@ -467,9 +480,7 @@ async fn explain_impl(
     println!("\nSQL:    {}", effective_sql);
 
     // Show the logical plan
-    let df = ctx
-        .sql(effective_sql)
-        .await
+    let df = utilities::pond_trace_await!(ctx.sql(effective_sql), "plan SQL")
         .map_err(|e| anyhow::anyhow!("Failed to parse SQL query '{}': {}", effective_sql, e))?;
 
     let output_schema = df.schema();
