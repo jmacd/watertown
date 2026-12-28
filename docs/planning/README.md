@@ -269,7 +269,7 @@ The [quiet-tick implementation](0112-ordered-appends/README.md#reuse-on-a-quiet-
 
 The [verified append path](0112-ordered-appends/README.md#extending-a-saved-result) uses the local version to select candidate records and the series manifest to verify them. A six-series experiment compares manifest reads across reopen after 10, 100 and 1,000 versions.
 
-[Case 065 measures Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. It counts files and bytes for snapshot discovery, suffix selection and an exact read alongside a full listing.
+[Case 065 measured Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. Before tip pruning, finding the series opened 7, 13 and 29 commit-log files. Suffix metadata and the exact payload each reached one ledger file at every size.
 
 [Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) returned one row but scanned 4 and then 29 commit-log rows in two Sprintr recordings. The reserved-node readers now use the pinned Delta snapshot's minimum versions to exclude older files when possible.
 

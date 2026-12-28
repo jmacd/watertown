@@ -24,10 +24,11 @@ even when sensor observations arrive late.
 **2026-12-28 UTC · [Verified appends](#extending-a-saved-result).**
 The experimental alert hook can [reuse an unchanged ledger](#reuse-on-a-quiet-tick)
 and process only the new transitions after a verified append.
-[Measuring Delta reads](#measuring-delta-reads) separates the cost of
-finding the committed snapshot from fetching the new record. [Sprintr
-identified a growing scan](#finding-the-commit-tip) inside the first
-step. The branch now uses Delta file statistics to narrow that scan,
+[Measuring Delta reads](#measuring-delta-reads) showed one ledger file
+per suffix lookup at all three history sizes. Finding the committed
+snapshot opened 7, 13 and 29 commit-log files, confirming the
+[growing scan identified with Sprintr](#finding-the-commit-tip).
+The branch now uses Delta file statistics to narrow that scan,
 [reuses the writer's metadata](#reserving-the-next-version) for allocation
 and [checks a suffix of the byte stream](#resuming-a-byte-stream)
 before reading older revisions. After commit, [a matching export](#publishing-one-commit)
@@ -174,6 +175,25 @@ entire command. The initial pond open, control table, local manifest map,
 checkpoint file and sensor queries are outside the meter. The exact
 payload phase reads one inline version directly; it does not price all
 the inner Parquet reads a SQL query might make.
+
+**Before commit-tip pruning, 2026-12-28 UTC.** [Case 065 at `b93cfe15`, attempt 1](https://github.com/jmacd/watertown/actions/runs/52343274556/job/161891823751)
+passed after the probe began sorting the underlying filesystem's Delta
+listings. Each cell shows **distinct files / GETs / bytes returned**.
+
+| Phase | 2 transitions | 8 transitions | 24 transitions |
+|---|---:|---:|---:|
+| Open Delta | 9 / 18 / 59,704 | 15 / 30 / 90,202 | 31 / 62 / 171,638 |
+| Resolve path | 7 / 48 / 40,756 | 7 / 48 / 40,756 | 7 / 48 / 40,756 |
+| Series identity | 7 / 28 / 42,619 | 13 / 52 / 82,369 | 29 / 116 / 188,449 |
+| Suffix metadata | 1 / 3 / 8,212 | 1 / 3 / 8,212 | 1 / 3 / 8,212 |
+| Exact payload | 1 / 1 / 3,613 | 1 / 1 / 3,613 | 1 / 1 / 3,613 |
+| Full listing | 2 / 6 / 16,399 | 8 / 24 / 65,596 | 24 / 72 / 196,788 |
+
+The suffix query and the payload read each reached one ledger file.
+At 24 transitions the identity lookup alone returned almost as many
+bytes as listing every ledger version. All 29 files in that phase
+belonged to `.pond-commit-log`. Opening `_delta_log` also grew, even
+before resolving a path. These are two separate costs.
 
 ### Finding the commit tip
 
