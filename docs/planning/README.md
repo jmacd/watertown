@@ -255,6 +255,8 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 ## Ordered appends and latest-row reads
 
+**[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero warm rows and with a 24-row replay. The next comparison separates producer order from event time across six independently updated series.
+
 **2026-12-28 UTC · [0112: End-to-end incremental query planning](0112-ordered-appends/README.md#end-to-end-incremental-query-planning).** The agreed direction connects Parquet statistics, TLogFS version metadata and Delta Lake pruning with Steward's existing manifest lookups. Ordered appends and latest-row reads are the first use case. Start by recovering unchanged alert state without enumerating ledger history or reading ledger payloads.
 
 The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md) proposes inheriting the series contract while generating fresh evidence for each append. [Case 105](../../testsuite/tests/105-instrument-deployment.sh) distinguishes raw instrument history from the readings that belong to a deployment.
@@ -273,7 +275,7 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) now uses the pinned Delta snapshot's minimum versions to exclude older files. The same case 065 probe opened one commit-log file at each size, reducing 116 GETs to 3 at 24 transitions.
 
-[Reopening Delta](0112-ordered-appends/README.md#reopening-delta) still opened 9, 15 and 31 log files. Both data writers now apply the ten-version checkpoint policy. Recovering transaction sequences remains separate from snapshot loading.
+[Reopening Delta](0112-ordered-appends/README.md#reopening-delta) opened 9, 6 and 2 log files after periodic checkpoints, down from 9, 15 and 31. The last sample landed on a checkpoint boundary. Recovering transaction sequences remains separate from snapshot loading.
 
 [Pond startup](0112-ordered-appends/README.md#recovering-transaction-sequences) shares one data snapshot between identity and sequence recovery. A single-owner marker can stop the backward read at the latest transaction while preserving each pond's own sequence.
 

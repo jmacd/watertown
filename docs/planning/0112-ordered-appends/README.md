@@ -8,6 +8,14 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-28 UTC · [Quiet-tick milestone](#quiet-tick-milestone).**
+[jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255)
+stops at recovering the existing per-report ledger across processes.
+Each tick still evaluates all six checks and their freshness. The
+[six-series comparison](#compare-two-uses-of-the-same-prefix) is the
+next experiment for 0112. It can use this ledger as its reference.
+The production alert rollout belongs to [0108](../0108-five-minute-water-monitoring/README.md).
+
 [0103](../0103-typed-queries/README.md) gave queries a vocabulary for
 time ranges, ordering and late changes. [0094](../0094-rollup-storage/README.md)
 made rollups repairable. [0097](../0097-logical-series/README.md) separated
@@ -35,9 +43,9 @@ before reading older revisions. After commit, [a matching export](#publishing-on
 can reuse the new leaf without recounting the log. [Checkpoint publication](#appending-a-checkpoint)
 reads the end of the local history; verification reads the whole file.
 
-**2026-12-28 UTC · [Reopening Delta](#reopening-delta).** The data-table
-snapshot still opened 9, 15 and 31 log files. Primary and factory writes
-now attempt a Delta checkpoint every ten versions. [Pond startup](#recovering-transaction-sequences)
+**2026-12-28 UTC · [Reopening Delta](#reopening-delta).** Periodic
+checkpoints reduced the 24-transition snapshot load from 31 log files
+to two in case 065. [Pond startup](#recovering-transaction-sequences)
 shares one data snapshot between identity and sequence recovery. A
 marked single-owner commit can supply the sequence in one read. One
 [matching active partition](#confirming-pond-identity) can confirm the
@@ -46,7 +54,7 @@ pond ID without building a second inventory.
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
 [passed in CI at `2b2e4f4a`](https://github.com/jmacd/watertown/actions/runs/52223548460/job/161494815996).
-Both run only in tests. The production read path remains unchanged.
+Both are test-only comparisons. General latest-row planning remains open.
 
 **2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
 develops the distinction between facts about an append, obligations of
@@ -92,6 +100,39 @@ at 10, 100 and 1,000 versions. Check the last decision by producer sequence
 and the latest eligible observation by event time against their respective
 full reads. Keep late arrivals, ties and read failures visible. Choose
 the ledger layout and any additional persistent index from those results.
+
+### Quiet-tick milestone
+
+[Case 065 at `70ffa2b9`](https://github.com/jmacd/watertown/actions/runs/52360506975/job/161950943983)
+used the same three days of readings with and without twelve pressure
+alarm and recovery pairs. The six decisions and their evidence matched.
+The first read after the 24th transition processed one new row. Warm
+reads listed zero versions and decoded zero rows. Removing the summary
+replayed all 24 rows and produced the same snapshot as reuse after an
+unrelated commit. Damaging the summary stopped the hook.
+
+| Prior transitions | Plain write | Hooked write | Ledger | Six checks |
+|---|---:|---:|---:|---:|
+| 0 | 428.3 ms | 1,033.9 ms | 0.020 ms | 493.1 ms |
+| 24 | 433.7 ms | 965.0 ms | 18.651 ms | 415.0 ms |
+
+These are medians of three fresh-process samples in a debug image.
+The [earlier increase in check time](https://github.com/jmacd/watertown/actions/runs/52356601018/job/161937570665)
+did not repeat. These timings exclude pond open, backup and delivery.
+Use equal results and the work performed as the acceptance criteria.
+
+[`dda63eaa`](https://github.com/jmacd/watertown/commit/dda63eaa5309cd344d4c02521cf95c05dd397453)
+adds one final check to the two untimed runs. The [store meter](../../../crates/steward/tests/read_after_write/ledger_reads.rs)
+must see the commit-log lookup in both processes, **zero ledger files
+on reuse and all 24 on replay**. This distinguishes avoiding the reads
+from merely returning zero rows. The exact-hit path returns before
+segment discovery. The file counts await CI on the new fixture.
+
+For the next comparison, hold five series fixed and append a late
+observation to one. After reopen at 10, 100 and 1,000 versions, compare
+the last producer decision and the latest eligible observation with
+their respective full reads. Count discovery and payload work separately
+before choosing a new layout or index.
 
 ### Reuse on a quiet tick
 
@@ -288,10 +329,22 @@ commit, Steward applies the [existing interval](../../../crates/steward/src/main
 to the finalized data Delta version. A failed checkpoint is reported
 separately. Reads and idle writes skip publication.
 
-Case 065 now distinguishes JSON commits and checkpoint Parquet files
-within the Delta log totals. The target is fewer than ten JSON files
-per reopen and one checkpoint at 8 and 24 transitions. The checkpoint
-still represents the active file inventory. Results are pending.
+[Case 065 at `70ffa2b9`](https://github.com/jmacd/watertown/actions/runs/52360506975/job/161950943983)
+distinguishes JSON commits and checkpoint Parquet files within the
+Delta log totals. The preceding [run at `07a88e9c`](https://github.com/jmacd/watertown/actions/runs/52356601018/job/161937570665)
+used the same layout before periodic checkpoints.
+
+| Transitions | Log files before | Log files after | JSON after | Checkpoints after | GETs after | Bytes after |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 | 9 | 9 | 9 | 0 | 18 | 64,596 |
+| 8 | 15 | 6 | 4 | 1 | 20 | 79,125 |
+| 24 | 31 | 2 | 0 | 1 | 12 | 87,158 |
+
+The log totals include the checkpoint pointer when read. The last
+sample landed on a checkpoint boundary. Between boundaries, readers
+also replay newer JSON commits. The checkpoint still represents the
+active file inventory. All three identity lookups used one commit-log
+file, and the full listing still found every ledger version.
 
 ### Recovering transaction sequences
 
@@ -330,7 +383,9 @@ loading it requires one GET for a marked tip, two for a maintenance
 commit after that tip, and no directory listings in either case. A
 second history includes foreign sequence 91, unnamed sequence 7, a
 retention gap and a retried local write. The next local write must
-advance to 8 and preserve 91 across reopen. CI results are pending.
+advance to 8 and preserve 91 across reopen. [Both passed at `a0e6261e`](https://github.com/jmacd/watertown/actions/runs/52364768438/job/161965508380),
+along with stale control ID repair and rejection of malformed transaction
+metadata.
 
 ### Confirming pond identity
 
