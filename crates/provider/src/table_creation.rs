@@ -377,7 +377,8 @@ pub async fn create_table_provider(
             for url in &options.additional_urls {
                 utilities::sprintr::info!(
                     "explicit schema and row input {}",
-                    utilities::recording::object = utilities::recording::detail(url)
+                    utilities::recording::object =
+                        utilities::recording::redact_credentials(url).as_ref()
                 );
             }
         }

@@ -65,7 +65,7 @@ contains the command's spans, rollup decisions and DataFusion tasks using its
 For a series of commands on Unix, set `POND_SPRINTR_ROOT` to an existing
 directory with mode `0700`. Each invocation writes a unique directory
 with `manifest.json` and `capture/`. This is how the [test runner](testsuite/README.md#inspect-sprintr-recordings)
-keeps recordings. The manifest includes the full command line. The caller
+keeps recordings. The manifest includes the command line. The caller
 manages retention. `POND_SPRINTR_DIR` takes precedence over this setting;
 both take precedence over automatic service recording.
 
@@ -90,11 +90,10 @@ overwriting anything. If publication fails, the diagnostic names the
 hidden staging directory that still holds the recording. Never retry
 a mutation just to recover its log.
 
-For `pond run`, filter `watertown.run.outcome` by `ok` or `err`. In a
-detailed recording, follow `watertown.run.outcome.error` to the failure
-and `exception.cause` to its source. These diagnostics can include file
-paths and factory names. Automatic service recordings keep only the
-status for this field.
+The root `pond` span records the command's `span.outcome`. For `pond run`,
+filter `watertown.run.outcome` by `ok` or `err`. Follow
+`watertown.run.outcome.error` to the failure and `exception.cause` to its
+source. These diagnostics can include file paths and factory names.
 
 For a Steward transaction, follow `watertown.transaction` back to the
 begin record with its pond ID, transaction ID and snapshot or proposed
@@ -133,10 +132,11 @@ A failed command can still have a complete recording. Collect only
 manifests with `complete: true`. Skip hidden staging directories and
 directories containing `INCOMPLETE`. Treat all recordings as private.
 
-Automatic capture uses threaded Parquet without native stacks or imported
-`log` messages. It omits argv, provider URLs, column descriptions, filter
-text, file paths and I/O error details. Explicit `POND_SPRINTR_DIR` takes
-precedence and keeps the full diagnostic settings described below.
+Automatic and `POND_SPRINTR_ROOT` captures use the same threaded Parquet
+recorder without native stacks or imported `log` messages. Both include
+argv, provider URLs, column descriptions, filters, paths and failure causes.
+Explicit `POND_SPRINTR_DIR` takes precedence and supports the additional
+settings below.
 
 At 256 directories or 1 GiB of files per instance, `pond` warns and skips
 new automatic captures. It counts unfinished directories and never removes
@@ -173,9 +173,11 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
 The sum is `75.0`. In **Trace waterfall**, choose `AggregateExec [partition 0]`
 to zoom from the whole query to one operator and its recorded metrics.
 Hover a span to see the named attributes on its ancestor chain; **A** pins
-the overlay. New recordings put the original argv (including the executable)
-on `pond cat` as `process.command_args: [string]`. Arguments, including SQL
-and URL parameters, are recorded verbatim; protect recordings accordingly.
+the overlay. `pond cat` records argv (including the executable) as
+`process.command_args: [string]`. The recorder masks credential options
+such as `--secret-access-key`, URL user information and common token and
+signature parameters. Keep secrets out of SQL, positional arguments and
+free-form log messages. Protect the recordings as private data.
 TinyFS file operations carry `watertown.file.path`, `watertown.file.id`, and
 `watertown.file.entry_type` for the node actually resolved. Direct host opens
 have a path but no fabricated TinyFS identity.

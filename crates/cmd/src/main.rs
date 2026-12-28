@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         });
     }
     #[cfg(unix)]
-    if let Some(capture) = recording::spool::prepare(&cli) {
+    if let Some(capture) = recording::spool::prepare(&cli, &original_args) {
         return capture.run(|| dispatch(cli, original_args));
     }
     dispatch(cli, original_args)
@@ -347,7 +347,8 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
                 query.as_deref(),
                 explain,
             ),
-            attributes = [utilities::recording::command_args.bind(&original_args)],
+            attributes = [utilities::recording::command_args
+                .bind(&utilities::recording::recorded_args(&original_args))],
             "pond cat"
         ),
 

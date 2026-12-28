@@ -23,7 +23,7 @@ sprintr_prototype::attributes! {
     pub file_path: str = "watertown.file.path";
     /// TinyFS entry type of the resolved node
     pub file_type: str = "watertown.file.entry_type";
-    /// Original command-line argument vector, including the executable
+    /// Command-line argument vector, including the executable, with credentials masked
     pub command_args: [String] = "process.command_args";
     /// Oplog version requested by a committed lookup
     pub file_version: u64 = "watertown.file.version";
@@ -145,21 +145,57 @@ pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<
     }
 }
 
-static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const CREDENTIAL_KEY: &str = concat!(
+    r"(?:access[-_]key(?:[-_]id)?|secret[-_](?:access[-_])?key|",
+    r"client[-_]secret|account[-_]key|api[-_]key|password|(?:access[-_]|sas[-_]|session[-_])?token|",
+    r"sig|x-amz-(?:signature|credential|security-token))",
+);
 
-/// Select the unattended profile before starting the process recorder.
-pub fn restrict_details() {
-    RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn restricted() -> bool {
-    RESTRICTED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Paths, expressions and error messages may contain user input.
+/// Also used for rejected invocations, before Clap has produced a typed command.
 #[must_use]
-pub fn detail(text: &str) -> &str {
-    if restricted() { "[omitted]" } else { text }
+pub fn recorded_args(args: &[String]) -> Vec<String> {
+    static OPTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("(?i)^--{CREDENTIAL_KEY}$")).expect("credential options")
+    });
+    let mut mask_next = false;
+    args.iter()
+        .map(|arg| {
+            let mask_value = mask_next;
+            let key = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+            let credential = OPTION.is_match(key);
+            mask_next = credential && key == arg;
+            if mask_value {
+                "<redacted>".into()
+            } else if credential && !mask_next {
+                format!("{key}=<redacted>")
+            } else {
+                redact_credentials(arg).into_owned()
+            }
+        })
+        .collect()
+}
+
+/// Mask credentials in URLs and diagnostic text without discarding the resource or query.
+#[must_use]
+pub fn redact_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::sync::LazyLock;
+    static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r#"(?ix)
+            (://)[^/?\#\s]*@ |
+            (\b{CREDENTIAL_KEY}\s*=\s*)(?:"[^"]*"|'[^']*'|[^&\s\#]+) |
+            (\bauthorization:\s*(?:basic|bearer)\s+)\S+"#
+        ))
+        .expect("credential fields")
+    });
+    CREDENTIAL.replace_all(text, |m: &regex::Captures<'_>| {
+        if m.get(1).is_some() {
+            "://<redacted>@".to_owned()
+        } else {
+            let key = m.get(2).or_else(|| m.get(3)).expect("credential key");
+            format!("{}<redacted>", key.as_str())
+        }
+    })
 }
 
 pub fn resolved_provider(
@@ -208,7 +244,7 @@ pub fn provider_inputs(
             return;
         };
         let _input = binding.enter();
-        sprintr_prototype::info!("combined input {}", file_path = detail(path));
+        sprintr_prototype::info!("combined input {}", file_path = path);
     }
 }
 
@@ -233,8 +269,7 @@ macro_rules! pond_file_trace_await {
             $future,
             attributes = [
                 $crate::recording::file.bind($node.id().to_string()),
-                $crate::recording::file_path
-                    .bind($crate::recording::detail(&$node.path.to_string_lossy())),
+                $crate::recording::file_path.bind($node.path.to_string_lossy().as_ref()),
                 $crate::recording::file_type.bind($node.entry_type().as_str()),
             ],
             $message

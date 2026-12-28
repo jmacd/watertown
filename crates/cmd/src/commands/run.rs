@@ -37,7 +37,7 @@ async fn run_target(
     log::debug!(
         "Running configuration: {} with args: {:?}",
         config_path,
-        extra_args
+        utilities::recording::recorded_args(&extra_args)
     );
 
     match classify_target(config_path)? {
@@ -364,7 +364,7 @@ async fn prepare_factory(
         log::debug!(
             "Factory '{}' using explicit args: {:?}",
             factory_name,
-            extra_args
+            utilities::recording::recorded_args(&extra_args)
         );
         extra_args
     } else {

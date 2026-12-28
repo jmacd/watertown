@@ -10,7 +10,7 @@ use sprintr_prototype::{Instrument, ProcessRecording, is_writing, span};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, RwLock};
 use std::{any::Any, fs, path::Path};
-use utilities::recording::{active, best_effort, failure, incomplete};
+use utilities::recording::{active, best_effort, failure, incomplete, redact_credentials};
 
 #[cfg(unix)]
 pub(super) mod spool;
@@ -42,7 +42,19 @@ impl log::Log for Outputs {
         if let Some(gate) = best_effort(self.capture.active.read())
             && *gate
         {
-            _ = best_effort(self.capture.bridge.record(r));
+            let message = r.args().to_string();
+            let message = redact_credentials(&message);
+            _ = best_effort(
+                self.capture.bridge.record(
+                    &log::Record::builder()
+                        .metadata(r.metadata().clone())
+                        .file(r.file())
+                        .module_path(r.module_path())
+                        .line(r.line())
+                        .args(format_args!("{message}"))
+                        .build(),
+                ),
+            );
         }
     }
     fn flush(&self) {

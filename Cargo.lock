@@ -8559,6 +8559,7 @@ dependencies = [
  "futures",
  "log",
  "parquet",
+ "regex",
  "serde_json",
  "sprintr-prototype",
  "tempfile",
