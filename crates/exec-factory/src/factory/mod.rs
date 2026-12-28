@@ -27,6 +27,7 @@ use tinyfs::Result as TinyFSResult;
 use tinyfs::ResultExt;
 
 mod failure;
+mod recording;
 
 fn validate_config(config: &[u8]) -> TinyFSResult<Value> {
     validate_exec_config(config)
@@ -201,6 +202,7 @@ async fn commit_outputs(
         root.write_file_path_from_slice(&pond_path, content)
             .await
             .map_err(|e| tinyfs::Error::Other(format!("exec: commit output '{pond_path}': {e}")))?;
+        recording::staged(&pond_path, "file", content.len());
     }
     Ok(())
 }
@@ -212,8 +214,7 @@ async fn commit_outputs(
 /// already existed, keyed by relative path, so [`compute_series_diff`] can
 /// verify the prefix cheaply afterward instead of re-comparing the full
 /// content in memory. A path that doesn't exist yet in the pond simply
-/// isn't written into staging at all -- the program creates it from
-/// scratch, same as a brand-new `outputs` file.
+/// starts as an empty writable file in staging.
 async fn stage_series_outputs(
     context: &FactoryContext,
     root: &tinyfs::WD,
@@ -302,6 +303,7 @@ async fn commit_series_outputs(
     for (relative, suffix) in appended {
         let pond_path = relative_to_pond_path(relative);
         series_append::commit_series_append(root, &pond_path, suffix).await?;
+        recording::staged(&pond_path, "append", suffix.len());
     }
     Ok(())
 }
@@ -343,25 +345,35 @@ async fn execute_registered(
     let output_specs: Vec<_> = cfg.outputs.iter().map(|s| parse_output_spec(s)).collect();
     let before = snapshot_outputs(staging.path(), &output_specs)
         .map_other_context("exec: snapshot outputs before run")?;
+    recording::prepared(&cfg, before.len());
 
-    let status = run_sandboxed(&cfg, staging.path(), ctx.host_root())
-        .await
-        .map_err(failure::sandbox)?;
+    let status = utilities::pond_trace_await!(
+        run_sandboxed(&cfg, staging.path(), ctx.host_root()),
+        "run sandbox for {}",
+        recording::program = cfg.program.as_str()
+    )
+    .inspect_err(|_| recording::rejected("sandbox_error"))
+    .map_err(failure::sandbox)?;
     if !status.success() {
+        recording::rejected("discard_on_exit");
         return Err(failure::exit(&cfg.program, status).into());
     }
 
     let diff = diff_outputs(staging.path(), &output_specs, &before)
+        .inspect_err(|_| recording::rejected("diff_error"))
         .map_other_context("exec: diff outputs after run")?;
     if !diff.deleted.is_empty() {
+        recording::rejected("reject_deletion");
         return Err(failure::deleted(&cfg.program, &diff.deleted).into());
     }
-    let series_diff = compute_series_diff(&cfg, staging.path(), &series_states)?;
+    let series_diff = compute_series_diff(&cfg, staging.path(), &series_states)
+        .inspect_err(|_| recording::rejected("series_validation_failed"))?;
+    recording::validated(diff.changed.len(), series_diff.len());
 
     commit_outputs(&root, &diff).await?;
     commit_series_outputs(&root, &series_diff).await?;
     log::info!(
-        "exec: '{}' committed {} changed output(s), {} series append(s)",
+        "exec: '{}' staged {} changed output(s), {} series append(s) for commit",
         cfg.program,
         diff.changed.len(),
         series_diff.len()

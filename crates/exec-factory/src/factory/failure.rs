@@ -2,13 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use super::recording::{output_path, program};
 use crate::sandbox::SandboxError;
-use sprintr_prototype::{Reason, attributes, reason};
 use std::{path::PathBuf, process::ExitStatus};
+use utilities::sprintr::{Reason, attributes, reason};
 
 attributes! {
-    /// Executable selected by the factory
-    program: str = "watertown.exec.program";
     /// Nonzero status returned by the program
     exit_code: u64 = "watertown.exec.exit_code";
     /// Termination without a portable exit code
@@ -17,8 +16,6 @@ attributes! {
     host_input: str = "watertown.exec.host_input";
     /// Configured execution deadline, in seconds
     timeout_seconds: u64 = "watertown.exec.timeout_seconds";
-    /// Output whose pre-existing contents must survive the attempt
-    output_path: str = "watertown.exec.output";
     /// Stored prefix digest for the append-only output
     expected_prefix: str = "watertown.exec.expected_prefix";
     /// Prefix digest after the program finished
@@ -94,8 +91,8 @@ pub(super) fn sandbox(error: SandboxError) -> Reason {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use sprintr_prototype::{Argument, Logger, Message, info};
     use std::os::unix::process::ExitStatusExt;
+    use utilities::sprintr::{Argument, Logger, Message, info};
 
     #[test]
     fn failed_exit_and_deleted_output_publish_different_typed_evidence() {
