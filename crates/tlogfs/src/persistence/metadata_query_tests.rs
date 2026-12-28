@@ -4,6 +4,7 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
+use query_foundation::metrics::ObjectStoreMetrics;
 
 #[derive(Debug)]
 struct Scan {
@@ -111,17 +112,90 @@ async fn commit_rows(persistence: &mut OpLogPersistence, rows: Vec<OplogEntry>) 
     tx.commit_test().await.expect("commit fixture");
 }
 
+async fn measured_snapshot(
+    table: &DeltaTable,
+) -> Result<(DeltaTable, Arc<ObjectStoreMetrics>), Box<dyn std::error::Error>> {
+    use deltalake::DeltaTableBuilder;
+    use query_foundation::testkit::InstrumentedObjectStore;
+
+    let metrics = Arc::new(ObjectStoreMetrics::default());
+    let store =
+        InstrumentedObjectStore::new(table.object_store(), metrics.clone()).with_ordered_listing();
+    let url = Url::parse("memory:///")?;
+    let measured = DeltaTableBuilder::from_url(url.clone())?
+        .with_storage_backend(Arc::new(store), url)
+        .load()
+        .await?;
+    assert_eq!(measured.version(), table.version());
+    metrics.reset();
+    Ok((measured, metrics))
+}
+
 fn row(id: FileID, version: i64) -> OplogEntry {
     // Decreasing mtimes must not override logical version ordering.
     OplogEntry::new_small_file(id, 1000 - version, version, vec![version as u8; 4096], 2)
 }
 
-#[tokio::test]
-async fn startup_resolves_mixed_ponds_before_assigning_legacy_sequences()
--> Result<(), Box<dyn std::error::Error>> {
+async fn append_metadata(
+    table: &mut DeltaTable,
+    info: HashMap<String, serde_json::Value>,
+) -> Result<(), TLogFSError> {
     use deltalake::kernel::transaction::CommitBuilder;
     use deltalake::protocol::DeltaOperation;
 
+    let committed = CommitBuilder::default()
+        .with_app_metadata(info)
+        .build(
+            Some(table.snapshot()?),
+            table.log_store().clone(),
+            DeltaOperation::Write {
+                mode: SaveMode::Append,
+                partition_by: None,
+                predicate: None,
+            },
+        )
+        .await?;
+    table.state = Some(committed.snapshot);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_reads_only_the_pinned_tip_until_maintenance_adds_a_suffix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, id) = fixture().await;
+    for v in 1..=8 {
+        commit_rows(&mut persistence, vec![row(id, v)]).await;
+    }
+    deltalake::checkpoints::create_checkpoint(persistence.table(), None).await?;
+    let (pinned, reads) = measured_snapshot(persistence.table()).await?;
+    let seq = persistence.last_txn_seq();
+    let owner = persistence.pond_id().to_owned();
+    let mut table = persistence.table().clone();
+    let maintenance = PondTxnMetadata::new(seq + 100, PondUserMetadata::new(vec![]));
+    append_metadata(&mut table, maintenance.to_delta_maintenance_metadata()).await?;
+    let (maintained, suffix_reads) = measured_snapshot(&table).await?;
+
+    // The directory now contains a newer local transaction than either reader.
+    let mut future = PondTxnMetadata::new(seq + 1, PondUserMetadata::new(vec![]));
+    future.pond_id = owner.clone();
+    append_metadata(&mut table, future.to_delta_metadata()).await?;
+    for (snapshot, meter, expected_gets) in [(&pinned, reads, 1), (&maintained, suffix_reads, 2)] {
+        let state = Startup::read(snapshot).await?;
+        let (local, seqs, _) = state
+            .resolve(snapshot, Identity::Cached(uuid7::uuid7().to_string()))
+            .await?;
+        assert_eq!(local, owner);
+        assert_eq!(seqs[&local], seq);
+        let work = meter.snapshot();
+        assert_eq!(work.object_gets, expected_gets, "{work:?}");
+        assert_eq!(work.list_calls, 0, "{work:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_resolves_mixed_ponds_before_assigning_legacy_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
     let (_dir, mut persistence, id) = fixture().await;
     let path = persistence.store_path().to_owned();
     let local = persistence.pond_id().to_owned();
@@ -135,25 +209,49 @@ async fn startup_resolves_mixed_ponds_before_assigning_legacy_sequences()
             PondUserMetadata::new(vec!["internal".into(), "apply_pulled_bundle".into()]),
         );
         meta.pond_id = owner;
-        let committed = CommitBuilder::default()
-            .with_app_metadata(meta.to_delta_metadata())
-            .build(
-                Some(table.snapshot()?),
-                table.log_store().clone(),
-                DeltaOperation::Write {
-                    mode: SaveMode::Append,
-                    partition_by: None,
-                    predicate: None,
-                },
-            )
-            .await?;
-        table.state = Some(committed.snapshot);
+        append_metadata(&mut table, meta.to_delta_metadata()).await?;
     }
-    let opened = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
+    append_metadata(&mut table, HashMap::new()).await?;
+    let gap = table.snapshot()?.version();
+    let mut retry = PondTxnMetadata::new(3, PondUserMetadata::new(vec!["retry".into()]));
+    retry.pond_id = local.clone();
+    let mut info = retry.to_delta_metadata();
+    // The append was prepared before the two imports and landed after them.
+    _ = info.insert(startup::SINGLE_POND_BASE.into(), 2.into());
+    append_metadata(&mut table, info).await?;
+    // An expired maintenance commit must not hide the retained foreign sequence.
+    deltalake::checkpoints::create_checkpoint(&table, None).await?;
+    std::fs::remove_file(path.join("_delta_log").join(format!("{gap:020}.json")))?;
+    let mut opened = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
     assert_eq!(opened.pond_id(), local);
     assert_eq!(opened.last_txn_seq(), 7);
     assert_eq!(opened.last_txn_seq_for(&foreign.to_string()), 91);
-    assert_eq!(OpLogPersistence::peek_pond_id(&path).await?, Some(local));
+    assert_eq!(
+        OpLogPersistence::peek_pond_id(&path).await?,
+        Some(local.clone())
+    );
+    commit_rows(&mut opened, vec![row(id, 2)]).await;
+    let reopened = OpLogPersistence::open(&path, local).await?;
+    assert_eq!(reopened.last_txn_seq(), 8);
+    assert_eq!(reopened.last_txn_seq_for(&foreign.to_string()), 91);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_transaction_cannot_reset_the_allocator() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_dir, persistence, _) = fixture().await;
+    let mut table = persistence.table().clone();
+    append_metadata(
+        &mut table,
+        HashMap::from([("pond_txn".into(), "damaged".into())]),
+    )
+    .await?;
+    let result =
+        OpLogPersistence::open(persistence.store_path(), persistence.pond_id().to_owned()).await;
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains("invalid pond_txn at Delta version 2"))
+    );
     Ok(())
 }
 
@@ -2435,9 +2533,6 @@ async fn reservations_and_imports_share_one_node_scoped_version_watermark() {
 #[tokio::test]
 async fn cold_byte_writer_skips_objects_before_the_last_block()
 -> Result<(), Box<dyn std::error::Error>> {
-    use deltalake::DeltaTableBuilder;
-    use query_foundation::metrics::ObjectStoreMetrics;
-    use query_foundation::testkit::InstrumentedObjectStore;
     use utilities::bao_outboard::{BLOCK_SIZE, SeriesOutboard};
 
     let (_dir, mut persistence, file) = fixture().await;
@@ -2463,15 +2558,7 @@ async fn cold_byte_writer_skips_objects_before_the_last_block()
     let empty = OplogEntry::new_small_file(id, 1, 12, Vec::new(), 2);
     commit_rows(&mut persistence, vec![empty]).await;
 
-    let metrics = Arc::new(ObjectStoreMetrics::default());
-    let store = InstrumentedObjectStore::new(persistence.table().object_store(), metrics.clone())
-        .with_ordered_listing();
-    let url = Url::parse("memory:///")?;
-    let measured = DeltaTableBuilder::from_url(url.clone())?
-        .with_storage_backend(Arc::new(store), url)
-        .load()
-        .await?;
-    assert_eq!(measured.version(), persistence.table().version());
+    let (measured, metrics) = measured_snapshot(persistence.table()).await?;
     persistence.set_table(measured);
     let node = format!("node-{}-", id.node_id());
     let files_read = || {

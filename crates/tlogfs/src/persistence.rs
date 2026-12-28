@@ -62,6 +62,8 @@ pub struct OpLogPersistence {
     /// layer: importing a fast foreign producer no longer inflates the
     /// local pond's own seq numbering or leaves gaps in its history.
     pub(crate) seqs: HashMap<String, i64>,
+    /// Exact snapshot through which only the local pond has a sequence.
+    single_pond_base: Option<u64>,
     /// Transaction state for enforcing single-writer pattern (shared with tinyfs)
     pub(crate) txn_state: Arc<TinyFsTransactionState>,
     /// Options for large file storage (compression, etc.)
@@ -301,6 +303,7 @@ impl OpLogPersistence {
     /// Replace the underlying Delta table (used after maintenance operations
     /// that produce a new table, e.g. vacuum/optimize).
     pub fn set_table(&mut self, table: DeltaTable) {
+        self.single_pond_base = None;
         self.table = table;
     }
 
@@ -347,6 +350,7 @@ impl OpLogPersistence {
     pub fn sync_last_txn_seq(&mut self, pond_id: &str, seq: i64) {
         let entry = self.seqs.entry(pond_id.to_string()).or_insert(0);
         if seq > *entry {
+            self.single_pond_base = None;
             debug!(
                 "Advancing OpLogPersistence seq[{}] {} -> {} (apply_pulled_bundle)",
                 pond_id, *entry, seq
@@ -568,6 +572,7 @@ impl OpLogPersistence {
             fs: None,
             state: None,
             seqs: HashMap::new(), // No transactions yet - bundles will provide them
+            single_pond_base: None,
             txn_state: Arc::new(TinyFsTransactionState::new()),
             large_file_options: Default::default(),
             pond_id,
@@ -692,13 +697,14 @@ impl OpLogPersistence {
         } else {
             Startup::read(&table).await?
         };
-        let (pond_id, seqs) = startup.resolve(&table, identity).await?;
+        let (pond_id, seqs, single_pond_base) = startup.resolve(&table, identity).await?;
         let mut persistence = Self {
             table,
             path: path.as_ref().to_path_buf(),
             fs: None,
             state: None,
             seqs,
+            single_pond_base,
             txn_state: Arc::new(TinyFsTransactionState::new()),
             large_file_options: Default::default(),
             pond_id,
