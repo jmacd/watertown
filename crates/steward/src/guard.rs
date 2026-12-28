@@ -570,23 +570,13 @@ impl<'a> StewardTransactionGuard<'a> {
                 );
                 local_complete();
 
-                // Materialize/reconcile the transparency-log tiles for this
-                // commit (Decision D5/D9).  This is a best-effort publishing
-                // step after the authoritative Delta commit: a failure here is
-                // logged but never unwinds the commit, matching the post-commit
-                // factory/remote model below.  It reconciles the tile export
-                // against the pond-resident commit-log node, so a previously
-                // dropped append (crash, I/O error, unwritable `{POND}/tlog`)
-                // self-heals on the next commit.
-                if let Some(update) = log_update {
-                    crate::content_tree::materialize_tlog(
-                        &self.pond_path,
-                        persistence.table().clone(),
-                        pond_id,
-                        update,
-                    )
-                    .await;
-                }
+                post_commit::publish_data_commit(
+                    &self.pond_path,
+                    pond_id,
+                    persistence.table(),
+                    log_update,
+                )
+                .await;
 
                 // Mark as committed
                 self.committed = true;

@@ -618,16 +618,13 @@ impl PostCommit<'_> {
                             e
                         ))
                     })?;
-                if let Some(update) = log_update {
-                    let pond_id = self.control_table.pond_id_uuid();
-                    crate::content_tree::materialize_tlog(
-                        self.pond_path,
-                        persistence.table().clone(),
-                        pond_id,
-                        update,
-                    )
-                    .await;
-                }
+                super::publish_data_commit(
+                    self.pond_path,
+                    self.control_table.pond_id_uuid(),
+                    persistence.table(),
+                    log_update,
+                )
+                .await;
                 debug!(
                     "Post-commit factory transaction {} committed (seq={}, version={})",
                     metadata.user.txn_id, metadata.txn_seq, new_version

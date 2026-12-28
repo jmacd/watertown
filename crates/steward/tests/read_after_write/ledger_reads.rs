@@ -57,6 +57,8 @@ async fn reopen(ship: &mut Ship, metrics: Arc<ObjectStoreMetrics>) -> anyhow::Re
 struct Reads {
     phase: &'static str,
     delta_log: usize,
+    delta_json: usize,
+    delta_checkpoints: usize,
     commit_log: usize,
     ledger: usize,
     other: usize,
@@ -71,6 +73,8 @@ fn classify(work: ObjectStoreMetricsSnapshot, phase: &'static str, id: FileID) -
     let mut reads = Reads {
         phase,
         delta_log: 0,
+        delta_json: 0,
+        delta_checkpoints: 0,
         commit_log: 0,
         ledger: 0,
         other: 0,
@@ -86,6 +90,11 @@ fn classify(work: ObjectStoreMetricsSnapshot, phase: &'static str, id: FileID) -
         let file = path.rsplit('/').next().expect("one path component");
         if path.starts_with("_delta_log/") {
             reads.delta_log += 1;
+            if file.ends_with(".checkpoint.parquet") {
+                reads.delta_checkpoints += 1;
+            } else if file.ends_with(".json") {
+                reads.delta_json += 1;
+            }
         } else if file.starts_with(&log) {
             reads.commit_log += 1;
         } else if file.starts_with(&ledger) {

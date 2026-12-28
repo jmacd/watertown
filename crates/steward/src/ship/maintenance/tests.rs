@@ -8,6 +8,60 @@ use std::path::Path;
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn checkpoint_failure_preserves_the_commit_and_idle_writes_skip_publication()
+-> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let pond = tmp.path().join("pond");
+    let mut ship = Ship::create_pond(&pond, "test-host").await?;
+    let log = crate::get_data_path(&pond).join("_delta_log");
+    let offline = tmp.path().join("offline");
+    let meta = PondUserMetadata::new(vec!["checkpoint".into()]);
+    for version in 2..10 {
+        let tx = ship.begin_write_suppressed(&meta).await?;
+        let _ = tx
+            .root()
+            .await?
+            .create_dir_path(format!("/dir-{version}"))
+            .await?;
+        assert_eq!(tx.commit().await?, Some(version));
+    }
+    assert!(!log.join("_last_checkpoint").try_exists()?);
+
+    // Interrupt only publication, after Delta and the control row are durable.
+    let tx = ship.begin_write_suppressed(&meta).await?;
+    let _ = tx.root().await?.create_dir_path("/committed").await?;
+    let version = tx
+        .commit_reporting_local_completion(|| {
+            std::fs::rename(&log, &offline).expect("take Delta log offline");
+        })
+        .await?;
+    assert_eq!(version, Some(10));
+    let failed = maintenance::checkpoint_if_due(ship.data_persistence().table(), "data", true)
+        .await
+        .expect_err("explicit checkpoint must report the unavailable log");
+    assert!(
+        failed.to_string().contains("checkpoint data at version 10"),
+        "{failed}"
+    );
+    std::fs::rename(offline, &log)?;
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&pond).await?;
+    let tx = ship.begin_read(&meta).await?;
+    let _ = tx.root().await?.get_node_path("/committed").await?;
+    assert_eq!(tx.commit().await?, None);
+    assert_eq!(
+        ship.begin_write_suppressed(&meta).await?.commit().await?,
+        None
+    );
+    assert!(!log.join("_last_checkpoint").try_exists()?);
+    assert!(maintenance::checkpoint_if_due(ship.data_persistence().table(), "data", true).await?);
+    assert!(log.join("_last_checkpoint").try_exists()?);
+    assert_eq!(ship.data_persistence().table().version(), Some(10));
+    Ok(())
+}
+
+#[tokio::test]
 async fn malformed_retention_stops_maintenance_before_compaction() {
     let dir = tempdir().unwrap();
     let mut ship = Ship::create_pond(dir.path().join("pond"), "test")

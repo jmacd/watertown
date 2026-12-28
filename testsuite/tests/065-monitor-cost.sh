@@ -114,14 +114,16 @@ jq -S '.snapshot | del(.transaction_sequence)' /tmp/measure-3.json > /tmp/with-h
 check 'cmp /tmp/without-history /tmp/with-history' "closed incidents leave the same current decisions and evidence"
 
 echo
-echo '| Versions | Delta phase | Delta log files | Commit log files | Ledger files | Other files | Lists | HEADs | GETs | Ranged GETs | Bytes |'
-echo '|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
+echo '| Versions | Delta phase | Delta log files | Of which JSON | Of which checkpoints | Commit log files | Ledger files | Other files | Lists | HEADs | GETs | Ranged GETs | Bytes |'
+echo '|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
 for count in 2 8 24; do
     jq -r --arg count "$count" '
-        .[] | ["| " + $count, .phase, .delta_log, .commit_log, .ledger, .other,
+        .[] | ["| " + $count, .phase, .delta_log, .delta_json, .delta_checkpoints, .commit_log, .ledger, .other,
                 .lists, .heads, .gets, .ranges, .bytes] | join(" | ") + " |"
     ' "/tmp/reads-$count.json"
 done
+check 'jq -se "map(.[] | select(.phase == \"open Delta\")) | map(.delta_checkpoints) == [0,1,1] and all(.[]; .delta_json < 10)" /tmp/reads-{2,8,24}.json' \
+    "after crossing checkpoint boundaries, reopen reads one checkpoint and less than ten JSON commits"
 check 'jq -se "map(.[] | select(.phase == \"series identity\") | .commit_log) == [1,1,1]" /tmp/reads-{2,8,24}.json' \
     "finding the tip reads one commit-log object at each history size"
 
