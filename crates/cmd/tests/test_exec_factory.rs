@@ -119,7 +119,7 @@ async fn exec_factory_nonzero_exit_leaves_pond_unchanged() {
 
     let config_yaml = r#"
 program: /bin/sh
-args: ["-c", "echo should not be committed > data/out.txt; exit 1"]
+args: ["-c", "mkdir -p data && printf staged > data/out.txt && printf staged | cmp -s - data/out.txt && exit 42"]
 inputs: []
 outputs: ["/data/out.txt"]
 "#;
@@ -164,7 +164,7 @@ outputs: ["/data/out.txt"]
     .await
     .expect("initialize exec factory");
 
-    let result = FactoryRegistry::execute::<tlogfs::TLogFSError>(
+    let result = FactoryRegistry::execute::<provider::registry::FactoryError>(
         "exec",
         config_yaml.as_bytes(),
         context,
@@ -172,11 +172,15 @@ outputs: ["/data/out.txt"]
     )
     .await;
 
+    let cause = result.expect_err("child exit must fail the factory");
     assert!(
-        result.is_err(),
-        "a nonzero exit must fail execute(), not commit a partial output"
+        cause.to_string().contains("exited with exit status: 42;"),
+        "the child must verify its staged write first: {cause}"
     );
-    assert!(!root.exists("/data/out.txt").await);
+    assert!(matches!(
+        root.get_node_path("/data/out.txt").await,
+        Err(tinyfs::Error::NotFound(path)) if path == std::path::Path::new("/data/out.txt")
+    ));
 }
 
 #[tokio::test]
