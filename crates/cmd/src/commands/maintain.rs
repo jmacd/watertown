@@ -49,6 +49,14 @@ pub async fn maintain_command(
         ));
     }
     let pond_path = ship_context.resolve_pond_path()?;
+    utilities::sprintr::attributes! {
+        /// Whether maintenance may mutate storage
+        maintenance_mode: str = "watertown.maintenance.mode";
+    }
+    utilities::pond_trace_event!(
+        "maintenance {}",
+        maintenance_mode = if dry_run { "preview" } else { "apply" }
+    );
     info!("Running maintenance on pond: {}", pond_path.display());
 
     let phase = PhaseTimer::start("command", "open");

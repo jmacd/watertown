@@ -231,6 +231,20 @@ pub async fn maintain_table(
     do_compact: bool,
     log_retention: Option<Duration>,
 ) -> Result<(DeltaTable, MaintenanceResult), crate::StewardError> {
+    utilities::sprintr::attributes! {
+        /// Delta table receiving maintenance
+        maintained_table: str = "watertown.maintenance.table";
+        /// Delta version when maintenance began
+        start_version: u64 = "watertown.maintenance.version";
+        /// Reason to checkpoint or skip this version
+        checkpoint_plan: str = "watertown.maintenance.checkpoint";
+        /// Reason to vacuum or skip this version
+        vacuum_plan: str = "watertown.maintenance.vacuum";
+        /// Expired Delta log files removed
+        expired_logs: u64 = "watertown.maintenance.logs_cleaned";
+        /// Stale data files removed by vacuum
+        stale_files: u64 = "watertown.maintenance.files_vacuumed";
+    }
     let mut result = MaintenanceResult {
         table_name: table_name.to_string(),
         version: i64::try_from(table.version().unwrap_or(0)).map_err(|_| {
@@ -243,8 +257,26 @@ pub async fn maintain_table(
 
     // 1. Checkpoint if needed (or forced)
     let version = table.version().unwrap_or(0);
-    let should_checkpoint = version > 0 && (force || version.is_multiple_of(CHECKPOINT_INTERVAL));
-    if should_checkpoint {
+    let checkpoint = if version == 0 {
+        None
+    } else if force {
+        Some("forced")
+    } else if version.is_multiple_of(CHECKPOINT_INTERVAL) {
+        Some("interval")
+    } else {
+        None
+    };
+    utilities::pond_trace_event!(
+        "maintain {} at version {}: checkpoint {}",
+        maintained_table = table_name,
+        start_version = version,
+        checkpoint_plan = checkpoint.unwrap_or(if version == 0 {
+            "initial_version"
+        } else {
+            "not_due"
+        })
+    );
+    if checkpoint.is_some() {
         let phase = PhaseTimer::start(table_name, "checkpoint");
         debug!(
             "[MAINTAIN] Creating checkpoint for {} at version {}",
@@ -339,10 +371,22 @@ pub async fn maintain_table(
     }
 
     // 3. Vacuum stale data files (gated: only when needed)
-    let should_vacuum =
-        force || has_remove_actions(&table) || version.is_multiple_of(VACUUM_INTERVAL);
-
-    if should_vacuum {
+    let vacuum = if force {
+        Some("forced")
+    } else if has_remove_actions(&table) {
+        Some("remove_actions")
+    } else if version.is_multiple_of(VACUUM_INTERVAL) {
+        Some("interval")
+    } else {
+        None
+    };
+    utilities::pond_trace_event!(
+        "maintain {} at version {}: vacuum {}",
+        maintained_table = table_name,
+        start_version = version,
+        vacuum_plan = vacuum.unwrap_or("not_due")
+    );
+    if vacuum.is_some() {
         let phase = PhaseTimer::start(table_name, "vacuum");
         match table
             .clone()
@@ -423,6 +467,12 @@ pub async fn maintain_table(
     result.version = i64::try_from(table.version().unwrap_or(0)).map_err(|_| {
         crate::StewardError::DeltaLake("Delta table version exceeds i64".to_string())
     })?;
+    utilities::pond_trace_event!(
+        "maintained {}: removed {} expired logs and {} stale files",
+        maintained_table = table_name,
+        expired_logs = result.logs_cleaned as u64,
+        stale_files = result.files_vacuumed as u64
+    );
     Ok((table, result))
 }
 
