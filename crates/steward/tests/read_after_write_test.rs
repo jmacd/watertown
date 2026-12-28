@@ -163,6 +163,90 @@ async fn table_summary_reuses_only_the_same_committed_input_and_recipe() -> anyh
     Ok(())
 }
 
+#[tokio::test]
+async fn summary_resumes_across_reopen_and_replays_schema_changes() -> anyhow::Result<()> {
+    use provider::version_cache::{Fold, incremental_table_summary};
+    use tinyfs::ResultExt;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "suffix").await?;
+    let file = "/samples.series";
+    let tx = ship.begin_write(&meta("seed")).await?;
+    let root = tx.root().await?;
+    _ = root
+        .write_series_from_batch(file, &observations(), None)
+        .await?;
+    let id = root.get_node_path(file).await?.id();
+    _ = tx.commit().await?;
+
+    let count = |prior: Option<usize>, frame: datafusion::prelude::DataFrame| async move {
+        Ok(Fold::Complete(
+            prior.unwrap_or_default() + frame.count().await.map_other()?,
+        ))
+    };
+    let tx = ship.begin_read(&meta("checkpoint")).await?;
+    let context = tx.provider_context()?;
+    let original = context.table_series_identity(id).await?.expect("committed");
+    let (rows, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!((rows, work.versions, work.resumed), (3, 1, false));
+    _ = tx.commit().await?;
+    for start in [1, 0] {
+        let tx = ship.begin_write(&meta("late")).await?;
+        _ = tx
+            .root()
+            .await?
+            .write_series_from_batch(file, &observations().slice(start, 1), None)
+            .await?;
+        _ = tx.commit().await?;
+    }
+    drop(ship);
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_read(&meta("resume")).await?;
+    let context = tx.provider_context()?;
+    let current = context.table_series_identity(id).await?.expect("appended");
+    assert!(
+        context
+            .verified_table_suffix(id, &original, 2, &current)
+            .await?
+            .is_none(),
+        "skipping a leaf must fail prefix verification"
+    );
+    let (rows, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!((rows, work.versions, work.resumed), (5, 2, true));
+    register_pending_table(&tx.root().await?, &context, file, "all_samples").await;
+    assert_eq!(query_count(&context, "all_samples").await, 5);
+    let (_, work) = incremental_table_summary(&context, id, "rows", &1, count).await?;
+    assert_eq!(work.versions, 0);
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_write(&meta("evolve")).await?;
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(file, &monitor_state(20.0), None)
+        .await?;
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta("replay")).await?;
+    let (rows, work) = incremental_table_summary(
+        &tx.provider_context()?,
+        id,
+        "rows",
+        &1,
+        |prior: Option<usize>, frame| async move {
+            assert!(prior.is_none());
+            assert!(frame.schema().field_with_unqualified_name("value").is_ok());
+            assert!(frame.schema().field_with_unqualified_name("firing").is_ok());
+            Ok(Fold::Complete(frame.count().await.map_other()?))
+        },
+    )
+    .await?;
+    assert_eq!(rows, 6);
+    assert!(!work.resumed);
+    _ = tx.commit().await?;
+    Ok(())
+}
+
 async fn register_pending_table(
     root: &tinyfs::WD,
     context: &tinyfs::ProviderContext,

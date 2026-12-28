@@ -63,7 +63,7 @@ use std::sync::Arc;
 use tinyfs::FileVersionInfo;
 
 mod summary;
-pub use summary::table_summary;
+pub use summary::{Fold, SummaryWork, incremental_table_summary, table_summary};
 
 type Result<T> = std::result::Result<T, crate::error::Error>;
 

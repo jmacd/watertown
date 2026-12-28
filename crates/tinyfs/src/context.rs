@@ -35,6 +35,16 @@ pub type Result<T> = std::result::Result<T, crate::Error>;
 #[async_trait::async_trait]
 pub trait TableSeriesIdentity: Send + Sync {
     async fn lookup(&self, id: FileID) -> Result<Option<String>>;
+
+    /// Return exact additional records only if they extend `prior` to
+    /// `current`. The local version number is a seek hint, not a proof.
+    async fn verified_suffix(
+        &self,
+        id: FileID,
+        prior: &str,
+        after: u64,
+        current: &str,
+    ) -> Result<Option<Vec<crate::FileVersionInfo>>>;
 }
 
 /// Hint published by an incremental reduction provider while building a node's
@@ -202,6 +212,19 @@ impl ProviderContext {
     pub async fn table_series_identity(&self, id: FileID) -> Result<Option<String>> {
         match &self.series_identity {
             Some(lookup) => lookup.lookup(id).await,
+            None => Ok(None),
+        }
+    }
+
+    pub async fn verified_table_suffix(
+        &self,
+        id: FileID,
+        prior: &str,
+        after: u64,
+        current: &str,
+    ) -> Result<Option<Vec<crate::FileVersionInfo>>> {
+        match &self.series_identity {
+            Some(lookup) => lookup.verified_suffix(id, prior, after, current).await,
             None => Ok(None),
         }
     }

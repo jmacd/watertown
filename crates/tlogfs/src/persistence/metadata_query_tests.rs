@@ -2579,6 +2579,42 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
     );
 }
 
+#[tokio::test]
+async fn table_suffix_pushes_the_version_cursor_into_delta()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(
+        &mut persistence,
+        vec![row(id, 1), row(id, 3), row(id, 8), row(file, 9)],
+    )
+    .await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let versions = state
+        .committed_table_suffix(id, 3)
+        .await?
+        .expect("unique native versions");
+    assert_eq!(versions.iter().map(|v| v.version).collect::<Vec<_>>(), [8]);
+    let scans = scans.lock().expect("scans");
+    assert_eq!(scans.len(), 1, "{scans:?}");
+    let scan = &scans[0];
+    assert!(scan.filters.contains("version > Int64(3)"), "{scan:?}");
+    assert!(
+        !scan
+            .columns
+            .iter()
+            .any(|c| c == "content" || c == "bao_outboard"),
+        "{scan:?}"
+    );
+    Ok(())
+}
+
 // Plan 0112: separate discovering six heads from reading six known records.
 // This control uses only nonempty, single-writer table appends, one row each.
 #[tokio::test]

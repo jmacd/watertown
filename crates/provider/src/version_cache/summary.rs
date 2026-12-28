@@ -4,29 +4,69 @@
 
 //! One replaceable derived answer per physical table series and computation.
 
+use datafusion::prelude::DataFrame;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
-use tinyfs::{FileID, ProviderContext, Result, ResultExt};
+use std::time::{Duration, Instant};
+use tinyfs::{FileID, FileVersionInfo, ProviderContext, Result, ResultExt};
+
+#[derive(Serialize, Deserialize)]
+struct Prefix {
+    identity: String,
+    through: u64,
+    schema: String,
+}
+
+impl Prefix {
+    // A suffix provider sees only the added files. Use it only when it
+    // exposes the same schema as a full read, including older columns.
+    fn capture(identity: &str, versions: &[FileVersionInfo]) -> Option<Self> {
+        let mut schema = None;
+        let mut through = 0;
+        for v in versions.iter().filter(|v| v.size > 0) {
+            let fingerprint = v
+                .extended_metadata
+                .as_ref()?
+                .series_schema_fingerprint
+                .as_ref()?;
+            if schema.is_some_and(|s| s != fingerprint) || v.version <= through || v.occurrence != 0
+            {
+                return None;
+            }
+            schema = Some(fingerprint);
+            through = v.version;
+        }
+        Some(Self {
+            identity: identity.to_owned(),
+            through,
+            schema: schema?.clone(),
+        })
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     input: String,
     result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<Prefix>,
     checksum: String,
 }
 
 impl Checkpoint {
-    fn checksum(input: &str, result: &str) -> String {
+    fn checksum(&self) -> Result<String> {
         let mut hash = blake3::Hasher::new();
-        hash.update(input.as_bytes())
-            .update(result.as_bytes())
-            .finalize()
-            .to_hex()
-            .to_string()
+        _ = hash
+            .update(self.input.as_bytes())
+            .update(self.result.as_bytes());
+        if let Some(prefix) = &self.prefix {
+            _ = hash.update(&serde_json::to_vec(prefix).map_other_context("encode table prefix")?);
+        }
+        Ok(hash.finalize().to_hex().to_string())
     }
 
-    async fn read<T: DeserializeOwned>(path: &Path, input: &str) -> Result<Option<T>> {
+    async fn read(path: &Path) -> Result<Option<Self>> {
         let bytes = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -39,17 +79,17 @@ impl Checkpoint {
         };
         let saved: Self = serde_json::from_slice(&bytes)
             .map_other_context(format!("decode table summary {}", path.display()))?;
-        if saved.checksum != Self::checksum(&saved.input, &saved.result) {
+        if saved.checksum != saved.checksum()? {
             return Err(tinyfs::Error::Other(format!(
                 "table summary checksum mismatch at {}",
                 path.display()
             )));
         }
-        if saved.input != input {
-            return Ok(None);
-        }
-        serde_json::from_str(&saved.result)
-            .map(Some)
+        Ok(Some(saved))
+    }
+
+    fn decode<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
+        serde_json::from_str(&self.result)
             .map_other_context(format!("decode result from {}", path.display()))
     }
 }
@@ -64,37 +104,151 @@ pub async fn table_summary<T: Serialize + DeserializeOwned>(
     recipe: &impl Serialize,
     fold: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
+    cached_summary(context, id, name, recipe, |_, _| async move {
+        Ok((fold().await?, None))
+    })
+    .await
+    .map(|(value, _)| value)
+}
+
+/// Discovery work before the caller decodes any rows.
+#[derive(Default, Debug)]
+pub struct SummaryWork {
+    /// Time spent finding the pinned parent commit and looking up the node.
+    pub identity_elapsed: Duration,
+    /// Version descriptions presented to the planner, including a rejected split.
+    pub versions: usize,
+    pub resumed: bool,
+}
+
+/// Physical appends need not be in the consumer's logical order. A fold can
+/// decline the split without turning a failed read into a retry.
+pub enum Fold<T> {
+    Complete(T),
+    Replay,
+}
+
+/// Fold a complete table or extend a saved result with a verified, schema-
+/// compatible suffix. Return `Replay` if the new rows affect the old result
+/// in a way that requires the full history.
+pub async fn incremental_table_summary<T: Serialize + DeserializeOwned, F>(
+    context: &ProviderContext,
+    id: FileID,
+    name: &str,
+    recipe: &impl Serialize,
+    mut fold: impl FnMut(Option<T>, DataFrame) -> F,
+) -> Result<(T, SummaryWork)>
+where
+    F: Future<Output = Result<Fold<T>>> + Send,
+{
+    let mut work = SummaryWork::default();
+    let stats = &mut work;
+    let (result, elapsed) =
+        cached_summary(context, id, name, recipe, |identity, saved| async move {
+            if let (Some(identity), Some((prior, prefix))) = (identity.as_deref(), saved) {
+                if let Some(versions) = context
+                    .verified_table_suffix(id, &prefix.identity, prefix.through, identity)
+                    .await?
+                {
+                    stats.versions += versions.len();
+                    if let Some(next) = Prefix::capture(identity, &versions)
+                        && next.schema == prefix.schema
+                        && let Fold::Complete(value) =
+                            fold(Some(prior), frame(context, id, &versions).await?).await?
+                    {
+                        stats.resumed = true;
+                        return Ok((value, Some(next)));
+                    }
+                }
+                log::info!(
+                    "table summary {name} for {id}: cannot extend the saved fold; replaying"
+                );
+            }
+            let versions = context.persistence.list_file_versions(id).await?;
+            stats.versions += versions.len();
+            let prefix = identity
+                .as_deref()
+                .and_then(|key| Prefix::capture(key, &versions));
+            let frame = frame(context, id, &versions).await?;
+            match fold(None, frame).await? {
+                Fold::Complete(value) => Ok((value, prefix)),
+                Fold::Replay => Err(tinyfs::Error::Other(format!(
+                    "table summary {name} for {id} requested replay of a full scan"
+                ))),
+            }
+        })
+        .await?;
+    work.identity_elapsed = elapsed;
+    Ok((result, work))
+}
+
+async fn frame(
+    context: &ProviderContext,
+    id: FileID,
+    versions: &[FileVersionInfo],
+) -> Result<DataFrame> {
+    let table = crate::table_creation::summary_provider(id, context, versions)
+        .await
+        .map_other()?;
+    context.datafusion_session.read_table(table).map_other()
+}
+
+async fn cached_summary<T: Serialize + DeserializeOwned, F>(
+    context: &ProviderContext,
+    id: FileID,
+    name: &str,
+    recipe: &impl Serialize,
+    fold: impl FnOnce(Option<String>, Option<(T, Prefix)>) -> F,
+) -> Result<(T, Duration)>
+where
+    F: Future<Output = Result<(T, Option<Prefix>)>>,
+{
     let (Some(dir), Some(coherence)) = (context.cache_dir(), context.persistence.coherence_state())
     else {
-        return fold().await;
+        return Ok((fold(None, None).await?.0, Duration::ZERO));
     };
     let generation = coherence.generation();
-    let Some(identity) = context.table_series_identity(id).await? else {
-        return fold().await;
+    let start = Instant::now();
+    let identity = context.table_series_identity(id).await?;
+    let elapsed = start.elapsed();
+    let Some(identity) = identity else {
+        return Ok((fold(None, None).await?.0, elapsed));
     };
     let scope =
         serde_json::to_vec(&(id.to_string(), name)).map_other_context("table summary scope")?;
     let path = dir.join(format!("summary_{}.json", blake3::hash(&scope).to_hex()));
-    let input = serde_json::to_vec(&(id.to_string(), name, recipe, identity))
-        .map_other_context("table summary identity")?;
-    let input = blake3::hash(&input).to_hex().to_string();
-    if let Some(result) = Checkpoint::read(&path, &input).await? {
-        coherence.ensure_generation(generation)?;
-        return Ok(result);
+    let key = |identity: &str| -> Result<String> {
+        let bytes = serde_json::to_vec(&(id.to_string(), name, recipe, identity))
+            .map_other_context("table summary identity")?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    };
+    let input = key(&identity)?;
+    let mut prior = None;
+    if let Some(mut saved) = Checkpoint::read(&path).await? {
+        if saved.input == input {
+            coherence.ensure_generation(generation)?;
+            return Ok((saved.decode(&path)?, elapsed));
+        }
+        if let Some(prefix) = saved.prefix.take()
+            && saved.input == key(&prefix.identity)?
+        {
+            prior = Some((saved.decode(&path)?, prefix));
+        }
     }
 
-    log::debug!("table summary {name} for {id}: no matching checkpoint; reading the series");
-    let value = fold().await?;
+    let (value, prefix) = fold(Some(identity), prior).await?;
     coherence.ensure_generation(generation)?;
     let result = serde_json::to_string(&value).map_other_context("encode table summary")?;
-    let saved = Checkpoint {
-        checksum: Checkpoint::checksum(&input, &result),
+    let mut saved = Checkpoint {
+        checksum: String::new(),
         input,
         result,
+        prefix,
     };
+    saved.checksum = saved.checksum()?;
     super::write_cache_json(&path, &saved)
         .await
         .map_other_context(format!("save table summary {}", path.display()))?;
     coherence.ensure_generation(generation)?;
-    Ok(value)
+    Ok((value, elapsed))
 }

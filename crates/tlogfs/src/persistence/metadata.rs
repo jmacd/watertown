@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{InnerState, error_utils};
+use super::{InnerState, State, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -73,6 +73,49 @@ const VERSION_METADATA_COLUMNS: &str = "file_type, timestamp, version, blake3, s
 
 /// Upper bound on node ids in one batched version-listing predicate.
 const LIST_VERSIONS_BATCH_NODES: usize = 512;
+
+enum VersionFilter {
+    All,
+    Exact(u64),
+    After(u64),
+}
+
+impl State {
+    /// Candidate suffix for a native table. The caller must verify its
+    /// logical membership before reusing a prefix from another snapshot.
+    pub async fn committed_table_suffix(
+        &self,
+        id: FileID,
+        after: u64,
+    ) -> TinyFSResult<Option<Vec<FileVersionInfo>>> {
+        let generation = self.coherence.generation();
+        if id.entry_type() != EntryType::TablePhysicalSeries || self.has_pending_content(id).await?
+        {
+            return Ok(None);
+        }
+        let inner = self.inner.lock().await;
+        let mut records = inner
+            .query_committed_version_metadata(id, VersionFilter::After(after))
+            .await?;
+        self.coherence.ensure_generation(generation)?;
+        records.sort_by_key(|r| r.version);
+        let mut versions = Vec::with_capacity(records.len());
+        let mut previous = after;
+        for row in records {
+            if row.file_type != EntryType::TablePhysicalSeries
+                || row.collapsed_from.is_some()
+                || row.collapsed_through.is_some()
+                || row.size.is_none()
+                || row.version as u64 <= previous
+            {
+                return Ok(None);
+            }
+            previous = row.version as u64;
+            versions.push(file_version_info_from_metadata(id, row)?);
+        }
+        Ok(Some(versions))
+    }
+}
 
 fn assert_listable(id: FileID) {
     assert!(
@@ -358,7 +401,9 @@ impl InnerState {
     ) -> TinyFSResult<Vec<FileVersionInfo>> {
         debug!("list_file_versions called for id={id}");
         assert_listable(id);
-        let records = self.query_committed_version_metadata(id, None).await?;
+        let records = self
+            .query_committed_version_metadata(id, VersionFilter::All)
+            .await?;
         self.finish_version_listing(id, records).await
     }
 
@@ -504,7 +549,7 @@ impl InnerState {
             .collect();
         if candidates.is_empty() {
             candidates = self
-                .query_committed_version_metadata(id, Some(name.version))
+                .query_committed_version_metadata(id, VersionFilter::Exact(name.version))
                 .await?;
         }
         let Some(record) = tinyfs::persistence::select_record(name, candidates, |record| {
@@ -521,10 +566,13 @@ impl InnerState {
     async fn query_committed_version_metadata(
         &self,
         id: FileID,
-        version: Option<u64>,
+        filter: VersionFilter,
     ) -> TinyFSResult<Vec<VersionMetadata>> {
-        let selection =
-            version.map_or_else(String::new, |version| format!(" AND version = {version}"));
+        let selection = match filter {
+            VersionFilter::All => String::new(),
+            VersionFilter::Exact(version) => format!(" AND version = {version}"),
+            VersionFilter::After(version) => format!(" AND version > {version}"),
+        };
         self.query_oplog_rows(&format!(
             "SELECT {VERSION_METADATA_COLUMNS} \
              FROM delta_table WHERE pond_id = '{}' AND part_id = '{}' AND node_id = '{}'{selection}",
