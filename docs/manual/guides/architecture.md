@@ -177,6 +177,12 @@ the bytes it just committed. Losing the receipt costs a lookup in the
 committed log. Losing the export costs a replay. Neither changes the
 committed data.
 
+To append a checkpoint, the writer reads `{POND}/tlog/checkpoints`
+backwards to the last complete line. A larger checkpoint replaces any
+unfinished line at the end. A malformed last complete line stops the
+history append. Use `pond tlog verify` during periodic maintenance to
+check the entire history, including older records.
+
 ### What the reader still has to find
 
 The manifest identifies the **ordered contents of one series**. Its

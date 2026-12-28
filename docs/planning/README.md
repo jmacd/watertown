@@ -279,6 +279,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Publishing one commit](0112-ordered-appends/README.md#publishing-one-commit) reuses the committed bytes when the transparency-log checkpoint, parent and Delta snapshot match the previous export receipt. Recovery still reads the authoritative commit log.
 
+[Appending a checkpoint](0112-ordered-appends/README.md#appending-a-checkpoint) reads only the last complete record and any torn suffix. `pond tlog verify` checks the entire history.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |

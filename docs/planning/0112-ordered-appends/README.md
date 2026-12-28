@@ -31,7 +31,8 @@ step. The branch now uses Delta file statistics to narrow that scan,
 [reuses the writer's metadata](#reserving-the-next-version) for allocation
 and [checks a suffix of the byte stream](#resuming-a-byte-stream)
 before reading older revisions. After commit, [a matching export](#publishing-one-commit)
-can reuse the new leaf without recounting the log.
+can reuse the new leaf without recounting the log. [Checkpoint publication](#appending-a-checkpoint)
+reads the end of the local history; verification reads the whole file.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -315,8 +316,28 @@ The comparison starts the Delta meter after local commit and suppresses
 factory dispatch. It requires zero data-store GETs on a match, positive
 reads after receipt loss or damage, and identical tile leaves to a full
 read in every case. CI results are pending. The meter excludes local
-files: [checkpoint publication](../../../crates/sync-store/src/tlog/checkpoint.rs)
-still reads the full `checkpoints` history before appending a line.
+files: at that revision, checkpoint publication still read the full
+`checkpoints` history before appending a line.
+
+### Appending a checkpoint
+
+**2026-12-28 UTC.** [0107](../0107-cleanup-dec-2026/debt-ledger.md#1-errors-that-become-ordinary-results)
+distinguished a torn final line from a malformed complete record.
+[`2dc0e583`](https://github.com/jmacd/watertown/commit/2dc0e5832caab64314199fa07e29313069b2fd3a)
+separates the decision to append from a full history check.
+
+Both [tile writers](../../../crates/sync-store/src/tlog/tiles.rs) use
+[the same history append](../../../crates/sync-store/src/tlog/checkpoint.rs).
+It reads backwards in 1 KiB blocks until it can parse the last complete
+line. A malformed last record stops the append. A repeated or smaller
+size leaves the file alone, including any torn suffix. A larger size
+replaces only that suffix and adds one line. The comparison requires
+one block at both 100 and 1,000 ordinary checkpoints.
+
+Earlier malformed lines remain visible to [full inspection and verification](../../../crates/cmd/src/commands/tlog.rs).
+Run `pond tlog verify` periodically to check each earlier checkpoint
+against the current tree. Routine publication leaves those checks to
+the verifier.
 
 ## Reestablishing a single writer
 
