@@ -5,6 +5,7 @@
 //! Steward Transaction Guard - Wraps tlogfs transaction with audit logging
 
 mod post_commit;
+mod recording;
 mod reserved_nodes;
 
 use crate::{
@@ -34,6 +35,7 @@ struct PreparedCommit {
 pub struct StewardTransactionGuard<'a> {
     /// The underlying tlogfs transaction guard
     data_tx: Option<TransactionGuard<'a>>,
+    trace: recording::Trace,
     txn_meta: PondTxnMetadata,
     /// Transaction type: read or write
     transaction_type: TransactionType,
@@ -88,6 +90,7 @@ impl<'a> StewardTransactionGuard<'a> {
     ) -> Self {
         Self {
             data_tx: Some(data_tx),
+            trace: recording::Trace::begin(control_table, txn_meta, transaction_type, None),
             txn_meta: txn_meta.clone(),
             transaction_type,
             control_table,
@@ -281,16 +284,20 @@ impl<'a> StewardTransactionGuard<'a> {
     /// Use this when an error occurs that should be recorded in the control table
     pub async fn abort(mut self, error: impl std::fmt::Display) -> StewardError {
         let error_msg = error.to_string();
-        self.rollback(&error_msg).await;
+        self.rollback(&error_msg, "caller").await;
         StewardError::Aborted(error_msg)
     }
 
-    pub(crate) async fn abort_preserving(mut self, error: StewardError) -> StewardError {
-        self.rollback(&error.to_string()).await;
+    pub(crate) async fn abort_preserving(self, error: StewardError) -> StewardError {
+        self.abort_at(error, "caller").await
+    }
+
+    async fn abort_at(mut self, error: StewardError, stage: &str) -> StewardError {
+        self.rollback(&error.to_string(), stage).await;
         error
     }
 
-    async fn rollback(&mut self, error_msg: &str) {
+    async fn rollback(&mut self, error_msg: &str, stage: &str) {
         let duration_ms = self.start_time.elapsed().as_millis() as i64;
         debug!(
             "Aborting steward transaction {} (seq={}): {}",
@@ -310,6 +317,7 @@ impl<'a> StewardTransactionGuard<'a> {
                 )
                 .await
         {
+            self.trace.audit_failed("abort");
             log::error!("Failed to record transaction failure: {}", e);
         }
 
@@ -319,6 +327,7 @@ impl<'a> StewardTransactionGuard<'a> {
         }
         self.committed = true; // Mark as handled to avoid Drop warning
         drop(self.data_tx.take());
+        self.trace.stopped("aborted", stage);
     }
 
     pub(crate) fn expect_content_roots(
@@ -342,7 +351,10 @@ impl<'a> StewardTransactionGuard<'a> {
             })?;
             let (pending_records, modified_dirs) =
                 data_tx.state()?.pending_operation_counts_exact().await;
-            if pending_records > 0 || modified_dirs > 0 {
+            let reserve = pending_records > 0 || modified_dirs > 0;
+            self.trace
+                .pending(Some((pending_records, modified_dirs)), reserve);
+            if reserve {
                 prepared_commit = Some(
                     reserved_nodes::write_reserved_nodes(
                         data_tx,
@@ -460,7 +472,7 @@ impl<'a> StewardTransactionGuard<'a> {
             Ok(())
         };
         if let Err(error) = quiescent {
-            return Err(self.abort_preserving(error).await);
+            return Err(self.abort_at(error, "quiescence").await);
         }
 
         // Step 1: Transaction metadata was already provided at begin().
@@ -474,11 +486,11 @@ impl<'a> StewardTransactionGuard<'a> {
         // actually changed something get an index-node version; a read
         // transaction (or a no-op write) leaves it untouched.
         if let Err(error) = self.emit_pending_usage_after_real_change().await {
-            return Err(self.abort_preserving(error).await);
+            return Err(self.abort_at(error, "limiter_usage").await);
         }
         let prepared_commit = match self.prepare_commit().await {
             Ok(prepared) => prepared,
-            Err(error) => return Err(self.abort_preserving(error).await),
+            Err(error) => return Err(self.abort_at(error, "prepare").await),
         };
 
         // Step 2: Extract the underlying transaction guard and commit it.
@@ -492,6 +504,7 @@ impl<'a> StewardTransactionGuard<'a> {
         // Step 3: Record transaction lifecycle in control table based on result
         match commit_result {
             Ok((Some(new_version), persistence)) => {
+                self.trace.committed(new_version);
                 // Write transaction committed successfully; the version is
                 // the one the FinalizedCommit returned (D5.7a.2) rather
                 // than pre_commit_version + 1 arithmetic.
@@ -550,6 +563,7 @@ impl<'a> StewardTransactionGuard<'a> {
                     )
                     .await
                     .map_err(|e| {
+                        self.trace.audit_failed("commit");
                         StewardError::ControlTable(format!("Failed to record commit: {}", e))
                     })?;
                 info!(
@@ -588,18 +602,7 @@ impl<'a> StewardTransactionGuard<'a> {
                     crate::limiter_usage::drop_emitted(self.control_table, emitted).await;
                 }
 
-                if self.suppress_post_commit || self.control_table.post_commit_dispatch_suppressed()
-                {
-                    debug!(
-                        "Steward transaction {} suppresses post-commit factories and remote push \
-                         (transaction={}, persistent={})",
-                        self.txn_meta.user.txn_id,
-                        self.suppress_post_commit,
-                        self.control_table.post_commit_dispatch_suppressed()
-                    );
-                } else {
-                    self.post_commit().dispatch(persistence).await?;
-                }
+                self.dispatch_post_commit(Some(persistence)).await?;
 
                 Ok(Some(new_version))
             }
@@ -608,10 +611,12 @@ impl<'a> StewardTransactionGuard<'a> {
                 // that produced no changes).  Reads no longer leave audit
                 // rows in the control table; only write-no-ops do.
                 if self.transaction_type == TransactionType::Write {
+                    self.trace.unchanged();
                     self.control_table
                         .record_completed(&self.txn_meta, self.transaction_type, duration_ms)
                         .await
                         .map_err(|e| {
+                            self.trace.audit_failed("completion");
                             StewardError::ControlTable(format!(
                                 "Failed to record completion: {}",
                                 e
@@ -623,16 +628,9 @@ impl<'a> StewardTransactionGuard<'a> {
                     );
                     self.committed = true;
                     local_complete();
-                    if !self.suppress_post_commit
-                        && !self.control_table.post_commit_dispatch_suppressed()
-                    {
-                        // A prior local commit may have succeeded while its
-                        // publication failed. Retrying a now-idempotent source
-                        // run must retry that pending push even when it makes
-                        // no new local changes.
-                        self.post_commit().push_remotes().await?;
-                    }
+                    self.dispatch_post_commit(None).await?;
                 } else {
+                    self.trace.read();
                     debug!(
                         "Read-only steward transaction {} completed (seq={})",
                         self.txn_meta.user.txn_id, self.txn_meta.txn_seq
@@ -642,6 +640,7 @@ impl<'a> StewardTransactionGuard<'a> {
                 Ok(None)
             }
             Err(e) => {
+                self.trace.stopped("failed", "commit");
                 // Transaction failed - record error (writes only; reads
                 // never recorded a Begin so there's nothing to terminate).
                 let error_msg = format!("{}", e);
@@ -656,6 +655,7 @@ impl<'a> StewardTransactionGuard<'a> {
                         )
                         .await
                         .map_err(|e| {
+                            self.trace.audit_failed("failure");
                             StewardError::ControlTable(format!("Failed to record failure: {}", e))
                         })?;
                 }
@@ -679,6 +679,7 @@ impl<'a> Deref for StewardTransactionGuard<'a> {
 impl<'a> Drop for StewardTransactionGuard<'a> {
     fn drop(&mut self) {
         if self.data_tx.is_some() && !self.committed {
+            self.trace.stopped("dropped", "guard");
             if self.transaction_type == TransactionType::Write {
                 *self.last_write_seq = self.txn_meta.txn_seq - 1;
             }

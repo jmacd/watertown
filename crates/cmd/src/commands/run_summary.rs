@@ -10,7 +10,7 @@ use std::time::Instant;
 
 pub(crate) mod recording;
 
-pub(super) use recording::{completed_transaction, observe};
+pub(super) use recording::observe;
 
 static FACTORY: OnceLock<String> = OnceLock::new();
 
@@ -56,11 +56,6 @@ impl RunPhases {
             since: Instant::now(),
             fields: String::new(),
         }
-    }
-
-    pub(super) fn setup(&mut self, tx: &steward::Transaction<'_>) {
-        self.enter("setup");
-        recording::transaction(tx);
     }
 
     pub(super) async fn abort(

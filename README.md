@@ -96,6 +96,22 @@ and `exception.cause` to its source. These diagnostics can include file
 paths and factory names. Automatic service recordings keep only the
 status for this field.
 
+For a Steward transaction, follow `watertown.transaction` back to the
+begin record with its pond ID, transaction ID and snapshot or proposed
+sequence. An aborted write can reuse a sequence. The prepare event reports
+the pending records and modified directories used to decide whether to
+write reserved nodes. `watertown.transaction.outcome` describes the local
+data result: `read`, `unchanged`, `committed`, `aborted`, `failed` or
+`dropped`. A committed Delta version is durable even if later bookkeeping
+or publication fails.
+
+Read `watertown.post_commit.factories` and `watertown.post_commit.remotes`
+on the same dispatch record. A no-change write can retry publication
+without running factories. An automatic factory's child write links to
+the parent's begin record through `watertown.transaction.parent`; match
+`watertown.post_commit.execution_sequence` within that parent to see the
+factory result separately from the child's data result.
+
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
 another log. Keep the objects in stream order so readers see definitions
