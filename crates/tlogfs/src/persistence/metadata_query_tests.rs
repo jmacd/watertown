@@ -117,6 +117,33 @@ fn row(id: FileID, version: i64) -> OplogEntry {
 }
 
 #[tokio::test]
+async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Result<(), TLogFSError>
+{
+    let (_dir, mut persistence, id) = fixture().await;
+    let pond = id.pond_id().to_string();
+    let part = id.part_id().to_string();
+    let node = id.node_id().to_string();
+    let floor = |table: &DeltaTable| latest_version_floor(table, &pond, &part, &node);
+    assert_eq!(floor(persistence.table())?, None);
+
+    let sibling = FileID::new_in_partition(id.part_id(), id.entry_type(), id.pond_id());
+    let mut foreign = row(id, 100);
+    foreign.pond_id = uuid7::uuid7().to_string();
+    let mut elsewhere = row(id, 200);
+    elsewhere.part_id = FileID::new_physical_dir_id(id.pond_id()).part_id();
+    commit_rows(
+        &mut persistence,
+        vec![row(id, 3), row(id, 7), row(sibling, 90), foreign, elsewhere],
+    )
+    .await;
+    let prior = persistence.table().clone();
+    commit_rows(&mut persistence, vec![row(id, 11)]).await;
+    assert_eq!(floor(&prior)?, Some(3));
+    assert_eq!(floor(persistence.table())?, Some(11));
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_reads_only_selected_payload_and_preserves_identity() {
     let (_dir, mut persistence, id) = fixture().await;
     let directory =

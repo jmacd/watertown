@@ -122,6 +122,8 @@ for count in 2 8 24; do
                 .lists, .heads, .gets, .ranges, .bytes] | join(" | ") + " |"
     ' "/tmp/reads-$count.json"
 done
+check 'jq -se "map(.[] | select(.phase == \"series identity\") | .commit_log) == [1,1,1]" /tmp/reads-{2,8,24}.json' \
+    "finding the tip reads one commit-log object at each history size"
 
 pond copy host:///tmp/history.csv /unrelated.csv
 sample measure sibling

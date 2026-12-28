@@ -219,46 +219,62 @@ struct LogLeaf {
     blake3: Option<String>,
 }
 
-/// Read exactly the latest committed reserved manifest-index pointer for one
-/// pond partition.
-///
-/// This avoids opening the index as a `FilePhysicalSeries`, whose generic read
-/// path would load every retained collapsed row before selecting the live one.
-pub(crate) async fn index_root_pointer_bytes(
+async fn latest_reserved_row<T: serde::de::DeserializeOwned>(
     table: deltalake::DeltaTable,
     pond_id: &str,
-) -> Result<Option<Vec<u8>>, StewardError> {
+    node: &str,
+    projection: &str,
+) -> Result<Option<T>, StewardError> {
+    let floor =
+        tlogfs::persistence::latest_version_floor(&table, pond_id, tinyfs::ROOT_UUID, node)?;
+    let predicate = floor.map_or_else(String::new, |v| format!(" AND version >= {v}"));
     let ctx = utilities::query_session::pond_session()?;
     let provider = table
         .table_provider()
         .await
         .map_err(|error| StewardError::DeltaLake(error.to_string()))?;
     let _ = ctx
-        .register_table("index_tip", provider)
+        .register_table("reserved_tip", provider)
         .map_err(|error| StewardError::DeltaLake(error.to_string()))?;
+    // Keep the top-one query: a newer file can lack statistics altogether.
     let sql = format!(
-        "SELECT version, content FROM index_tip WHERE pond_id = '{pond_id}' \
-         AND node_id = '{index}' ORDER BY version DESC LIMIT 1",
-        index = tinyfs::INDEX_NODE_UUID,
+        "SELECT {projection} FROM reserved_tip WHERE pond_id = '{pond_id}' \
+         AND node_id = '{node}'{predicate} ORDER BY version DESC LIMIT 1"
     );
+    let mut rows: Vec<T> = log_query(&ctx, &sql).await?;
+    match (rows.len(), floor) {
+        (0, None) => Ok(None),
+        (0, Some(version)) => Err(StewardError::Content(format!(
+            "pond {pond_id} node {node}: Delta statistics require a version >= {version}, but the snapshot returned none"
+        ))),
+        (1, _) => Ok(rows.pop()),
+        _ => Err(StewardError::Content(format!(
+            "pond {pond_id} node {node}: latest-version query returned multiple rows"
+        ))),
+    }
+}
+
+/// Read the latest committed reserved manifest-index pointer for one pond.
+pub(crate) async fn index_root_pointer_bytes(
+    table: deltalake::DeltaTable,
+    pond_id: &str,
+) -> Result<Option<Vec<u8>>, StewardError> {
     #[derive(serde::Deserialize)]
     struct IndexPointer {
         version: i64,
         content: Option<Vec<u8>>,
     }
-    let rows: Vec<IndexPointer> = log_query(&ctx, &sql).await?;
-    match rows.as_slice() {
-        [] => Ok(None),
-        [row] => row.content.clone().map(Some).ok_or_else(|| {
+    let row: Option<IndexPointer> =
+        latest_reserved_row(table, pond_id, tinyfs::INDEX_NODE_UUID, "version, content").await?;
+    row.map(|row| {
+        row.content.ok_or_else(|| {
             StewardError::Content(format!(
                 "manifest-index pointer at version {} has no content",
                 row.version
             ))
-        }),
-        _ => Err(StewardError::Content(
-            "bounded manifest-index query returned multiple rows".to_string(),
-        )),
-    }
+        })
+    })
+    .transpose()
 }
 
 /// The current tip of the commit-log node -- the hash of its last leaf's commit
@@ -269,43 +285,33 @@ pub(crate) async fn log_tip_commit_hash(
     data_path: &std::path::Path,
     pond_id: &str,
 ) -> Result<Option<ObjectHash>, StewardError> {
-    let ctx = utilities::query_session::pond_session()?;
-    let provider = table
-        .table_provider()
-        .await
-        .map_err(|error| StewardError::DeltaLake(error.to_string()))?;
-    let _ = ctx
-        .register_table("log_tip", provider)
-        .map_err(|error| StewardError::DeltaLake(error.to_string()))?;
-    let sql = format!(
-        "SELECT version, content, blake3 FROM log_tip WHERE pond_id = '{pond_id}' \
-         AND node_id = '{log}' ORDER BY version DESC LIMIT 1",
-        log = tinyfs::LOG_NODE_UUID,
-    );
-    let rows: Vec<LogLeaf> = log_query(&ctx, &sql).await?;
-    match rows.as_slice() {
-        [] => Ok(None),
-        [row] => match (&row.content, &row.blake3) {
-            (Some(bytes), _) => log_tip_hash(bytes),
-            (None, Some(blake3)) => {
-                let bytes = tlogfs::large_files::read_external_bytes(data_path, blake3)
-                    .await
-                    .map_err(|error| {
-                        StewardError::Content(format!(
-                            "read external commit-log tip at version {} ({blake3}): {error}",
-                            row.version
-                        ))
-                    })?;
-                log_tip_hash(&bytes)
-            }
-            (None, None) => Err(StewardError::Content(format!(
-                "commit-log tip at version {} has neither inline content nor an external blob hash",
-                row.version
-            ))),
-        },
-        _ => Err(StewardError::Content(
-            "bounded commit-log tip query returned multiple rows".to_string(),
-        )),
+    let row: Option<LogLeaf> = latest_reserved_row(
+        table,
+        pond_id,
+        tinyfs::LOG_NODE_UUID,
+        "version, content, blake3",
+    )
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    match (&row.content, &row.blake3) {
+        (Some(bytes), _) => log_tip_hash(bytes),
+        (None, Some(blake3)) => {
+            let bytes = tlogfs::large_files::read_external_bytes(data_path, blake3)
+                .await
+                .map_err(|error| {
+                    StewardError::Content(format!(
+                        "read external commit-log tip at version {} ({blake3}): {error}",
+                        row.version
+                    ))
+                })?;
+            log_tip_hash(&bytes)
+        }
+        (None, None) => Err(StewardError::Content(format!(
+            "commit-log tip at version {} has neither inline content nor an external blob hash",
+            row.version
+        ))),
     }
 }
 
@@ -458,6 +464,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(all.len(), 3);
+        let expected = Commit::decode(all.last().expect("latest leaf")).unwrap();
+        assert_eq!(
+            log_tip_commit_hash(table.clone(), &pond_path.join("no-blobs"), &pond_id)
+                .await
+                .unwrap(),
+            Some(expected.hash()),
+        );
+        let pointer = index_root_pointer_bytes(table.clone(), &pond_id)
+            .await
+            .unwrap()
+            .expect("index");
+        assert_eq!(
+            sync_store::content::decode_manifest_root(&pointer).unwrap(),
+            expected.manifest_root
+        );
         // The first leaf cannot be read from this path. Reading all payloads and
         // slicing afterward would fail even on a caught-up or one-leaf export.
         let no_blobs = temp_dir.path().join("no-blobs");

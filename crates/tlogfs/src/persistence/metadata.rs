@@ -17,6 +17,57 @@ use tinyfs::{
     EntryType, FileID, FileVersionInfo, NodeMetadata, RecordName, Result as TinyFSResult, ResultExt,
 };
 
+/// A lower limit for an unfiltered latest-version lookup in this exact
+/// committed snapshot. A miss says nothing about whether the node exists.
+pub fn latest_version_floor(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    node: &str,
+) -> Result<Option<i64>, TLogFSError> {
+    // Inspect only cached Add actions. Their order can affect pruning, never
+    // the answer. Limit metadata work even for absent or rarely updated nodes.
+    const MAX_HINT_FILES: usize = 64;
+    let files = table.snapshot()?.snapshot().try_log_data()?;
+    let mut floor = None;
+    for file in files.iter().take(MAX_HINT_FILES) {
+        let values = file.partition_values_map();
+        if values.get("pond_id").and_then(Option::as_deref) != Some(pond)
+            || values.get("part_id").and_then(Option::as_deref) != Some(partition)
+            || file.deletion_vector_descriptor().is_some()
+        {
+            continue;
+        }
+        let Some(raw) = file.stats() else {
+            continue;
+        };
+        let stats: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+            TLogFSError::Internal(format!(
+                "decode Delta statistics for {}: {error}",
+                file.path()
+            ))
+        })?;
+        if let Some(version) = single_node_floor(&stats, node) {
+            floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+        }
+    }
+    Ok(floor)
+}
+
+fn single_node_floor(stats: &serde_json::Value, node: &str) -> Option<i64> {
+    // A nonempty file containing only this node proves at least one row
+    // reaches the minimum. A maximum can be a loose upper limit.
+    if stats["numRecords"].as_u64()? == 0
+        || stats["nullCount"]["node_id"].as_u64()? != 0
+        || stats["nullCount"]["version"].as_u64()? != 0
+        || stats["minValues"]["node_id"].as_str()? != node
+        || stats["maxValues"]["node_id"].as_str()? != node
+    {
+        return None;
+    }
+    stats["minValues"]["version"].as_i64()
+}
+
 #[derive(Deserialize)]
 pub(super) struct MetadataCandidate {
     version: i64,
@@ -608,5 +659,34 @@ impl InnerState {
             record.size = full.content.as_ref().map(|content| content.len() as i64);
         }
         file_version_info_from_metadata(id, record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_node_floor;
+    use serde_json::json;
+
+    #[test]
+    fn a_mixed_empty_or_unknown_file_cannot_establish_a_version() {
+        let stats = json!({
+            "numRecords": 2,
+            "minValues": {"node_id": "log", "version": 4},
+            "maxValues": {"node_id": "log", "version": 100},
+            "nullCount": {"node_id": 0, "version": 0}
+        });
+        assert_eq!(single_node_floor(&stats, "log"), Some(4));
+        for (path, value) in [
+            ("/numRecords", json!(0)),
+            ("/minValues/node_id", json!("index")),
+            ("/maxValues/node_id", json!("other")),
+            ("/nullCount/node_id", json!(1)),
+            ("/nullCount/version", json!(null)),
+            ("/minValues/version", json!(null)),
+        ] {
+            let mut uncertain = stats.clone();
+            *uncertain.pointer_mut(path).expect("fixture field") = value;
+            assert_eq!(single_node_floor(&uncertain, "log"), None, "{path}");
+        }
     }
 }
