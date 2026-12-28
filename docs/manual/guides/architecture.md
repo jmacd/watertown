@@ -161,6 +161,15 @@ that node can supply one from its minimum version. The reader keeps the
 latest-row query so newer files with missing statistics can still win.
 This works for the highest version, not the highest sensor timestamp.
 
+### Reopening the data table
+
+A Delta checkpoint describes the table's active files. Steward
+[periodically writes one](operations.md#housekeeping) so a fresh reader
+can reconstruct the snapshot from that checkpoint and newer commits.
+The checkpoint itself grows with the file inventory. Recovering each
+pond's transaction sequence is a separate read of retained commit
+metadata.
+
 ### How the transparency log follows a commit
 
 Each version of `.pond-commit-log` holds one commit object. After the

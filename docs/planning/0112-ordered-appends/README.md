@@ -35,6 +35,11 @@ before reading older revisions. After commit, [a matching export](#publishing-on
 can reuse the new leaf without recounting the log. [Checkpoint publication](#appending-a-checkpoint)
 reads the end of the local history; verification reads the whole file.
 
+**2026-12-28 UTC · [Reopening Delta](#reopening-delta).** The data-table
+snapshot still opened 9, 15 and 31 log files. Primary and factory writes
+now attempt a Delta checkpoint every ten versions. Sequence recovery
+on a fresh pond open still reads retained transaction metadata.
+
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
 [passed in CI at `2b2e4f4a`](https://github.com/jmacd/watertown/actions/runs/52223548460/job/161494815996).
@@ -172,7 +177,7 @@ visible even when the right row comes back.
 
 This measures requests at the Delta store, not disk-cache misses or the
 entire command. The initial pond open, control table, local manifest map,
-checkpoint file and sensor queries are outside the meter. The exact
+alert summary file and sensor queries are outside the meter. The exact
 payload phase reads one inline version directly; it does not price all
 the inner Parquet reads a SQL query might make.
 
@@ -251,6 +256,46 @@ At 24 transitions this took the lookup from 116 GETs to 3. The
 [next run at `8ca13fbd`](https://github.com/jmacd/watertown/actions/runs/52348101370/job/161908370546)
 reported the same counts. The one-file requirement applies to this
 layout. The reader can visit more files when the sample is less useful.
+
+### Reopening Delta
+
+**2026-12-28 UTC.** [0070's journal experiment](../0070-journal-memory/deltalake-efficiency.md)
+found 1,390 data log entries and no checkpoints. [0075](../0075-sync-cost/efficiency-priorities.md)
+described a checkpoint every ten versions. The [case 065 run at `071031e2`](https://github.com/jmacd/watertown/actions/runs/52350950638/job/161918160454)
+still opened 9, 15 and 31 files under `_delta_log`. With the additional
+size and collapse statistics, the last open read 189,630 bytes in 62 GETs.
+
+The [fixture](../../../crates/steward/tests/read_after_write/monitor.rs)
+and ordinary scoped writes commit through the transaction guard.
+The interval check lived behind [Ship::commit_transaction](../../../crates/steward/src/ship.rs),
+which requires another mutable borrow of the ship that lent out the guard.
+The [factory writer](../../../crates/steward/src/guard/post_commit/factories.rs)
+commits its own data transaction. Neither path reached the check.
+
+[`74ada87f`](https://github.com/jmacd/watertown/commit/74ada87fedf9ca2c8e83d0b589255c36f072c01b)
+keeps Delta's implicit expired-log cleanup out of [ordinary data appends](../../../crates/tlogfs/src/persistence/commit.rs).
+Creating a checkpoint can make older JSON commits eligible for deletion.
+[Explicit maintenance](../../manual/guides/operations.md#housekeeping)
+retains responsibility for cleanup and vacuum.
+
+[`eeebf389`](https://github.com/jmacd/watertown/commit/eeebf389535c4d158f5f590ba4f4db94b11e0277)
+shares [post-commit publication](../../../crates/steward/src/guard/post_commit.rs)
+between both writers. Under the write lock, after recording the durable
+commit, Steward applies the [existing interval](../../../crates/steward/src/maintenance.rs)
+to the finalized data Delta version. A failed checkpoint is reported
+separately. Reads and idle writes skip publication.
+
+Case 065 now distinguishes JSON commits and checkpoint Parquet files
+within the Delta log totals. The target is fewer than ten JSON files
+per reopen and one checkpoint at 8 and 24 transitions. The checkpoint
+still represents the active file inventory. Results are pending.
+
+The next measurement belongs in [pond open](../../../crates/steward/src/ship/bootstrap.rs).
+It opens the data table for identity and again for persistence.
+[Sequence recovery](../../../crates/tlogfs/src/persistence.rs) reads
+retained commit metadata to find the maximum sequence for each pond.
+A maintenance commit can lack a sequence, and a foreign import can
+advance a different pond. Preserve both cases when reducing that work.
 
 ### Reserving the next version
 

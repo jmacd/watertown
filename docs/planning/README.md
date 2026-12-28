@@ -273,6 +273,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) now uses the pinned Delta snapshot's minimum versions to exclude older files. The same case 065 probe opened one commit-log file at each size, reducing 116 GETs to 3 at 24 transitions.
 
+[Reopening Delta](0112-ordered-appends/README.md#reopening-delta) still opened 9, 15 and 31 log files. Both data writers now apply the ten-version checkpoint policy. Recovering transaction sequences remains separate from snapshot loading.
+
 [Reserving the next version](0112-ordered-appends/README.md#reserving-the-next-version) used to scan the same files again after the byte writer had read every version. The allocator now reuses those records, keeping the physical version distinct from the last live bytes.
 
 [Resuming a byte stream](0112-ordered-appends/README.md#resuming-a-byte-stream) uses Delta statistics on logical sizes and merges to seek one Bao block. The writer verifies live coverage after merges and pending writes, reading full metadata when needed.

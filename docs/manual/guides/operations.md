@@ -113,6 +113,13 @@ The file-backed example above exercises ordinary restore, not capsule import.
 
 ### Housekeeping
 
+When a primary or factory write commits data-table version 10, 20, 30
+and so on, Steward writes a Delta checkpoint under `data/_delta_log/`.
+A fresh snapshot can start there and replay the newer JSON commits.
+The write keeps the commit history. If checkpoint publication fails,
+Steward logs the failure and the data stays committed. The next scheduled
+attempt is at the next interval.
+
 `pond maintain` checkpoints and vacuums the local data and control tables.
 These operations serve different purposes:
 
