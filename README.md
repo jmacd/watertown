@@ -115,6 +115,7 @@ For repeated work, start with the decision and check the resulting work:
 
 | Question | Sprintr fields |
 |---|---|
+| Did `exec` write anything back? | `watertown.exec.decision` explains rejection, no change or staging. Each `watertown.exec.write` names an output and the bytes written. Check `watertown.transaction.outcome` for the commit. |
 | Did `pond cat` look up a node twice? | Group `watertown.oplog.phase` by `watertown.requested_by`. Compare the file, transaction and snapshot on distinct requests under `inspect cat input` and `resolve table provider`. |
 | Why did ingestion stop at this byte? | `watertown.ingest.decision` gives the selected range and `watertown.ingest.deferred_bytes`. Match the range to `watertown.ingest.versions_staged`, then check the transaction outcome. |
 | Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |

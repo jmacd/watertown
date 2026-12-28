@@ -8,8 +8,8 @@ Installing the image alone leaves capture off. [Testsuite recordings](#testsuite
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
 now support investigations from closed recordings. On the development
 branch, service and suite recordings share [one level of diagnostic
-detail](#diagnostic-coverage), including logfile byte ranges and the
-lookups before `pond cat` plans SQL. Comparison against new CI captures
+detail](#diagnostic-coverage), including `exec` output decisions, logfile
+byte ranges and the lookups before `pond cat` plans SQL. Comparison against new CI captures
 is pending.
 
 ## Progress and next steps
@@ -685,6 +685,16 @@ to check the following questions.
   In 213, [Sitegen validation](https://github.com/jmacd/watertown/commit/01e1765aa24e84ff7312599ae3459b1f7fa046fb)
   records `watertown.sitegen.check` with the source and target at the
   rejection site, even when the returned error loses that detail.
+- **Did the child write before it failed?** [Fixture 741](https://github.com/jmacd/watertown/issues/254)
+  passed with child exit 2 when the intended exit was 1. The [revised
+  fixtures](https://github.com/jmacd/watertown/commit/93a39be8eb3ef76a1e2296017f13cf9c0ebbdbd2)
+  reserve exit 42 for a verified write inside staging. Compare
+  `watertown.exec.exit_code` with `watertown.exec.decision`: expect
+  `discard_on_exit` in 741, `stage_changes` then `unchanged` in 740.
+  [Exec observations](https://github.com/jmacd/watertown/commit/145504c950f5bedf510739b6f41becc54ded1c8a)
+  distinguish the child's staging directory from [writes handed to the
+  transaction](../0104-exec-factory/README.md). In 744, check that
+  `watertown.exec.bytes_written` counts only the appended suffix.
 - **Where did ingestion resume?** [Logfile decisions](https://github.com/jmacd/watertown/commit/f9274d4ffe00814d53579c2a4357a2a0bc431012)
   record `[start_offset, end_offset)` and the bytes deferred at a partial
   line. In 056, compare the first staged end with the next append's start.
