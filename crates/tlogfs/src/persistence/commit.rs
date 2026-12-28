@@ -179,7 +179,7 @@ impl InnerState {
         // Build all Add actions for a single Delta commit
         use deltalake::kernel::Action;
         use deltalake::kernel::models::Add;
-        use deltalake::kernel::transaction::CommitBuilder;
+        use deltalake::kernel::transaction::{CommitBuilder, CommitProperties};
         use deltalake::protocol::SaveMode;
 
         let mut all_actions: Vec<Action> = Vec::new();
@@ -320,18 +320,19 @@ impl InnerState {
             predicate: None,
         };
 
-        let snapshot_ref: Option<&dyn deltalake::kernel::transaction::TableReference> = table
-            .snapshot()
-            .ok()
-            .map(|s| s as &dyn deltalake::kernel::transaction::TableReference);
-
-        // Build commit metadata (pond_txn)
-        let commit_metadata = metadata.to_delta_metadata();
-
-        let finalized = CommitBuilder::default()
+        // Delta otherwise attempts expired-log cleanup even with no checkpoint
+        // hook. Steward owns checkpoint publication and explicit retention.
+        let properties = CommitProperties::default()
+            .with_metadata(metadata.to_delta_metadata())
+            .with_create_checkpoint(false)
+            .with_cleanup_expired_logs(Some(false));
+        let finalized = CommitBuilder::from(properties)
             .with_actions(all_actions)
-            .with_app_metadata(commit_metadata)
-            .build(snapshot_ref, table.log_store().clone(), operation)
+            .build(
+                Some(table.snapshot()?),
+                table.log_store().clone(),
+                operation,
+            )
             .await?;
 
         debug!(

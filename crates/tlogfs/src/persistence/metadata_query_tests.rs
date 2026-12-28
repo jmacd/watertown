@@ -117,6 +117,29 @@ fn row(id: FileID, version: i64) -> OplogEntry {
 }
 
 #[tokio::test]
+async fn ordinary_append_preserves_expired_commit_history_after_a_checkpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, SystemTime};
+
+    let (_dir, mut persistence, id) = fixture().await;
+    let log = persistence.store_path().join("_delta_log");
+    let root = log.join(format!("{:020}.json", 1));
+    let original = std::fs::read(&root)?;
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    deltalake::checkpoints::create_checkpoint(persistence.table(), None).await?;
+
+    // Leave the checkpoint and its commit current, but make the preceding
+    // commits older than Delta's default 30-day retention.
+    let old = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    for version in 0..=1 {
+        std::fs::File::open(log.join(format!("{version:020}.json")))?.set_modified(old)?;
+    }
+    commit_rows(&mut persistence, vec![row(id, 2)]).await;
+    assert_eq!(std::fs::read(root)?, original);
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Result<(), TLogFSError>
 {
     let (_dir, mut persistence, id) = fixture().await;
