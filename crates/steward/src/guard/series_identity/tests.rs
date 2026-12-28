@@ -5,7 +5,7 @@
 use crate::{PondUserMetadata, Ship, StewardTransactionGuard};
 use arrow_array::{RecordBatch, record_batch};
 use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use tinyfs::{FileID, RecordName, ResultExt, arrow::ParquetExt};
@@ -23,7 +23,7 @@ fn one_row<T: serde::de::DeserializeOwned>(batch: &RecordBatch) -> tinyfs::Resul
     Ok(rows.remove(0))
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Decision {
     producer_seq: i64,
     timestamp: i64,
@@ -47,7 +47,7 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Heads {
     decision: Decision,
     observation: Decision,

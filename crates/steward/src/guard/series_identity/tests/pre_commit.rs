@@ -2,15 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{CUTOFF, Decision, Heads, Prefix, changes, one_row, seed_decisions};
+use super::{CUTOFF, Decision, Heads, Prefix, changes, files_read, one_row, seed_decisions};
 use crate::{PondUserMetadata, Ship};
 use arrow_array::record_batch;
-use provider::{DynamicFactory, FactoryContext, version_cache::table_summary};
+use provider::version_cache::{Fold, SummaryWork, incremental_table_summary, table_summary};
+use provider::{DynamicFactory, FactoryContext, ProviderContext};
 use serde::{Deserialize, Serialize};
-use tinyfs::{EntryType, ResultExt, arrow::ParquetExt};
+use tinyfs::{EntryType, FileID, ResultExt, WD, arrow::ParquetExt};
 
-const INPUT: &str = "/pressure.series";
-const OUTPUT: &str = "/alerts/pressure.series";
+const SERIES: &str = "pressure.series";
 const RECIPE: &str = "last-pressure-append";
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -36,34 +36,89 @@ static PRESSURE: DynamicFactory = DynamicFactory {
     apply_table_transform: None,
 };
 
+// Resolve the file identity from the directory without opening the series
+// before the provider has a chance to reuse its answer.
+async fn pressure_id(dir: &WD) -> tinyfs::Result<FileID> {
+    let entry = dir.entry(SERIES).await?.expect("pressure series");
+    assert!(entry.pond_id.is_none());
+    assert_eq!(entry.entry_type, EntryType::TablePhysicalSeries);
+    Ok(dir.node_path().id().child_id(entry.child_node_id))
+}
+
+async fn summary(ctx: &ProviderContext, id: FileID) -> tinyfs::Result<(Heads, SummaryWork)> {
+    incremental_table_summary(
+        ctx,
+        id,
+        "decision-heads",
+        &(1, CUTOFF),
+        |prior, frame| async move {
+            let mut rows = Vec::new();
+            for batch in frame.collect().await.map_other_context("read decisions")? {
+                let batch: Vec<Decision> =
+                    serde_arrow::from_record_batch(&batch).map_other_context("decode decisions")?;
+                rows.extend(batch);
+            }
+            rows.sort_unstable_by_key(|row| row.producer_seq);
+            let mut rows = rows.into_iter();
+            let mut heads = prior.unwrap_or_else(|| {
+                let first = rows.next().expect("seed decision");
+                Heads {
+                    decision: first,
+                    observation: first,
+                    through_cutoff: (first.timestamp <= CUTOFF).then_some(first),
+                }
+            });
+            for row in rows {
+                heads.append(row);
+            }
+            Ok(Fold::Complete(heads))
+        },
+    )
+    .await
+}
+
 async fn derive(ctx: FactoryContext) -> tinyfs::Result<()> {
     let root = ctx.root().await?;
-    let id = root.get_node_path(INPUT).await?.id();
+    let id = pressure_id(&root).await?;
     // One sample per append. The pending append must supersede the saved
     // answer even when its observation time precedes the committed sample.
     let sample: Sample = table_summary(&ctx.context, id, RECIPE, &1, async || {
-        one_row(&root.read_table_as_batch(INPUT).await?)
+        one_row(&root.read_table_as_batch(SERIES).await?)
     })
     .await?;
-    let prior: Decision = one_row(&root.read_table_as_batch(OUTPUT).await?)?;
+    let alerts = root.open_dir_path("/alerts").await?;
+    let (prior, _) = summary(&ctx.context, pressure_id(&alerts).await?).await?;
     let next = Decision {
         producer_seq: ctx.txn_seq,
         timestamp: sample.timestamp,
         active: sample.pressure < 20,
     };
-    if next.active != prior.active {
-        _ = root
-            .write_series_from_batch(OUTPUT, &next.batch(), None)
+    if next.active != prior.decision.active {
+        _ = alerts
+            .write_series_from_batch(SERIES, &next.batch(), None)
             .await?;
     }
     Ok(())
 }
 
-async fn saved_sample(ctx: &tinyfs::ProviderContext, id: tinyfs::FileID) -> tinyfs::Result<Sample> {
+async fn saved_sample(ctx: &ProviderContext, id: FileID) -> tinyfs::Result<Sample> {
     table_summary(ctx, id, RECIPE, &1, async || {
         panic!("the quiet hook did not save the committed reading")
     })
     .await
+}
+
+async fn check_saved_decisions(ctx: &ProviderContext, saved: &[Prefix]) -> tinyfs::Result<()> {
+    for answer in saved {
+        let (heads, work) = summary(ctx, answer.id).await?;
+        assert_eq!(
+            work.versions, 0,
+            "expected a saved decision for {}",
+            answer.id
+        );
+        assert_eq!(heads, answer.heads);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -89,9 +144,9 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
         record_batch!(("timestamp", Int64, [time]), ("pressure", Int64, [value]))
     };
     _ = root
-        .write_series_from_batch(INPUT, &reading(1000, 40)?, None)
+        .write_series_from_batch(SERIES, &reading(1000, 40)?, None)
         .await?;
-    let input = root.get_node_path(INPUT).await?.id();
+    let input = pressure_id(&root).await?;
     _ = tx.commit().await?;
 
     let tx = ship
@@ -106,24 +161,45 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
         40
     );
     let mut saved = Prefix::capture(&tx, &files).await?;
+    for answer in &saved {
+        let (heads, _) = summary(&tx.provider_context()?, answer.id).await?;
+        assert_eq!(heads, answer.heads);
+    }
     let previous = saved[0].heads.observation;
     let sequence = tx.txn_meta().txn_seq;
     _ = tx
         .root()
         .await?
-        .write_series_from_batch(INPUT, &reading(CUTOFF, 10)?, None)
+        .write_series_from_batch(SERIES, &reading(CUTOFF, 10)?, None)
         .await?;
     assert!(tx.commit().await?.is_some());
     drop(ship);
 
     let mut ship = Ship::open_pond(&path).await?;
     assert_eq!(ship.last_write_seq(), sequence);
+    let metrics = ship.meter_data_reads().await?;
     let tx = ship
         .begin_write_with_hooks(&meta, &["pressure"], now)
         .await?;
+    metrics.reset();
     assert_eq!(tx.commit().await?, None);
+    let resumed = metrics.snapshot();
+    assert_eq!(files_read(&resumed, files[0].node_id()), 1, "{resumed:?}");
+    for id in &files[1..] {
+        assert_eq!(files_read(&resumed, id.node_id()), 0, "{resumed:?}");
+    }
 
-    let metrics = ship.meter_data_reads().await?;
+    let tx = ship
+        .begin_write_with_hooks(&meta, &["pressure"], now)
+        .await?;
+    metrics.reset();
+    assert_eq!(tx.commit().await?, None);
+    let repeat = metrics.snapshot();
+    assert_eq!(files_read(&repeat, tinyfs::LOG_NODE_UUID), 1, "{repeat:?}");
+    for id in files.iter().chain([&input]) {
+        assert_eq!(files_read(&repeat, id.node_id()), 0, "{repeat:?}");
+    }
+
     let tx = ship.begin_read(&meta).await?;
     let changed = changes(&tx, &saved, &metrics).await?;
     let [(0, current)] = changed.as_slice() else {
@@ -151,6 +227,7 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
     assert_eq!(saved[0].heads.observation, previous);
     assert_eq!(saved[0].heads.through_cutoff, Some(late));
     assert!(saved[1].heads.decision.active);
+    check_saved_decisions(&tx.provider_context()?, &saved).await?;
     for answer in saved {
         assert_eq!(
             Heads::replay(&tx, answer.id).await?,
