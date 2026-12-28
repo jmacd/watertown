@@ -7,7 +7,7 @@
 mod factories;
 mod remotes;
 
-use super::StewardTransactionGuard;
+use super::{StewardTransactionGuard, recording::Trace};
 use crate::{PondTxnMetadata, StewardError, control_table::ControlTable};
 use std::path::Path;
 
@@ -15,26 +15,50 @@ pub(super) struct PostCommit<'a> {
     pond_path: &'a Path,
     txn_meta: &'a PondTxnMetadata,
     control_table: &'a mut ControlTable,
+    trace: Trace,
 }
 
 impl StewardTransactionGuard<'_> {
-    pub(super) fn post_commit(&mut self) -> PostCommit<'_> {
-        PostCommit {
+    pub(super) async fn dispatch_post_commit(
+        &mut self,
+        changed: Option<&mut tlogfs::OpLogPersistence>,
+    ) -> Result<(), StewardError> {
+        let persistent = self.control_table.post_commit_dispatch_suppressed();
+        if self.suppress_post_commit || persistent {
+            log::debug!(
+                "Steward transaction {} suppresses post-commit factories and remote push \
+                 (transaction={}, persistent={})",
+                self.txn_meta.user.txn_id,
+                self.suppress_post_commit,
+                persistent
+            );
+            let policy = if self.suppress_post_commit {
+                "transaction_suppressed"
+            } else {
+                "pond_suppressed"
+            };
+            self.trace.dispatch(policy, "skipped", "skipped");
+            return Ok(());
+        }
+
+        let mut post = PostCommit {
             pond_path: &self.pond_path,
             txn_meta: &self.txn_meta,
             control_table: self.control_table,
-        }
-    }
-}
+            trace: self.trace,
+        };
+        let Some(persistence) = changed else {
+            // Even an idempotent retry must publish a previously unpushed commit.
+            let remotes = post.push_remotes().await;
+            self.trace.dispatch("retry", "skipped", status(&remotes));
+            return remotes;
+        };
 
-impl PostCommit<'_> {
-    pub(super) async fn dispatch(
-        &mut self,
-        persistence: &mut tlogfs::OpLogPersistence,
-    ) -> Result<(), StewardError> {
-        let factories = self.run_factories(persistence).await;
+        let factories = post.run_factories(persistence).await;
         // A failed factory must not keep an already-durable commit from reaching backup.
-        let remotes = self.push_remotes().await;
+        let remotes = post.push_remotes().await;
+        self.trace
+            .dispatch("commit", status(&factories), status(&remotes));
         match (factories, remotes) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -44,4 +68,8 @@ impl PostCommit<'_> {
             ))),
         }
     }
+}
+
+fn status(result: &Result<(), StewardError>) -> &'static str {
+    if result.is_ok() { "ok" } else { "failed" }
 }

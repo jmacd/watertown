@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sprintr_prototype::{Instrument, attributes, info, span};
-use utilities::recording::{active, best_effort, span_role};
+use utilities::recording::{active, span_role};
 
 attributes! {
     /// Run that requested the work, even inside another operation
@@ -18,14 +18,6 @@ attributes! {
     pub(super) phase: str = "watertown.run.phase";
     /// Wall time spent in this stage, in microseconds
     pub(super) elapsed_us: u64 = "watertown.run.elapsed_us";
-    /// UUID of the pond on which the transaction started
-    pond_id: str = "watertown.pond.id";
-    /// UUID of this attempt, independent of the write sequence
-    transaction_id: str = "watertown.transaction.id";
-    /// Current snapshot for reads or proposed sequence for writes
-    sequence: u64 = "watertown.transaction.sequence";
-    /// Delta version returned by a changed write
-    delta_version: u64 = "watertown.transaction.delta_version";
 }
 
 tokio::task_local! {
@@ -72,49 +64,6 @@ pub(super) fn registered_name(name: &str) -> &'static str {
 pub(super) fn resolved_factory(name: &str) {
     if active() {
         info!("resolved factory {}", factory = registered_name(name));
-    }
-}
-
-pub(super) fn transaction(tx: &steward::Transaction<'_>) {
-    if !active() {
-        return;
-    }
-    let Some(guard) = tx.as_pond() else { return };
-    let meta = guard.txn_meta();
-    let Some(seq) = best_effort(u64::try_from(meta.txn_seq)) else {
-        return;
-    };
-    let pond = guard.control_table().pond_id_uuid().to_string();
-    let id = meta.user.txn_id.to_string();
-    if guard.is_read_transaction() {
-        info!(
-            "read {} on pond {} at snapshot {}",
-            transaction_id = id,
-            pond_id = pond,
-            sequence = seq
-        );
-    } else {
-        info!(
-            "write {} on pond {} proposed sequence {}",
-            transaction_id = id,
-            pond_id = pond,
-            sequence = seq
-        );
-    }
-}
-
-pub(crate) fn completed_transaction(version: Option<i64>, read_only: bool) {
-    if !active() {
-        return;
-    }
-    match version {
-        Some(version) => {
-            if let Some(version) = best_effort(u64::try_from(version)) {
-                info!("committed Delta version {}", delta_version = version);
-            }
-        }
-        None if read_only => info!("finished read snapshot"),
-        None => info!("write completed without changes"),
     }
 }
 

@@ -29,7 +29,7 @@ impl PostCommit<'_> {
     /// Failures do not roll back the already-durable local data commit, but
     /// they are returned after all configured remotes have been attempted so
     /// the caller cannot report a false success.
-    pub(in crate::guard) async fn push_remotes(&mut self) -> Result<(), StewardError> {
+    pub(super) async fn push_remotes(&mut self) -> Result<(), StewardError> {
         debug!("Starting post-commit /sys/remotes/* discovery");
 
         let (remotes, mut failures) = self.discover_sys_remotes().await.map_err(|error| {
@@ -52,6 +52,7 @@ impl PostCommit<'_> {
                 Ok(Some(v)) if !v.is_empty() => v,
                 Ok(_) => "push".to_string(),
                 Err(error) => {
+                    self.trace.remote(&name, "mode_error");
                     failures.push(format!("{name}: read mode: {error}"));
                     continue;
                 }
@@ -59,11 +60,13 @@ impl PostCommit<'_> {
             let mode = match crate::RemoteMode::parse(&mode_str) {
                 Ok(m) => m,
                 Err(e) => {
+                    self.trace.remote(&name, "mode_error");
                     failures.push(format!("{name}: invalid mode `{mode_str}`: {e}"));
                     continue;
                 }
             };
             if !mode.pushes() {
+                self.trace.remote(&name, "pull_only");
                 debug!(
                     "post-commit auto-push: skipping `{}` (mode={})",
                     name,
@@ -108,6 +111,7 @@ impl PostCommit<'_> {
         for (name, attachment) in to_push {
             match crate::remote_ref_is_acknowledged(ship, &attachment.url, "main").await {
                 Ok(true) => {
+                    self.trace.remote(&name, "already_acknowledged");
                     info!(
                         "post-commit auto-push: {} skipped; remote already acknowledged the \
                          current content tip",
@@ -117,6 +121,7 @@ impl PostCommit<'_> {
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    self.trace.remote(&name, "reconcile");
                     log::error!(
                         "post-commit auto-push: {} cannot validate local publication \
                          acknowledgement; reconciling against the remote: {}",
@@ -135,6 +140,7 @@ impl PostCommit<'_> {
                 match Box::pin(crate::storage_profile::prepare_storage(ship, &attachment)).await {
                     Ok(o) => o,
                     Err(e) => {
+                        self.trace.remote(&name, "storage_error");
                         failures.push(format!("{name}: bad storage options: {e}"));
                         continue;
                     }
@@ -145,6 +151,7 @@ impl PostCommit<'_> {
             let limit_spec = match attachment.resolved_limits() {
                 Ok(v) => v,
                 Err(e) => {
+                    self.trace.remote(&name, "limits_error");
                     failures.push(format!("{name}: bad limits: {e}"));
                     continue;
                 }
@@ -157,6 +164,7 @@ impl PostCommit<'_> {
             let mut limits = match Box::pin(crate::LimiterSet::open(ship, &limit_spec)).await {
                 Ok(l) => l,
                 Err(e) => {
+                    self.trace.remote(&name, "limits_error");
                     failures.push(format!("{name}: could not bind limiters: {e}"));
                     continue;
                 }
@@ -177,6 +185,7 @@ impl PostCommit<'_> {
             // still spent what it spent, and an unattended retry every commit
             // would otherwise never be charged for its failures.
             if let Err(e) = limits.commit(ship.control_table_mut()).await {
+                self.trace.remote(&name, "usage_error");
                 failures.push(format!("{name}: failed to record limiter usage: {e}"));
             }
 
@@ -194,12 +203,16 @@ impl PostCommit<'_> {
                     )
                     .await
                     {
+                        self.trace.remote(&name, "ack_error");
                         failures.push(format!(
                             "{name}: pushed but failed to record acknowledgement: {e}"
                         ));
+                    } else {
+                        self.trace.remote(&name, "acknowledged");
                     }
                 }
                 Err(e) => {
+                    self.trace.remote(&name, "push_error");
                     failures.push(format!("{name}: {e}"));
                 }
             }
@@ -280,12 +293,14 @@ impl PostCommit<'_> {
             let mut reader = match root.async_reader_path(&cfg_path).await {
                 Ok(r) => r,
                 Err(e) => {
+                    self.trace.remote(&name, "open_error");
                     failures.push(format!("{name}: cannot read {}: {e}", cfg_path.display()));
                     continue;
                 }
             };
             let mut buf = Vec::new();
             if let Err(e) = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf).await {
+                self.trace.remote(&name, "read_error");
                 failures.push(format!("{name}: read error on {}: {e}", cfg_path.display()));
                 continue;
             }
@@ -293,6 +308,7 @@ impl PostCommit<'_> {
             match crate::RemoteAttachment::from_yaml_bytes(&buf) {
                 Ok(att) => out.push((name, att)),
                 Err(e) => {
+                    self.trace.remote(&name, "config_error");
                     failures.push(format!(
                         "{name}: invalid YAML in {}: {e}",
                         cfg_path.display()

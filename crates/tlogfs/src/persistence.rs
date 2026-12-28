@@ -1290,18 +1290,18 @@ impl State {
     /// Get count of pending operations (records + modified directories)
     ///
     /// This is used for diagnostics when a transaction is dropped without commit.
-    /// Returns (pending_records, modified_directories) counts.
+    /// Returns (0, 0) when the counts are unavailable.
     #[must_use]
     pub fn pending_operation_counts(&self) -> (usize, usize) {
-        // Use try_lock to avoid blocking in Drop - if locked, return (0,0) as unknown
-        match self.inner.try_lock() {
-            Ok(guard) => {
-                let record_count = guard.records.len();
-                let modified_dirs = guard.directories.values().filter(|d| d.modified).count();
-                (record_count, modified_dirs)
-            }
-            Err(_) => (0, 0), // Can't get counts if lock is held
-        }
+        self.try_pending_operation_counts().unwrap_or_default()
+    }
+
+    /// Observe pending records and modified directories without waiting for the state lock.
+    #[must_use]
+    pub fn try_pending_operation_counts(&self) -> Option<(usize, usize)> {
+        let guard = self.inner.try_lock().ok()?;
+        let modified_dirs = guard.directories.values().filter(|d| d.modified).count();
+        Some((guard.records.len(), modified_dirs))
     }
 
     /// Get the exact count of pending operations while an async caller can
