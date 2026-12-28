@@ -177,6 +177,20 @@ interpretation of the rows in the recipe. Keep time-dependent decisions
 outside the fold. An append or cache miss runs the full fold; pending
 content bypasses the checkpoint so an abort cannot publish it.
 
+Use `incremental_table_summary` when a saved result and the new rows
+can produce the same answer as a full read. TLogFS requests version
+metadata after the saved position. Steward verifies that those leaves
+extend the saved series to the current manifest. For a verified append
+with one unchanged schema, the callback receives `Some(previous)` and a
+DataFrame of just the additional records. Otherwise it receives `None`
+and the full table. An exact hit skips the callback.
+
+Return `Fold::Replay` if the split is unsafe for the computation, for
+example when a new observation belongs to a group the fold has already
+closed. The callback can run again on the full table, so keep side
+effects outside it. Propagate errors rather than requesting replay on a
+failed read.
+
 ### Check the work as well as the result
 
 Hold the change fixed and vary prior versions, unrelated commits and

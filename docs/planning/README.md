@@ -265,6 +265,8 @@ The [six-series control](0112-ordered-appends/README.md#six-heads-after-reopen) 
 
 The [quiet-tick implementation](0112-ordered-appends/README.md#reuse-on-a-quiet-tick) reuses the result of folding an unchanged ledger while reevaluating every check. Case 065 now reports rows replayed separately from the size of the history.
 
+The [verified append path](0112-ordered-appends/README.md#extending-a-saved-result) uses the local version to select candidate records and the series manifest to verify them. A six-series experiment compares manifest reads across reopen after 10, 100 and 1,000 versions.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |

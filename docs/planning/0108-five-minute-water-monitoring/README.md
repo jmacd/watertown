@@ -205,7 +205,10 @@ these costs before choosing how to retrieve current state.
 
 **2026-12-28 UTC.** The [quiet-tick experiment](../0112-ordered-appends/README.md#reuse-on-a-quiet-tick)
 now distinguishes 24 prior transitions from the rows replayed on a
-warm read. The table above records the earlier full-replay baseline.
+warm read. The [append comparison](../0112-ordered-appends/README.md#extending-a-saved-result)
+includes the final new transition in the warm-up and reports the time
+to identify the ledger separately within the ledger total. The table
+above records the earlier full-replay baseline.
 
 These are debug-image measurements over synthetic Parquet inputs. The
 sensor files have one version each. Production OTLP decoding, derived

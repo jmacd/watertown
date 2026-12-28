@@ -21,10 +21,10 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
-**2026-12-28 UTC · [Quiet-tick implementation](#reuse-on-a-quiet-tick).**
-The experimental alert hook can reuse a summary of an unchanged ledger.
-An append still requires a full replay. The comparison with six files
-and the cost of locating the committed snapshot remain open.
+**2026-12-28 UTC · [Verified appends](#extending-a-saved-result).**
+The experimental alert hook can [reuse an unchanged ledger](#reuse-on-a-quiet-tick)
+and process only the new transitions after a verified append. The
+physical cost of locating the committed snapshot remains open.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -91,7 +91,9 @@ The [alert hook](../../../crates/sitegen/src/monitor/alerts.rs) saves only
 the result of replaying committed transitions: the active flag and last
 sequence for each check and signal, plus the total row count. It always
 evaluates the readings again. Delivery continues to read the original
-transitions. A missing checkpoint or changed input requires replay.
+transitions. At [`54d4caac`](https://github.com/jmacd/watertown/commit/54d4caacf72a65da391f778f791cdb94364c1eed),
+a missing checkpoint or changed input required replay. The
+[identity and rollback cases passed in CI](https://github.com/jmacd/watertown/actions/runs/52233620305/job/161526827820).
 Unreadable metadata and damaged summaries fail the operation.
 
 [Case 065](../../../testsuite/tests/065-monitor-cost.sh) distinguishes
@@ -99,6 +101,38 @@ prior transitions from rows read in this invocation. It compares reuse
 after an unrelated commit with a fresh replay after removing the summary.
 The ledger timer includes finding the parent commit and traversing the
 map. Zero replayed rows does not establish constant cost for that lookup.
+
+### Extending a saved result
+
+[`5e8e25e1`](https://github.com/jmacd/watertown/commit/5e8e25e144fbfc0ccc3f9fdb8d1b2f9aab06d97b)
+uses the last local version as a **seek hint**. [TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
+asks Delta for metadata after that version in the same pond, partition
+and node. Steward appends the candidate leaf hashes in version order to
+the previous manifest's frontier. The result must equal the current
+manifest's frontier. A gap in version numbers is fine; a skipped logical
+leaf invalidates the split. No walk of intervening commits is needed.
+
+The [provider](../../../crates/provider/src/version_cache/summary.rs)
+requires a common schema fingerprint across the prefix and suffix.
+It opens only the new records and keeps the restricted provider out of
+the all-versions cache. A missing prior manifest, unproven extension or
+schema change requires full replay. A failed read remains an error.
+
+[`c830f54a`](https://github.com/jmacd/watertown/commit/c830f54af55b40d9453b7f3e645ae2a3f3f72657)
+checks producer sequence separately. A late observation can accompany
+a new decision. If the decision sequence overlaps the saved state,
+the alert fold requests full replay and sorts the complete history.
+Case 065 now requires one new row on the first read after the 24th
+transition, zero on subsequent reads and 24 after checkpoint loss.
+It reports identity lookup time within the ledger timer.
+
+[`3a152d7c`](https://github.com/jmacd/watertown/commit/3a152d7c91db4e0966313d3d17c3c7d061cef5f7)
+shares decoded manifest paths across provider contexts in a transaction.
+The [six-series comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+holds five series fixed, grows one to 10, 100 and 1,000 versions and
+reopens the pond after a single late append at each size. It checks
+map-node reads and exact suffix membership. Seeding many versions in one
+commit isolates version count from the cost of opening many Delta files.
 
 ## Reestablishing a single writer
 
