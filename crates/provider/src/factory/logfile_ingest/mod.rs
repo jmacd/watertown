@@ -12,6 +12,7 @@
 //! - `MemoryPersistence` for fast testing
 //! - `OpLogPersistence` (tlogfs) for production
 
+use crate::registry::FactoryError;
 use crate::series_append::PondSeriesState;
 use crate::{ExecutionContext, ExecutionMode, FactoryContext, register_executable_factory};
 use clap::{Parser, Subcommand};
@@ -23,8 +24,32 @@ use std::path::PathBuf;
 use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
 use utilities::bao_outboard::IncrementalHashState;
+use utilities::sprintr::{attributes, reason};
 
 use tinyfs::unique_json;
+
+attributes! {
+    /// Host log whose bytes were rejected
+    source_path: str = "watertown.ingest.source";
+    /// Destination series for the rejected append
+    destination: str = "watertown.ingest.destination";
+    /// Absolute byte offset of the rejected record in the host log
+    record_offset: u64 = "watertown.ingest.record_offset";
+    /// One-based line within the proposed append
+    record_line: u64 = "watertown.ingest.record_line";
+    /// First byte of the proposed append
+    start_offset: u64 = "watertown.ingest.start_offset";
+    /// Exclusive end of the proposed append
+    end_offset: u64 = "watertown.ingest.end_offset";
+    /// Configured event-time field
+    time_field: str = "watertown.ingest.timestamp_field";
+    /// Interpretation of the configured event-time field
+    time_unit: str = "watertown.ingest.timestamp_unit";
+    /// Prefix recorded by the previous ingest
+    expected_prefix: str = "watertown.ingest.expected_prefix";
+    /// Prefix observed before the append
+    actual_prefix: str = "watertown.ingest.actual_prefix";
+}
 
 /// Logfile ingest factory subcommands
 #[derive(Debug, Parser)]
@@ -536,7 +561,7 @@ fn plan_ingest_runs(
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<Vec<IngestRun>> {
+) -> Result<Vec<IngestRun>, FactoryError> {
     let Some(field) = config.timestamp_field.as_deref() else {
         debug!(
             "No timestamp_field configured for {}; storing {} bytes with null event-time bounds. \
@@ -564,34 +589,49 @@ fn plan_ingest_runs(
                  nothing was written to {pond_dest} and the ingest offset did not advance",
             source.display(),
             source_offset + offset as u64,
-        ))),
-        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => {
-            Err(tinyfs::Error::Other(format!(
-                "logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {line} of the new \
-                 bytes [{source_offset}, {end})); nothing was written to {pond_dest} and the \
+        ))
+        .into()),
+        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => Err(reason!(
+            "Other: logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {} of the new \
+                 bytes [{}, {})); nothing was written to {} and the \
                  ingest offset did not advance",
-                source.display(),
-                source_offset + offset as u64,
-            )))
-        }
-        Err(TemporalScanFailure::UnusableRecord { line, offset }) => {
-            Err(tinyfs::Error::Other(format!(
-                "logfile-ingest: refusing to ingest {} into {pond_dest}: the JSON record at byte \
-                 offset {} (line {line} of the new bytes [{source_offset}, {end})) has a missing \
-                 or unusable '{field}' timestamp for timestamp_unit '{unit}'. Nothing was written \
+            source_path = source.to_string_lossy().as_ref(),
+            record_offset = source_offset + offset as u64,
+            record_line = line as u64,
+            start_offset = source_offset,
+            end_offset = end,
+            destination = pond_dest
+        )
+        .into()),
+        Err(TemporalScanFailure::UnusableRecord { line, offset }) => Err(reason!(
+            "Other: logfile-ingest: refusing to ingest {} into {}: the JSON record at byte \
+                 offset {} (line {} of the new bytes [{}, {})) has a missing \
+                 or unusable '{}' timestamp for timestamp_unit '{}'. Nothing was written \
                  and the ingest offset did not advance, so this file stays blocked: fix the \
                  producer, then repair that record in the source log",
-                source.display(),
-                source_offset + offset as u64,
-            )))
-        }
-        Err(TemporalScanFailure::NoBounds) => Err(tinyfs::Error::Other(format!(
-            "logfile-ingest: refusing to ingest {} into {pond_dest}: no record in bytes \
-             [{source_offset}, {end}) has an in-range '{field}' timestamp for timestamp_unit \
-             '{unit}'. Nothing was written and the ingest offset did not advance; check \
+            source_path = source.to_string_lossy().as_ref(),
+            destination = pond_dest,
+            record_offset = source_offset + offset as u64,
+            record_line = line as u64,
+            start_offset = source_offset,
+            end_offset = end,
+            time_field = field,
+            time_unit = unit
+        )
+        .into()),
+        Err(TemporalScanFailure::NoBounds) => Err(reason!(
+            "Other: logfile-ingest: refusing to ingest {} into {}: no record in bytes \
+             [{}, {}) has an in-range '{}' timestamp for timestamp_unit \
+             '{}'. Nothing was written and the ingest offset did not advance; check \
              timestamp_field and timestamp_unit",
-            source.display(),
-        ))),
+            source_path = source.to_string_lossy().as_ref(),
+            destination = pond_dest,
+            start_offset = source_offset,
+            end_offset = end,
+            time_field = field,
+            time_unit = unit
+        )
+        .into()),
     }
 }
 
@@ -604,7 +644,7 @@ async fn write_ingest_runs(
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<()> {
+) -> Result<(), FactoryError> {
     use tokio::io::AsyncWriteExt;
     let mut runs = plan_ingest_runs(config, content, pond_dest, source, source_offset)?
         .into_iter()
@@ -730,6 +770,28 @@ pub async fn execute(
     context: FactoryContext,
     ctx: ExecutionContext,
 ) -> Result<(), tinyfs::Error> {
+    execute_registered(config, context, ctx)
+        .await
+        .map_err(|error| match error.downcast::<tinyfs::Error>() {
+            Ok(error) => *error,
+            Err(error) => {
+                // The registered diagnostic already includes TinyFS's display prefix.
+                let message = error.to_string();
+                tinyfs::Error::Other(
+                    message
+                        .strip_prefix("Other: ")
+                        .unwrap_or(&message)
+                        .to_owned(),
+                )
+            }
+        })
+}
+
+async fn execute_registered(
+    config: Value,
+    context: FactoryContext,
+    ctx: ExecutionContext,
+) -> Result<(), FactoryError> {
     let config: LogfileIngestConfig =
         serde_json::from_value(config.clone()).map_other_context("Invalid config")?;
 
@@ -738,7 +800,7 @@ pub async fn execute(
 
     match cmd.command {
         Some(LogfileSubcommand::B3sum) => {
-            return execute_b3sum(&context, &config).await;
+            return execute_b3sum(&context, &config).await.map_err(Into::into);
         }
         Some(LogfileSubcommand::Pull) => {
             // Pull mode doesn't make sense for logfile-ingest - we only push from host to pond
@@ -1170,7 +1232,7 @@ async fn process_active_file(
     host_file: &HostFileState,
     pond_file: Option<&PondFileState>,
     stats: &mut IngestionStats,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1226,7 +1288,7 @@ async fn process_archived_file(
     host_file: &HostFileState,
     pond_file: Option<&PondFileState>,
     stats: &mut IngestionStats,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1260,7 +1322,8 @@ async fn process_archived_file(
                     "Archived file {} CHANGED - violates immutability assumption! \
                      Expected blake3={}, got blake3={}, size={} bytes",
                     filename, pond_state.blake3, host_hash_str, host_file.size
-                )));
+                ))
+                .into());
             } else {
                 debug!("Archived file {} unchanged", filename);
                 stats.unchanged.0 += 1;
@@ -1278,7 +1341,7 @@ async fn ingest_new_file(
     config: &LogfileIngestConfig,
     host_file: &HostFileState,
     final_file: bool,
-) -> Result<u64, tinyfs::Error> {
+) -> Result<u64, FactoryError> {
     let raw = std::fs::read(&host_file.path).map_other()?;
     let filename = host_file
         .path
@@ -1361,7 +1424,7 @@ async fn ingest_append(
     config: &LogfileIngestConfig,
     host_file: &HostFileState,
     pond_state: &PondFileState,
-) -> Result<u64, tinyfs::Error> {
+) -> Result<u64, FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1395,11 +1458,14 @@ async fn ingest_append(
     {
         let (prefix_matches, host_blake3) = verify_prefix_matches(&host_file.path, pond_state)?;
         if !prefix_matches {
-            return Err(tinyfs::Error::Other(format!(
-                "Prefix verification failed for {}: expected blake3={}, got blake3={}. \
+            return Err(reason!(
+                "Other: Prefix verification failed for {}: expected blake3={}, got blake3={}. \
                  File may have been rotated during ingestion.",
-                filename, pond_state.blake3, host_blake3
-            )));
+                source_path = filename,
+                expected_prefix = &pond_state.blake3,
+                actual_prefix = &host_blake3
+            )
+            .into());
         }
 
         info!("Prefix verification passed for {}", filename);
@@ -1506,7 +1572,7 @@ async fn append_to_active_pond_file(
     new_data: &[u8],
     source: &std::path::Path,
     source_offset: u64,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let pond_dest = format!("{}/{}", config.pond_path, filename);
 
     // Get filesystem from ProviderContext
@@ -1542,12 +1608,56 @@ register_executable_factory!(
     description: "Ingest rotating log files from host directory with bao-tree verification",
     validate: validate_config,
     initialize: initialize,
-    execute: execute
+    execute: execute_registered
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_rejection_keeps_the_absolute_offset_and_omits_record_contents() {
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let config = LogfileIngestConfig {
+            archived_pattern: "active.*".into(),
+            active_pattern: "active".into(),
+            pond_path: "/logs".into(),
+            timestamp_field: Some("ts".into()),
+            timestamp_unit: TimestampUnit::Seconds,
+        };
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let owner = span!("ingest");
+            let result = owner.in_scope(|| {
+                plan_ingest_runs(
+                    &config,
+                    b"{\"ts\":1}\n{\"private\":\"not-for-capture\"}\n",
+                    "/logs/active",
+                    std::path::Path::new("active"),
+                    100,
+                )
+            });
+            let error = owner.finish(result).unwrap_err();
+            assert!(error.to_string().contains("byte offset 109 (line 2"));
+        });
+        let bytes = logger.into_inner();
+        assert!(!String::from_utf8_lossy(&bytes).contains("not-for-capture"));
+        let mut reader = Renderer::default();
+        let mut offsets = Vec::new();
+        for event in serde_json::Deserializer::from_slice(&bytes).into_iter::<Message>() {
+            let event = event.unwrap();
+            _ = reader.render(&event).unwrap();
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            for (name, binding) in statement.refs.iter().flatten() {
+                if name == "watertown.ingest.record_offset" {
+                    offsets.push(event.args[binding.argument].clone());
+                }
+            }
+        }
+        assert_eq!(offsets, [Argument::Unsigned(109)]);
+    }
 
     #[test]
     fn test_validate_config() {

@@ -24,6 +24,7 @@ use crate::routes::{self, ContentContext, ContentPage};
 use crate::shortcodes::{self, ExportContext, Health, PondStatus, ShortcodeContext, classify};
 use crate::status_summary;
 use log::{debug, info, warn};
+use provider::registry::FactoryError;
 use provider::{ExecutionContext, FactoryContext, register_executable_factory};
 use serde::Deserialize;
 use serde_json::Value;
@@ -144,7 +145,7 @@ async fn execute(
     config: Value,
     context: FactoryContext,
     ctx: ExecutionContext,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let mut config: SiteConfig =
         serde_json::from_value(config).map_other_context("Invalid config")?;
     if let Some(documentation) = &config.documentation {
@@ -246,7 +247,7 @@ async fn build_site_tree(
     root_base_url: &str,
     no_analytics: bool,
     registry: &mut BuildRegistry,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let mut config = config.clone();
     if no_analytics {
         config.analytics = None;
@@ -283,15 +284,14 @@ async fn build_site_tree(
             return Err(tinyfs::Error::Other(format!(
                 "analytics subsite '{}' base_url must match its emitted mount",
                 subsite.name
-            )));
+            ))
+            .into());
         }
         if Path::new(subdir)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
         {
-            return Err(tinyfs::Error::Other(format!(
-                "invalid subsite mount '{subdir}'"
-            )));
+            return Err(tinyfs::Error::Other(format!("invalid subsite mount '{subdir}'")).into());
         }
         let child_output = output.join(subdir);
         std::fs::create_dir_all(&child_output).map_other()?;
@@ -327,7 +327,7 @@ async fn build_site_from_root(
     output_dir: &std::path::Path,
     root_base_url: &str,
     registry: &mut BuildRegistry,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     analytics::validate(config).map_err(tinyfs::Error::Other)?;
     let build_started = Instant::now();
 
@@ -391,7 +391,8 @@ async fn build_site_from_root(
                     if config.strict {
                         return Err(tinyfs::Error::Other(format!(
                             "Cannot read partial '{path}': {e}"
-                        )));
+                        ))
+                        .into());
                     }
                     warn!("Cannot read partial '{}': {}", path, e);
                 }
@@ -432,7 +433,8 @@ async fn build_site_from_root(
                 return Err(tinyfs::Error::Other(format!(
                     "No files matched static pattern '{}'",
                     asset.pattern
-                )));
+                ))
+                .into());
             }
             warn!("No files matched static pattern '{}'", asset.pattern);
         }
@@ -449,7 +451,8 @@ async fn build_site_from_root(
                         if config.strict {
                             return Err(tinyfs::Error::Other(format!(
                                 "Cannot read static asset '{path_str}': {e}"
-                            )));
+                            ))
+                            .into());
                         }
                         warn!("Cannot read static asset '{}': {}", path_str, e);
                     }
@@ -598,7 +601,7 @@ async fn run_export_stages(
     root: &tinyfs::WD,
     provider_ctx: &tinyfs::ProviderContext,
     output_dir: &std::path::Path,
-) -> Result<BTreeMap<String, ExportContext>, tinyfs::Error> {
+) -> Result<BTreeMap<String, ExportContext>, FactoryError> {
     let data_dir = output_dir.join("data");
     let mut exports = BTreeMap::new();
 
@@ -687,11 +690,17 @@ fn check_export_result(
     stage: &crate::config::ExportStage,
     source: &str,
     files: &[(Vec<String>, provider::export::ExportOutput)],
-) -> tinyfs::Result<()> {
+) -> Result<(), FactoryError> {
+    sprintr_prototype::attributes! {
+        /// Matched source for which a required export produced no files
+        export_source: str = "watertown.sitegen.export_source";
+    }
     if files.is_empty() && !stage.allow_empty {
-        return Err(tinyfs::Error::Other(format!(
-            "No files were exported for: {source}"
-        )));
+        return Err(sprintr_prototype::reason!(
+            "Other: No files were exported for: {}",
+            export_source = source
+        )
+        .into());
     }
     Ok(())
 }
@@ -707,7 +716,7 @@ async fn run_format_provider_export(
     provider_ctx: &tinyfs::ProviderContext,
     data_dir: &std::path::Path,
     config: &SiteConfig,
-) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), tinyfs::Error> {
+) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), FactoryError> {
     let fs = provider_ctx.filesystem();
     let provider = provider::Provider::with_context(Arc::new(fs), Arc::new(provider_ctx.clone()))
         .with_root(root.clone());
@@ -725,10 +734,7 @@ async fn run_format_provider_export(
             return Ok((BTreeMap::new(), vec![]));
         }
         Err(e) => {
-            return Err(tinyfs::Error::Other(format!(
-                "export '{}': {e}",
-                stage.name
-            )));
+            return Err(tinyfs::Error::Other(format!("export '{}': {e}", stage.name)).into());
         }
     };
 
@@ -1654,7 +1660,7 @@ async fn run_queryable_file_export(
     data_dir: &std::path::Path,
     provider_ctx: &tinyfs::ProviderContext,
     config: &SiteConfig,
-) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), tinyfs::Error> {
+) -> Result<(BTreeMap<String, Vec<shortcodes::ExportedFile>>, Vec<String>), FactoryError> {
     let url = provider::Url::from_pond_path(&stage.pattern);
     let matches = provider::sources::named_tables(root, &url, None).await?;
     info!(
@@ -4082,6 +4088,21 @@ routes:
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("/required.csv"), "{error}");
+    }
+
+    #[test]
+    fn required_empty_export_retains_the_source_as_a_diagnostic() {
+        let mut config: SiteConfig = serde_yaml::from_str(
+            "site:\n  title: Readings\n  base_url: /\nexports:\n  - name: readings\n    pattern: /expired\n",
+        ).unwrap();
+        let error = check_export_result(&config.exports[0], "/expired", &[]).unwrap_err();
+        let cause = error.downcast::<sprintr_prototype::Reason>().unwrap();
+        assert_eq!(
+            cause.to_string(),
+            "Other: No files were exported for: /expired"
+        );
+        config.exports[0].allow_empty = true;
+        check_export_result(&config.exports[0], "/expired", &[]).unwrap();
     }
 
     #[tokio::test]
