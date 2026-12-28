@@ -8,11 +8,20 @@ use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use tinyfs::{FileID, RecordName, arrow::ParquetExt};
+use tinyfs::{FileID, RecordName, ResultExt, arrow::ParquetExt};
 use utilities::test_helpers::generate_parquet_from_batch;
+
+mod pre_commit;
 
 const CHECKS: [&str; 6] = ["pressure", "well", "tank", "chlorine", "leak", "ph"];
 const CUTOFF: i64 = 500;
+
+fn one_row<T: serde::de::DeserializeOwned>(batch: &RecordBatch) -> tinyfs::Result<T> {
+    let mut rows: Vec<T> =
+        serde_arrow::from_record_batch(batch).map_other_context("fixture row")?;
+    assert_eq!(rows.len(), 1);
+    Ok(rows.remove(0))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 struct Decision {
@@ -34,9 +43,7 @@ impl Decision {
     fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
         let (_, batches) = tlogfs::series_identity::decode_table_series_leaf(bytes)?;
         assert_eq!(batches.len(), 1);
-        let rows: Vec<Self> = serde_arrow::from_record_batch(&batches[0])?;
-        assert_eq!(rows.len(), 1);
-        Ok(rows[0])
+        Ok(one_row(&batches[0])?)
     }
 }
 
@@ -55,19 +62,26 @@ struct Prefix {
 }
 
 impl Prefix {
-    async fn capture(tx: &StewardTransactionGuard<'_>, id: FileID) -> anyhow::Result<Self> {
-        let identity = tx
-            .provider_context()?
-            .table_series_identity(id)
-            .await?
-            .expect("committed series");
-        let (heads, through) = Heads::replay(tx, id).await?;
-        Ok(Self {
-            id,
-            identity,
-            through,
-            heads,
-        })
+    async fn capture(
+        tx: &StewardTransactionGuard<'_>,
+        files: &[FileID],
+    ) -> anyhow::Result<Vec<Self>> {
+        let context = tx.provider_context()?;
+        let mut saved = Vec::new();
+        for &id in files {
+            let identity = context
+                .table_series_identity(id)
+                .await?
+                .expect("committed series");
+            let (heads, through) = Heads::replay(tx, id).await?;
+            saved.push(Self {
+                id,
+                identity,
+                through,
+                heads,
+            });
+        }
+        Ok(saved)
     }
 
     async fn extend(
@@ -251,20 +265,17 @@ async fn check_grouped_heads(
     Ok(grouped)
 }
 
-#[tokio::test]
-async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("pond");
-    let mut ship = Ship::create_pond(&path, "series-cost").await?;
-    let meta = PondUserMetadata::new(vec!["series-cost".into()]);
-    let tx = ship.begin_write(&meta).await?;
+async fn seed_decisions(
+    tx: &StewardTransactionGuard<'_>,
+    producer_seq: i64,
+) -> anyhow::Result<Vec<FileID>> {
     let root = tx.root().await?;
     _ = root.create_dir_path("/alerts").await?;
     let mut files = Vec::new();
     for check in CHECKS {
         let name = format!("/alerts/{check}.series");
         let first = Decision {
-            producer_seq: 10,
+            producer_seq,
             timestamp: 1000,
             active: check == "well",
         };
@@ -273,6 +284,17 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
             .await?;
         files.push(root.get_node_path(&name).await?.id());
     }
+    Ok(files)
+}
+
+#[tokio::test]
+async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "series-cost").await?;
+    let meta = PondUserMetadata::new(vec!["series-cost".into()]);
+    let tx = ship.begin_write(&meta).await?;
+    let files = seed_decisions(&tx, 10).await?;
     _ = tx.commit().await?;
 
     drop(ship);
@@ -297,10 +319,7 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         }
         _ = tx.commit().await?;
         let tx = ship.begin_write(&meta).await?;
-        let mut saved = Vec::new();
-        for &id in &files {
-            saved.push(Prefix::capture(&tx, id).await?);
-        }
+        let mut saved = Prefix::capture(&tx, &files).await?;
         let late = Decision {
             producer_seq: count as i64 * 10 + 1,
             timestamp: CUTOFF,
