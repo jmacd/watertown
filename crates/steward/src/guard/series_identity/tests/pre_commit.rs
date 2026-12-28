@@ -4,7 +4,8 @@
 
 use super::{CUTOFF, Decision, Heads, Prefix, changes, files_read, one_row, seed_decisions};
 use crate::{PondUserMetadata, Ship};
-use arrow_array::record_batch;
+use arrow_array::{RecordBatch, record_batch};
+use chrono::{DateTime, Utc};
 use provider::version_cache::{Fold, SummaryWork, incremental_table_summary, table_summary};
 use provider::{DynamicFactory, FactoryContext, ProviderContext};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,20 @@ static PRESSURE: DynamicFactory = DynamicFactory {
     try_as_queryable: None,
     initialize: None,
     execute: None,
-    pre_commit: Some(|_, ctx, _| Box::pin(derive(ctx))),
+    pre_commit: Some(|config, ctx, _| {
+        Box::pin(async move {
+            if config == "reject" {
+                let alerts = ctx.root().await?.open_dir_path("/alerts").await?;
+                let (pending, _) = summary(&ctx.context, pressure_id(&alerts).await?).await?;
+                assert_eq!(pending.decision.producer_seq, ctx.txn_seq);
+                assert!(pending.decision.active);
+                assert_eq!(pending.through_cutoff, Some(pending.decision));
+                return Err(tinyfs::Error::Other("rejected pending alarm".into()));
+            }
+            assert_eq!(config, "pressure");
+            derive(ctx).await
+        })
+    }),
     post_commit_access: None,
     apply_table_transform: None,
 };
@@ -121,56 +135,119 @@ async fn check_saved_decisions(ctx: &ProviderContext, saved: &[Prefix]) -> tinyf
     Ok(())
 }
 
-#[tokio::test]
-async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("pond");
-    let mut ship = Ship::create_pond(&path, "pressure").await?;
-    let meta = PondUserMetadata::new(vec!["pressure".into()]);
-    let now = chrono::DateTime::from_timestamp_micros(3000).expect("evaluation time");
-    let tx = ship.begin_write(&meta).await?;
+fn reading(time: i64, value: i64) -> RecordBatch {
+    record_batch!(("timestamp", Int64, [time]), ("pressure", Int64, [value]))
+        .expect("pressure sample")
+}
+
+fn clock() -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(3000).expect("evaluation time")
+}
+
+async fn setup(
+    path: &std::path::Path,
+    meta: &PondUserMetadata,
+) -> anyhow::Result<(Ship, FileID, Vec<Prefix>)> {
+    let mut ship = Ship::create_pond(path, "pressure").await?;
+    let tx = ship.begin_write(meta).await?;
     let files = seed_decisions(&tx, tx.txn_meta().txn_seq).await?;
     let root = tx.root().await?;
     let dir = root.create_dir_all("/system/precommit").await?;
-    _ = dir
-        .create_dynamic_path(
-            "pressure",
-            EntryType::FileDynamic,
-            PRESSURE.name,
-            b"{}".to_vec(),
-        )
-        .await?;
-    let reading = |time: i64, value: i64| {
-        record_batch!(("timestamp", Int64, [time]), ("pressure", Int64, [value]))
-    };
+    for name in ["pressure", "reject"] {
+        _ = dir
+            .create_dynamic_path(
+                name,
+                EntryType::FileDynamic,
+                PRESSURE.name,
+                serde_json::to_vec(name)?,
+            )
+            .await?;
+    }
     _ = root
-        .write_series_from_batch(SERIES, &reading(1000, 40)?, None)
+        .write_series_from_batch(SERIES, &reading(1000, 40), None)
         .await?;
     let input = pressure_id(&root).await?;
     _ = tx.commit().await?;
 
     let tx = ship
-        .begin_write_with_hooks(&meta, &["pressure"], now)
+        .begin_write_with_hooks(meta, &["pressure"], clock())
         .await?;
     assert_eq!(tx.commit().await?, None);
-    let tx = ship
-        .begin_write_with_hooks(&meta, &["pressure"], now)
-        .await?;
+    let tx = ship.begin_read(meta).await?;
     assert_eq!(
         saved_sample(&tx.provider_context()?, input).await?.pressure,
         40
     );
-    let mut saved = Prefix::capture(&tx, &files).await?;
+    let saved = Prefix::capture(&tx, &files).await?;
     for answer in &saved {
         let (heads, _) = summary(&tx.provider_context()?, answer.id).await?;
         assert_eq!(heads, answer.heads);
     }
+    _ = tx.commit().await?;
+    Ok((ship, input, saved))
+}
+
+#[tokio::test]
+async fn rejected_pressure_decision_leaves_the_committed_summaries_usable() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let meta = PondUserMetadata::new(vec!["reject".into()]);
+    let (mut ship, input, saved) = setup(&path, &meta).await?;
+    let tx = ship
+        .begin_write_with_hooks(&meta, &["reject", "pressure"], clock())
+        .await?;
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(SERIES, &reading(CUTOFF, 10), None)
+        .await?;
+    let error = tx
+        .commit()
+        .await
+        .expect_err("second hook must abort")
+        .to_string();
+    assert!(
+        error.contains("'reject'") && error.contains("rejected pending alarm"),
+        "{error}"
+    );
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    assert!(changes(&tx, &saved, &metrics).await?.is_empty());
+    let context = tx.provider_context()?;
+    metrics.reset();
+    assert_eq!(
+        saved_sample(&context, input).await?,
+        Sample {
+            timestamp: 1000,
+            pressure: 40
+        }
+    );
+    check_saved_decisions(&context, &saved).await?;
+    assert_eq!(metrics.snapshot().object_gets, 0);
+    assert_eq!(tx.query_records(input).await?.len(), 1);
+    assert_eq!(tx.query_records(saved[0].id).await?.len(), 1);
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let meta = PondUserMetadata::new(vec!["pressure".into()]);
+    let (mut ship, input, mut saved) = setup(&path, &meta).await?;
     let previous = saved[0].heads.observation;
+    let tx = ship
+        .begin_write_with_hooks(&meta, &["pressure"], clock())
+        .await?;
     let sequence = tx.txn_meta().txn_seq;
     _ = tx
         .root()
         .await?
-        .write_series_from_batch(SERIES, &reading(CUTOFF, 10)?, None)
+        .write_series_from_batch(SERIES, &reading(CUTOFF, 10), None)
         .await?;
     assert!(tx.commit().await?.is_some());
     drop(ship);
@@ -179,25 +256,30 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
     assert_eq!(ship.last_write_seq(), sequence);
     let metrics = ship.meter_data_reads().await?;
     let tx = ship
-        .begin_write_with_hooks(&meta, &["pressure"], now)
+        .begin_write_with_hooks(&meta, &["pressure"], clock())
         .await?;
     metrics.reset();
     assert_eq!(tx.commit().await?, None);
     let resumed = metrics.snapshot();
-    assert_eq!(files_read(&resumed, files[0].node_id()), 1, "{resumed:?}");
-    for id in &files[1..] {
-        assert_eq!(files_read(&resumed, id.node_id()), 0, "{resumed:?}");
+    assert_eq!(
+        files_read(&resumed, saved[0].id.node_id()),
+        1,
+        "{resumed:?}"
+    );
+    for answer in &saved[1..] {
+        assert_eq!(files_read(&resumed, answer.id.node_id()), 0, "{resumed:?}");
     }
 
     let tx = ship
-        .begin_write_with_hooks(&meta, &["pressure"], now)
+        .begin_write_with_hooks(&meta, &["pressure"], clock())
         .await?;
     metrics.reset();
     assert_eq!(tx.commit().await?, None);
     let repeat = metrics.snapshot();
     assert_eq!(files_read(&repeat, tinyfs::LOG_NODE_UUID), 1, "{repeat:?}");
-    for id in files.iter().chain([&input]) {
-        assert_eq!(files_read(&repeat, id.node_id()), 0, "{repeat:?}");
+    assert_eq!(files_read(&repeat, input.node_id()), 0, "{repeat:?}");
+    for answer in &saved {
+        assert_eq!(files_read(&repeat, answer.id.node_id()), 0, "{repeat:?}");
     }
 
     let tx = ship.begin_read(&meta).await?;
@@ -213,7 +295,7 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
             pressure: 10
         }
     );
-    for id in [input, files[0]] {
+    for id in [input, saved[0].id] {
         let history = tx.query_records(id).await?;
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].txn_seq, sequence);
