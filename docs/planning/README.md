@@ -271,6 +271,8 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Case 065 measures Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. It counts files and bytes for snapshot discovery, suffix selection and an exact read alongside a full listing.
 
+[Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) returned one row but scanned 4 and then 29 commit-log rows in two Sprintr recordings. The reserved-node readers now use the pinned Delta snapshot's minimum versions to exclude older files when possible.
+
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
 | 0112 | 2026-12-27 | [Ordered appends and latest-row reads](0112-ordered-appends/README.md) | Partial |

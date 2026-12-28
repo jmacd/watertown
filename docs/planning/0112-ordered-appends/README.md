@@ -25,7 +25,9 @@ even when sensor observations arrive late.
 The experimental alert hook can [reuse an unchanged ledger](#reuse-on-a-quiet-tick)
 and process only the new transitions after a verified append.
 [Measuring Delta reads](#measuring-delta-reads) separates the cost of
-finding the committed snapshot from fetching the new record.
+finding the committed snapshot from fetching the new record. [Sprintr
+identified a growing scan](#finding-the-commit-tip) inside the first
+step. The branch now uses Delta file statistics to narrow that scan.
 
 **2026-12-28 UTC · [Direction adopted](#end-to-end-incremental-query-planning).**
 The [range prototype](#incremental-range-index) and [six-series control](#six-heads-after-reopen)
@@ -167,6 +169,52 @@ entire command. The initial pond open, control table, local manifest map,
 checkpoint file and sensor queries are outside the meter. The exact
 payload phase reads one inline version directly; it does not price all
 the inner Parquet reads a SQL query might make.
+
+### Finding the commit tip
+
+**2026-12-28 UTC.** In the [case 065 report at `56f463d3`](https://github.com/jmacd/watertown/actions/runs/52238380319/job/161541943018),
+the first read after 24 transitions decoded one row. Subsequent reads
+listed zero ledger versions and decoded zero ledger rows. The median
+ledger time was 70.974 ms, including 70.631 ms to identify the series.
+What did finding the snapshot cost as the pond grew?
+
+The [Sprintr artifact](https://github.com/jmacd/watertown/actions/runs/52238380319/artifacts/18028208812)
+from attempt 1 contains two successful `pond copy` commands on the
+same history pond, before and after the 24 transitions. These commands
+use the same [parent lookup](../../../crates/steward/src/guard/series_identity.rs)
+as the hook. Both detailed threaded recordings were complete, with
+matching file hashes, event counts and unique addresses (1,507 and
+2,246). The fixture's own process is outside these recordings.
+
+| Execution GUID | Plan root | Scan end | Log files | Scan rows | Bytes scanned | Root end | Result rows |
+|---|---|---|---:|---:|---:|---|---:|
+| `53605f8f01e0444d96a183b7279e46d6` | 464/142 | 467/88 | 4 | 4 | 5,870 | 464/170 | 1 |
+| `4b72f4f7982f4b49a21773f909a1f064` | 1158/142 | 1162/291 | 29 | 29 | 60,230 | 1158/170 | 1 |
+
+Addresses are thread/record within each execution. Follow
+`datafusion.plan_node` and `datafusion.parent_node` from the source
+partition through `SortExec(TopK)` to the root. In that partition's
+trace and span, count distinct `metadata get` paths for the reserved
+log node. Read `datafusion.output_rows` and `datafusion.bytes_scanned`
+once on its complete end event. The two copies wrote different inputs;
+compare the tip query, not total command times. These are DataFusion
+counters, not physical disk reads. The separate log-writer and
+transparency-log queries still have their own costs.
+
+In [`64e5e00a`](https://github.com/jmacd/watertown/commit/64e5e00a474d5d3c95a96832c6353b276b46bb84),
+the [TLogFS lookup](../../../crates/tlogfs/src/persistence/metadata.rs)
+examines at most 64 active file descriptions already in the pinned
+Delta snapshot. A nonempty file containing only the requested node,
+with non-null versions and no deletion vector, proves the winning
+version is at least that file's minimum. The [two reserved readers](../../../crates/steward/src/content_tree/commit_log.rs)
+keep `ORDER BY version DESC LIMIT 1` and add `version >= minimum` when
+they have such evidence. A newer file without statistics stays eligible.
+With no evidence, the original query runs. File order affects how much
+work this saves, never which row wins.
+
+Case 065 now requires the series-identity phase to open one commit-log
+object at each of its three history sizes. This is a target for the
+fixture's layout; the post-change measurements are pending.
 
 ## Reestablishing a single writer
 

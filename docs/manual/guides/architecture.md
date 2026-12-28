@@ -141,6 +141,12 @@ the old leaves. On a backup remote, a lookup by series hash locates the
 ordinary append segment. A separate [consolidated pack](operations.md#housekeeping)
 can shorten a fresh clone without changing what an incremental pull reads.
 
+For the commit log and reserved index, Steward asks TLogFS for a lower
+limit on the latest version. A nonempty Delta file known to contain only
+that node can supply one from its minimum version. The reader keeps the
+latest-row query so newer files with missing statistics can still win.
+This works for the highest version, not the highest sensor timestamp.
+
 ### What the reader still has to find
 
 The manifest identifies the **ordered contents of one series**. Its
