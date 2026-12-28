@@ -76,6 +76,25 @@ after reopen, including the old well alarm. The test threshold and the
 choice to act on every arrival belong to this fixture. The monitor
 experiment still uses one ledger per report.
 
+### Committed answers across a rejected write
+
+**2026-12-28 UTC · Test extension.** [The hook](https://github.com/jmacd/watertown/commit/d652a9e3fa4fa3b84ecbad3618bbe09ef4aae496)
+now obtains the prior pressure decision from the [provider's saved summary](../../../crates/provider/src/version_cache/summary.rs).
+The fixture saves all six decisions on disk and keeps the in-memory
+answers for comparison. The hook resolves each pressure file from its
+directory entry so that looking up the name need not open the series.
+
+The two cases start with the same reading of 40 and the same late 10:
+
+| Outcome | Required after reopen |
+|---|---|
+| Commit | The first tick reads one pressure decision file. The next checks the commit tip without opening the sample or any decision file. |
+| [Reject](https://github.com/jmacd/watertown/commit/487a75cba4f1e866d3e8351de8849372316f9ca8) | A second hook reads the pending alarm before failing. Both pressure histories must still have one row. The saved 40 and all six original decisions must remain usable without replay. |
+
+These checks use one prior decision per series. The [10 to 1,000 version
+comparison](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)
+measures the storage operations separately.
+
 ## Original documents
 
 | Document | First record (UTC) | Merged into main |
