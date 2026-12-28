@@ -29,6 +29,7 @@ struct ExpectedContentRoots {
 
 struct PreparedCommit {
     spine: CommitSpine,
+    log_update: crate::content_tree::LogUpdate,
     content_roots: ExpectedContentRoots,
     index_bytes: Vec<u8>,
 }
@@ -536,20 +537,10 @@ impl<'a> StewardTransactionGuard<'a> {
                 // same Delta transaction as the data, by `write_reserved_nodes`.
                 // The control-table copy recorded below is a disposable,
                 // rebuildable cache -- not the source of truth.
-                let (commit_spine, index_bytes) = prepared_commit
-                    .map_or((None, None), |prepared| {
-                        (Some(prepared.spine), Some(prepared.index_bytes))
-                    });
-
-                // The leaf appended to the transparency log is the commit
-                // object of this commit; a spine is present exactly when the
-                // reserved commit-log node got a new leaf this transaction.
-                let has_leaf = commit_spine.is_some();
-
-                if let Some(index_bytes) = index_bytes
+                if let Some(prepared) = &prepared_commit
                     && let Err(error) =
                         crate::local_content::LocalContentStore::new(&self.pond_path)
-                            .write_manifest_root_cursor(&pond_id.to_string(), &index_bytes)
+                            .write_manifest_root_cursor(&pond_id.to_string(), &prepared.index_bytes)
                 {
                     log::warn!(
                         "committed manifest-root cursor could not be refreshed; the next \
@@ -557,6 +548,9 @@ impl<'a> StewardTransactionGuard<'a> {
                     );
                 }
 
+                let (commit_spine, log_update) = prepared_commit
+                    .map(|prepared| (prepared.spine, prepared.log_update))
+                    .unzip();
                 self.control_table
                     .record_data_committed(
                         &self.txn_meta,
@@ -584,11 +578,12 @@ impl<'a> StewardTransactionGuard<'a> {
                 // against the pond-resident commit-log node, so a previously
                 // dropped append (crash, I/O error, unwritable `{POND}/tlog`)
                 // self-heals on the next commit.
-                if has_leaf {
+                if let Some(update) = log_update {
                     crate::content_tree::materialize_tlog(
                         &self.pond_path,
                         persistence.table().clone(),
                         pond_id,
+                        update,
                     )
                     .await;
                 }

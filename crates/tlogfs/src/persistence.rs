@@ -1346,6 +1346,23 @@ impl State {
             }))
     }
 
+    /// Match the whole local commit-log node, including imported rows in
+    /// other partitions. External Adds carry no per-node inventory.
+    pub async fn is_single_log_append(&self, commit_hash: &str) -> TinyFSResult<bool> {
+        self.coherence.ensure_open()?;
+        let log = tinyfs::NodeID::from_hex_string(tinyfs::LOG_NODE_UUID).map_other()?;
+        let inner = self.inner.lock().await;
+        let mut rows = inner
+            .records
+            .iter()
+            .filter(|row| row.node_id == log && row.pond_id == self.pond_id);
+        Ok(inner.external_add_actions.is_empty()
+            && rows.next().is_some_and(|row| {
+                row.part_id == tinyfs::PartID::root() && row.blake3.as_deref() == Some(commit_hash)
+            })
+            && rows.next().is_none())
+    }
+
     /// Synthesize the uncommitted live rows of the current transaction: every
     /// pending file/series record plus a full-snapshot row for each in-memory
     /// directory modified this transaction.  Combined with the committed Delta

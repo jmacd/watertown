@@ -5,6 +5,7 @@
 //! Stamp the reserved manifest index and commit log in the data transaction they describe.
 
 use super::{ExpectedContentRoots, PreparedCommit};
+use crate::content_tree::LogUpdate;
 use crate::{PondTxnMetadata, StewardError};
 use std::path::Path;
 use tlogfs::transaction_guard::TransactionGuard;
@@ -165,7 +166,7 @@ pub(super) async fn write_reserved_nodes(
     let commit_hash = sync_store::content::ObjectHash::from_hex(&spine.commit_hash)
         .map_err(StewardError::Content)?;
     let _ = local_store.put(commit_hash, &commit_object)?;
-    let mut log_writer = if root.exists(LOG_NODE_NAME).await {
+    let mut log_writer = if root.entry(LOG_NODE_NAME).await?.is_some() {
         root.async_writer_path_with_type(LOG_NODE_NAME, tinyfs::EntryType::FilePhysicalSeries)
             .await?
     } else {
@@ -176,8 +177,24 @@ pub(super) async fn write_reserved_nodes(
     log_writer.write_all(&commit_object).await?;
     log_writer.shutdown().await?;
 
+    let log_update = if let (Some(previous_delta), Some(parent)) =
+        (committed_table.version(), parent_commit_hash)
+        && data_tx
+            .state()?
+            .is_single_log_append(&spine.commit_hash)
+            .await?
+    {
+        LogUpdate::Append {
+            previous_delta,
+            parent,
+            bytes: commit_object,
+        }
+    } else {
+        LogUpdate::Reconcile
+    };
     Ok(PreparedCommit {
         spine,
+        log_update,
         index_bytes: inputs.index_bytes,
         content_roots: ExpectedContentRoots {
             root_tree_hash: inputs.root_tree_hash.to_hex(),

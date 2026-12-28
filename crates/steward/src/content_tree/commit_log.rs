@@ -7,32 +7,71 @@
 use crate::{StewardError, control_table::CommitSpine};
 use datafusion::execution::context::SessionContext;
 use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
+use sync_store::Checkpoint;
 use sync_store::content::{
     Commit, ContentModelVersion, ManifestChange, ObjectDescriptor, ObjectHash, PackDescriptor,
     Provenance,
 };
+
+/// Only the reserved-node writer can supply a single new leaf. Maintenance
+/// and transactions with additional imports require ordinary reconciliation.
+pub(crate) enum LogUpdate {
+    Reconcile,
+    Append {
+        previous_delta: u64,
+        parent: ObjectHash,
+        bytes: Vec<u8>,
+    },
+}
+
+// A receipt certifies one completed export, not a leaf position. The same
+// checkpoint size can describe different ponds, histories or restored data.
+fn export_receipt(checkpoint: &Checkpoint, delta: u64, tip: ObjectHash) -> ObjectHash {
+    ObjectHash::of_bytes(format!("tlog-export.1\n{}{delta}\n{tip}", checkpoint.encode()).as_bytes())
+}
+
+fn read_receipt(path: &Path) -> io::Result<Option<ObjectHash>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => ObjectHash::from_hex(&text)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_receipt(path: &Path, receipt: ObjectHash) -> io::Result<()> {
+    let dir = path.parent().expect("receipt in pond cache");
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(receipt.to_hex().as_bytes())?;
+    _ = file.persist(path)?;
+    Ok(())
+}
 
 /// Reconcile a pond's transparency-log tiles with its committed leaf sequence
 /// and re-emit the checkpoint (design Decision D5/D9).
 ///
 /// The authoritative leaf sequence is the pond-resident commit-log node's
 /// ordered `commit_object` bytes; the tile log is a derived, re-materializable
-/// export.  The writer drives its next leaf position from the committed leaf
-/// count, replaying every leaf the export is missing in commit order, so a
-/// dropped append self-heals on the next commit.
+/// export. A receipt for the exact parent permits one direct append. Otherwise
+/// the committed leaf count drives recovery, including after a dropped export.
 ///
 /// Failures are logged and swallowed: the transparency log is a derived
 /// publishing artifact and must not unwind an already-committed transaction.
 /// Shared by the guard's write commit and [`crate::Ship::compact`].
 pub(crate) async fn materialize_tlog(
-    pond_path: &std::path::Path,
+    pond_path: &Path,
     table: deltalake::DeltaTable,
     pond_id: uuid::Uuid,
+    update: LogUpdate,
 ) {
     let start = std::time::Instant::now();
     let dir = crate::get_tlog_path(pond_path);
     let origin = format!("watertown/{pond_id}");
-    let exported = match sync_store::Checkpoint::read(&dir) {
+    let checkpoint = match Checkpoint::read(&dir) {
         Ok(Some(cp)) if cp.origin != origin => {
             log::error!(
                 "transparency-log checkpoint belongs to {}, expected {origin}",
@@ -40,38 +79,80 @@ pub(crate) async fn materialize_tlog(
             );
             return;
         }
-        Ok(cp) => cp.map_or(0, |cp| cp.size),
+        Ok(cp) => cp,
         Err(e) => {
             log::error!("failed to read transparency-log checkpoint: {e}");
             return;
         }
     };
 
-    let data_path = crate::get_data_path(pond_path);
-    let missing = match read_log_suffix(table, &data_path, &pond_id.to_string(), exported).await {
-        Ok(leaves) => leaves,
-        Err(e) => {
-            log::error!("failed to read transparency-log leaf sequence: {e}");
-            return;
+    let exported = checkpoint.as_ref().map_or(0, |cp| cp.size);
+    let receipt = pond_path.join("cache/tlog-export");
+    let delta = table.version();
+    let direct = match (update, checkpoint.as_ref(), delta) {
+        (
+            LogUpdate::Append {
+                previous_delta,
+                parent,
+                bytes,
+            },
+            Some(cp),
+            Some(current),
+        ) if previous_delta.checked_add(1) == Some(current) => match read_receipt(&receipt) {
+            Ok(Some(saved)) if saved == export_receipt(cp, previous_delta, parent) => Some(bytes),
+            Ok(_) => None,
+            Err(error) => {
+                log::error!(
+                    "read {}: {error}; reconciling from the commit log",
+                    receipt.display()
+                );
+                None
+            }
+        },
+        _ => None,
+    };
+    let missing = if let Some(bytes) = direct {
+        vec![bytes]
+    } else {
+        log::debug!("Reconciling transparency log from Delta {delta:?} at size {exported}");
+        let data_path = crate::get_data_path(pond_path);
+        match read_log_suffix(table, &data_path, &pond_id.to_string(), exported).await {
+            Ok(leaves) => leaves,
+            Err(e) => {
+                log::error!("failed to read transparency-log leaf sequence: {e}");
+                return;
+            }
         }
     };
-    if missing.is_empty() {
+    let Some(last) = missing.last() else {
         log::debug!(
             "transparency log caught up (size={exported}, elapsed_ms={})",
             start.elapsed().as_millis()
         );
         return;
-    }
+    };
 
     let log = sync_store::TileLog::new(dir, origin);
     let appended = missing.len();
+    let tip = ObjectHash::of_bytes(last);
     match log.append_leaf_data(missing) {
-        Ok(checkpoint) => log::debug!(
-            "transparency log checkpoint emitted (size={}, root={}, appended={appended}, elapsed_ms={})",
-            checkpoint.size,
-            checkpoint.root.to_hex(),
-            start.elapsed().as_millis()
-        ),
+        Ok(checkpoint) => {
+            if let Some(version) = delta
+                && let Err(error) =
+                    write_receipt(&receipt, export_receipt(&checkpoint, version, tip))
+            {
+                log::error!(
+                    "write {}: {error}; next export will reconcile from the commit log",
+                    receipt.display()
+                );
+            }
+            log::debug!(
+                "transparency log checkpoint emitted (size={}, root={}, appended={appended}, elapsed_ms={})",
+                checkpoint.size,
+                checkpoint.root.to_hex(),
+                start.elapsed().as_millis()
+            );
+        }
         Err(e) => log::error!("failed to materialize transparency-log tiles: {e}"),
     }
 }
@@ -87,7 +168,7 @@ pub(crate) async fn materialize_tlog(
 /// read (which would concatenate every leaf).
 pub(crate) async fn read_log_leaves(
     table: deltalake::DeltaTable,
-    data_path: &std::path::Path,
+    data_path: &Path,
     pond_id: &str,
 ) -> Result<Vec<Vec<u8>>, StewardError> {
     read_log_suffix(table, data_path, pond_id, 0).await
@@ -95,7 +176,7 @@ pub(crate) async fn read_log_leaves(
 
 async fn read_log_suffix(
     table: deltalake::DeltaTable,
-    data_path: &std::path::Path,
+    data_path: &Path,
     pond_id: &str,
     exported: u64,
 ) -> Result<Vec<Vec<u8>>, StewardError> {
@@ -282,7 +363,7 @@ pub(crate) async fn index_root_pointer_bytes(
 /// when the log node is empty (genesis).
 pub(crate) async fn log_tip_commit_hash(
     table: deltalake::DeltaTable,
-    data_path: &std::path::Path,
+    data_path: &Path,
     pond_id: &str,
 ) -> Result<Option<ObjectHash>, StewardError> {
     let row: Option<LogLeaf> = latest_reserved_row(
@@ -335,7 +416,7 @@ fn log_tip_hash(bytes: &[u8]) -> Result<Option<ObjectHash>, StewardError> {
 /// Returns an error if the log node cannot be read or a leaf cannot be decoded.
 pub(crate) async fn read_log_spines(
     table: deltalake::DeltaTable,
-    data_path: &std::path::Path,
+    data_path: &Path,
     pond_id: &str,
 ) -> Result<HashMap<i64, CommitSpine>, StewardError> {
     let leaves = read_log_leaves(table, data_path, pond_id).await?;
@@ -399,6 +480,71 @@ pub(crate) fn build_commit_spine(
 mod tests {
     use super::*;
     use crate::Ship;
+
+    #[tokio::test]
+    async fn matching_export_skips_delta_reads_and_receipt_loss_recovers() -> anyhow::Result<()> {
+        use deltalake::DeltaTableBuilder;
+        use query_foundation::metrics::ObjectStoreMetrics;
+        use query_foundation::testkit::InstrumentedObjectStore;
+        use std::sync::Arc;
+        use sync_store::TileLog;
+
+        let tmp = tempfile::tempdir()?;
+        let pond = tmp.path().join("pond");
+        let mut ship = Ship::create_pond(&pond, "test-host").await?;
+        let metrics = Arc::new(ObjectStoreMetrics::default());
+        let table = ship.data_persistence().table();
+        let store = InstrumentedObjectStore::new(table.object_store(), metrics.clone())
+            .with_ordered_listing();
+        let url = url::Url::parse("memory:///")?;
+        let measured = DeltaTableBuilder::from_url(url.clone())?
+            .with_storage_backend(Arc::new(store), url)
+            .load()
+            .await?;
+        assert_eq!(measured.version(), table.version());
+        ship.data_persistence_mut().set_table(measured);
+
+        let receipt = pond.join("cache/tlog-export");
+        let log = TileLog::new(
+            crate::get_tlog_path(&pond),
+            format!("watertown/{}", ship.control_table().pond_id_uuid()),
+        );
+        let metadata = crate::PondUserMetadata::new(vec!["test-export".into()]);
+        for (path, direct) in [
+            ("/first", false),
+            ("/next", true),
+            ("/lost", false),
+            ("/damaged", false),
+            ("/resumed", true),
+        ] {
+            match path {
+                "/lost" => std::fs::remove_file(&receipt)?,
+                "/damaged" => std::fs::write(&receipt, "invalid receipt")?,
+                _ => {}
+            }
+            let tx = ship.begin_write_suppressed(&metadata).await?;
+            let _ = tx.root().await?.create_dir_path(path).await?;
+            // Exclude commit preparation and suppress unrelated post-commit factories.
+            let version = tx
+                .commit_reporting_local_completion(|| metrics.reset())
+                .await?;
+            assert!(version.is_some());
+            let work = metrics.snapshot();
+            assert_eq!(work.object_gets == 0, direct, "{path}: {work:?}");
+            let leaves = read_log_leaves(
+                ship.data_persistence().table().clone(),
+                ship.data_persistence().store_path(),
+                &ship.control_table().pond_id_uuid().to_string(),
+            )
+            .await?;
+            let expected: Vec<_> = leaves
+                .iter()
+                .map(|b| sync_store::tlog::hash_leaf(b))
+                .collect();
+            assert_eq!(log.load_leaves()?, expected, "{path}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn commit_log_reads_externalized_leaves_only_in_requested_suffix() {
