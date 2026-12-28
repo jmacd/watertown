@@ -69,8 +69,10 @@ timestamp. Reusing 40 would miss the alarm. The sample and the pressure
 decision must share a transaction sequence, and another tick after reopen
 must save 10 without repeating the decision.
 
-The [six-series comparison](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)
-checks the committed result against replay. The test threshold and the
+[CI at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652)
+confirmed that only the pressure decision changed. All six results
+matched [full replay](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)
+after reopen, including the old well alarm. The test threshold and the
 choice to act on every arrival belong to this fixture. The monitor
 experiment still uses one ledger per report.
 

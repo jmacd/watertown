@@ -249,7 +249,7 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 [065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook. With three days of readings and 24 committed transitions, reading the ledger took 1.78 seconds of a 2.64-second hook in the debug image. The plain write also slowed down.
 
-The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-reading) checks that a pending reading supersedes a saved answer and commits with its decision. A repeat tick should leave all six series unchanged.
+The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-reading) confirmed that a pending reading superseded a saved answer and committed with its decision. A repeat tick left all six series unchanged.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
@@ -257,7 +257,7 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
-**[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Compare saved answers, grouped Delta discovery and full replay on the same six series. A late pressure decision changes the alarm while an earlier append still has the greatest timestamp.
+**[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Saved answers needed one new pressure file at 10, 100 and 1,000 prior versions. Grouped discovery opened the same 8, 10 and 12 series files as full replay. A late decision changed the alarm while an earlier append still had the greatest timestamp.
 
 **[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero ledger files opened on reuse and 24 on replay.
 

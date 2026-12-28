@@ -9,8 +9,10 @@ also answer "which observation has the greatest timestamp?"
 ## Starting point and outcome
 
 **2026-12-28 UTC · [Six decisions and their observation times](#six-decisions-and-their-observation-times).**
-Two test producers compare a late append with full replay. One grows
-pressure history while five series stay fixed. The other uses an
+Both test producers [matched full replay at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652).
+With six answers saved in memory, a late append required one pressure
+file at all three history sizes. Grouped discovery opened the same
+series files as replay. The second producer uses an
 [0111 hook](../0111-pre-commit-hooks/README.md#a-late-pressure-reading)
 to derive the decision from a pending sample.
 
@@ -779,16 +781,29 @@ well alarm stays open.
 | Grouped Delta query | Find `MAX(version)` for each of the same six nodes and fetch each decision by its record name. |
 | Full replay | Decode every row and sort separately by producer sequence and by `(timestamp, producer_seq)`. Check all three answers per series. |
 
-The [store meter](../../../crates/steward/src/ship/tests.rs) starts from
-the same Delta version with file IDs in hand. The test checks distinct
-files opened for discovery, suffix metadata, payload and replay. The
-grouped query returns six positions but is expected to open the same
-files as replay. The saved-answer path should open one commit-log file
-and only the new pressure file, with no series reads on a repeat.
-Seeding a batch of versions in one commit separates version count from
-file count. Pond startup, saving the initial answers and work inside
-the [separate hook fixture](../0111-pre-commit-hooks/README.md#a-late-pressure-reading)
-are outside these measurements.
+[CI at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652)
+passed these assertions. The [store meter](../../../crates/steward/src/ship/tests.rs)
+counts distinct series files opened per phase on the same Delta snapshot,
+starting with file IDs in hand.
+
+| Prior pressure versions | Verified suffix / payload | Unchanged repeat | Grouped discovery / payload | Full replay files / rows |
+|---:|---:|---:|---:|---:|
+| 10 | 1 / 1 | 0 | 8 / 6 | 8 / 16 |
+| 100 | 1 / 1 | 0 | 10 / 6 | 10 / 106 |
+| 1,000 | 1 / 1 | 0 | 12 / 6 | 12 / 1,006 |
+
+Checking the six identities opened one commit-log file on each read.
+Suffix metadata and payload came from the **same** pressure file.
+The grouped query returned six positions, but grouping saved no file
+opens during discovery. Each round adds two pressure files: one batch of
+seed versions and one late decision. Five files never change.
+
+Keep the per-report ledger for the monitor experiment. Both layouts
+can reuse an unchanged result without opening a series file. This
+comparison gives no reason to add a persistent index for that case.
+It excludes pond startup, preparing the saved answers and work inside
+the [separate hook fixture](../0111-pre-commit-hooks/README.md#a-late-pressure-reading).
+Cold discovery without a prior answer remains a separate question.
 
 ### Conditions for reusing a lookup
 
