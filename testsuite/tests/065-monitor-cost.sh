@@ -53,10 +53,13 @@ quiet() {
     pond tlog show > /tmp/after
     check 'cmp /tmp/before /tmp/after' "$name: no warm-up or measurement changed the commit log"
     jq -s --argjson rows "$rows" --argjson expected "$expected" '
-      length == 4 and .[0].ledger_rows_read == $rows and
-      all(.[1:][]; .ledger_rows_read == 0) and
+      length == 4 and
+      (if $rows > 0 then
+        .[0].ledger_resumed and .[0].ledger_versions == 1 and .[0].ledger_rows_read == 1
+       else .[0].ledger_rows_read == 0 end) and
+      all(.[1:][]; .ledger_rows_read == 0 and .ledger_versions == 0 and (.ledger_resumed | not)) and
       all(.[]; .committed == false and .ledger_rows == $rows and
-        .ledger_us + .checks_us <= .hook_us and .hook_us <= .transaction_us and
+        .ledger_identity_us <= .ledger_us and .ledger_us + .checks_us <= .hook_us and .hook_us <= .transaction_us and
         all(.snapshot.checks[]; .reading.state == "healthy" and
             (.condition_active | not) and (.monitor_failed | not)) and
         (.snapshot.checks | map({key: .id, value: .reading.sample_count}) | from_entries) == $expected)
@@ -66,19 +69,20 @@ quiet() {
 
     jq -sr --arg name "$name" '
       def median: sort | .[1];
-      .[:3] as $plain | .[3:] as $hook |
-      ["| " + $name, $hook[0].ledger_rows, $hook[0].ledger_rows_read,
+      .[:3] as $plain | .[4:] as $hook |
+      ["| " + $name, $hook[0].ledger_rows, .[3].ledger_rows_read, $hook[0].ledger_versions, $hook[0].ledger_rows_read,
        ($plain | map(.transaction_us) | median),
        ($hook | map(.transaction_us) | median),
        ([range(3) as $i | $hook[$i].transaction_us - $plain[$i].transaction_us] | median),
        ($hook | map(.hook_us) | median),
        ($hook | map(.ledger_us) | median),
+       ($hook | map(.ledger_identity_us) | median),
        ($hook | map(.checks_us) | median)] | join(" | ") + " |"
-    ' /tmp/baseline-{1,2,3}.json /tmp/measure-{1,2,3}.json
+    ' /tmp/baseline-{1,2,3}.json /tmp/measure-{0,1,2,3}.json
 }
 
-echo '| Sensor history | Prior transitions | Warm rows read | Plain write (us) | Hooked write (us) | Paired difference (us) | Hook (us) | Ledger (us) | Checks (us) |'
-echo '|---|---:|---:|---:|---:|---:|---:|---:|---:|'
+echo '| Sensor history | Prior transitions | Warm-up rows read | Warm versions | Warm rows read | Plain write (us) | Hooked write (us) | Paired difference (us) | Hook (us) | Ledger (us) | Of which identity (us) | Checks (us) |'
+echo '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
 hour='{"pressure":10,"well":120,"tank":120,"chlorine":120,"leak":120,"ph":120}'
 full='{"pressure":10,"well":360,"tank":360,"chlorine":2880,"leak":8640,"ph":360}'
 setup short hour
@@ -103,13 +107,13 @@ check 'cmp /tmp/without-history /tmp/with-history' "closed incidents leave the s
 
 pond copy host:///tmp/history.csv /unrelated.csv
 sample measure sibling
-check 'jq -e ".ledger_rows == 24 and .ledger_rows_read == 0 and (.committed | not)" /tmp/measure-sibling.json' \
+check 'jq -e ".ledger_rows == 24 and .ledger_versions == 0 and .ledger_rows_read == 0 and (.committed | not)" /tmp/measure-sibling.json' \
     "an unrelated commit leaves the ledger summary reusable"
 summary=("$POND"/cache/summary_*.json)
 [[ ${#summary[@]} == 1 && -f ${summary[0]} ]]
 mv "${summary[0]}" /tmp/saved-summary.json
 sample measure rebuild
-check 'jq -e ".ledger_rows == 24 and .ledger_rows_read == 24 and (.committed | not)" /tmp/measure-rebuild.json' \
+check 'jq -e ".ledger_rows == 24 and .ledger_versions == 24 and .ledger_rows_read == 24 and (.committed | not)" /tmp/measure-rebuild.json' \
     "losing the summary replays the full ledger"
 check 'jq -se ".[0].snapshot == .[1].snapshot" /tmp/measure-{sibling,rebuild}.json' \
     "replay and reuse agree at the same committed snapshot"

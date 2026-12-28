@@ -178,6 +178,9 @@ pub async fn run(
                     "checks_us": alerts.checks_elapsed.as_micros(),
                     "ledger_rows": alerts.ledger_rows,
                     "ledger_rows_read": alerts.ledger_rows_read,
+                    "ledger_identity_us": alerts.ledger_work.identity_elapsed.as_micros(),
+                    "ledger_versions": alerts.ledger_work.versions,
+                    "ledger_resumed": alerts.ledger_work.resumed,
                     "snapshot": alerts.snapshot(if committed { sequence } else { before })?,
                 })
             }

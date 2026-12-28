@@ -9,8 +9,10 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::prelude::DataFrame;
 use provider::FactoryContext;
+use provider::version_cache::{Fold, SummaryWork, incremental_table_summary};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tinyfs::arrow::{ForArrow, ParquetExt};
 use tinyfs::{EntryType, Error, FileID, Result, ResultExt, WD};
@@ -27,6 +29,8 @@ pub struct AlertEvaluation {
     pub ledger_rows: usize,
     #[serde(skip)]
     pub ledger_rows_read: usize,
+    #[serde(skip)]
+    pub ledger_work: SummaryWork,
     #[serde(skip)]
     pub ledger_elapsed: Duration,
     #[serde(skip)]
@@ -134,17 +138,10 @@ async fn ledger_frame(id: FileID, context: &FactoryContext, name: &str) -> Resul
         .map_other_context(format!("open alert ledger /{name}"))
 }
 
-// A series version holds only the checks that changed in that transaction.
-// Fold the full series by commit sequence, independent of evaluation time.
-async fn read_prior(
-    id: FileID,
-    context: &FactoryContext,
-    name: &str,
-    pond: &str,
-) -> Result<(HashMap<String, Prior>, usize)> {
-    let mut states = HashMap::<String, Prior>::new();
-    let batches = ledger_frame(id, context, name)
-        .await?
+type LedgerState = (HashMap<String, Prior>, usize);
+
+async fn read_rows(frame: DataFrame, name: &str) -> Result<Vec<StateRow>> {
+    let batches = frame
         .select_columns(&["transaction_sequence", "pond", "check_id", "kind", "active"])
         .map_other_context(format!("plan alert ledger /{name}"))?
         .collect()
@@ -156,10 +153,32 @@ async fn read_prior(
             .map_other_context(format!("decode alert ledger /{name}"))?;
         rows.extend(decoded);
     }
-    let row_count = rows.len();
     rows.sort_unstable_by_key(|row| row.transaction_sequence);
+    Ok(rows)
+}
+
+fn fold_rows(
+    prior: Option<LedgerState>,
+    rows: Vec<StateRow>,
+    name: &str,
+    pond: &str,
+    sequence: i64,
+) -> Result<Fold<LedgerState>> {
+    let (mut states, count) = prior.unwrap_or_default();
+    // Append order is proven for the leaves, not for producer sequences.
+    // An overlapping group needs the same global sort as a cold replay.
+    if let Some(first) = rows.first()
+        && states.values().any(|state| {
+            state.condition.sequence.max(state.monitor.sequence) >= first.transaction_sequence
+        })
+    {
+        return Ok(Fold::Replay);
+    }
+    let row_count = count
+        .checked_add(rows.len())
+        .ok_or_else(|| Error::Other(format!("row count overflow in alert ledger /{name}")))?;
     for row in rows {
-        if row.pond != pond || !(1..context.txn_seq).contains(&row.transaction_sequence) {
+        if row.pond != pond || !(1..sequence).contains(&row.transaction_sequence) {
             return Err(Error::Other(format!(
                 "unexpected pond or sequence in alert ledger /{name}"
             )));
@@ -186,7 +205,7 @@ async fn read_prior(
     if states.is_empty() {
         return Err(Error::Other(format!("empty existing alert ledger /{name}")));
     }
-    Ok((states, row_count))
+    Ok(Fold::Complete((states, row_count)))
 }
 
 impl MonitorConfig {
@@ -206,18 +225,18 @@ impl MonitorConfig {
         }
         let root = context.root().await?;
         let started = Instant::now();
-        let mut ledger_rows_read = 0;
-        let (mut prior, ledger_rows) = match ledger_id(&root, ledger).await? {
-            None => (HashMap::new(), 0),
-            Some(id) => provider::version_cache::table_summary(
+        let ledger_rows_read = AtomicUsize::new(0);
+        let ((mut prior, ledger_rows), ledger_work) = match ledger_id(&root, ledger).await? {
+            None => (LedgerState::default(), SummaryWork::default()),
+            Some(id) => incremental_table_summary(
                 &context.context,
                 id,
                 "alert-transitions",
                 &(1, self),
-                async || {
-                    let result = read_prior(id, context, ledger, &self.pond).await?;
-                    ledger_rows_read = result.1;
-                    Ok(result)
+                |prior, frame| async {
+                    let rows = read_rows(frame, ledger).await?;
+                    _ = ledger_rows_read.fetch_add(rows.len(), Ordering::Relaxed);
+                    fold_rows(prior, rows, ledger, &self.pond, context.txn_seq)
                 },
             )
             .await
@@ -302,7 +321,8 @@ impl MonitorConfig {
             transitions: rows.len(),
             latest_transition,
             ledger_rows,
-            ledger_rows_read,
+            ledger_rows_read: ledger_rows_read.into_inner(),
+            ledger_work,
             ledger_elapsed,
             checks_elapsed,
             report_id: context.file_id,
@@ -313,5 +333,38 @@ impl MonitorConfig {
                 checks,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumed_transition_checks_the_previous_signal_and_replays_overlap() -> Result<()> {
+        let row = |sequence, active| StateRow {
+            transaction_sequence: sequence,
+            pond: "water".into(),
+            check_id: "pressure".into(),
+            kind: "condition".into(),
+            active,
+        };
+        let apply = |seq, active| {
+            let Fold::Complete(state) = fold_rows(None, vec![row(5, true)], "alerts", "water", 9)?
+            else {
+                panic!("full scan requested replay");
+            };
+            fold_rows(Some(state), vec![row(seq, active)], "alerts", "water", 9)
+        };
+        assert!(matches!(apply(4, false)?, Fold::Replay));
+        assert!(matches!(apply(5, false)?, Fold::Replay));
+        assert!(apply(6, true).is_err());
+        let Fold::Complete((states, total)) = apply(6, false)? else {
+            panic!("ordered transition required replay");
+        };
+        assert_eq!(total, 2);
+        assert!(!states["pressure"].condition.active);
+        assert_eq!(states["pressure"].condition.sequence, 6);
+        Ok(())
     }
 }
