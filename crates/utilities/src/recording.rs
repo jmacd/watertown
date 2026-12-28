@@ -295,13 +295,24 @@ pub async fn oplog_lookup<T, E>(
     version: u64,
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    if active() {
-        use sprintr_prototype::{Instrument, span};
-        let lookup = span!(
+    oplog_request(query, || {
+        sprintr_prototype::span!(
             "oplog lookup: version {} of {}",
             file_version = version,
             file = id.to_string().as_str()
-        );
+        )
+    })
+    .await
+}
+
+/// Keep every DataFusion scan of a logical lookup linked to the same request.
+pub async fn oplog_request<T>(
+    query: impl Future<Output = T>,
+    start: impl FnOnce() -> sprintr_prototype::Span,
+) -> T {
+    if active() {
+        use sprintr_prototype::Instrument;
+        let lookup = start();
         // The binding applies to the work, not to the start or end of its requester.
         if let Some(role) = span_role(&lookup, &requested_by) {
             return query.instrument(lookup.with_binding(role)).await;

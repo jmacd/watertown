@@ -126,6 +126,7 @@ pub struct InnerState {
     /// something did.
     poisoned: Option<String>,
     session_context: Arc<SessionContext>,
+    txn_id: uuid7::Uuid,
     txn_seq: i64,
     /// Options for large file storage (compression, etc.)
     large_file_options: crate::large_files::LargeFileOptions,
@@ -899,7 +900,7 @@ impl OpLogPersistence {
         let inner_state = InnerState::new(
             self.path.clone(),
             self.table.clone(),
-            metadata.txn_seq,
+            metadata,
             self.large_file_options.clone(),
         )
         .await?;
@@ -2049,7 +2050,7 @@ impl InnerState {
     async fn new<P: AsRef<Path>>(
         path: P,
         table: DeltaTable,
-        txn_seq: i64,
+        metadata: &PondTxnMetadata,
         large_file_options: crate::large_files::LargeFileOptions,
     ) -> Result<Self, TLogFSError> {
         let ctx = Arc::new(utilities::query_session::pond_session()?);
@@ -2078,7 +2079,8 @@ impl InnerState {
             series_tail: None,
             poisoned: None,
             session_context: ctx,
-            txn_seq,
+            txn_id: metadata.user.txn_id,
+            txn_seq: metadata.txn_seq,
             large_file_options,
             external_add_actions: Vec::new(),
         })
@@ -3374,6 +3376,42 @@ impl InnerState {
         id: FileID,
         directory_only: bool,
     ) -> Result<Option<OplogEntry>, TLogFSError> {
+        utilities::sprintr::attributes! {
+            /// Kind of latest-record request, including the directory-only predicate
+            lookup_kind: str = "watertown.oplog.lookup";
+            /// Transaction attempt that owns the Delta table snapshot
+            transaction: str = "watertown.oplog.transaction_id";
+            /// Delta table version used by this transaction, or unversioned
+            snapshot: str = "watertown.oplog.snapshot";
+        }
+        utilities::recording::oplog_request(self.select_latest_record(id, directory_only), || {
+            utilities::sprintr::span!(
+                "latest {} for {} in transaction {} at Delta snapshot {}",
+                lookup_kind = if directory_only { "directory" } else { "node" },
+                utilities::recording::file = id.to_string(),
+                transaction = self.txn_id.to_string(),
+                snapshot = self
+                    .table
+                    .version()
+                    .map_or_else(|| "unversioned".to_owned(), |v| v.to_string())
+            )
+        })
+        .await
+    }
+
+    async fn select_latest_record(
+        &self,
+        id: FileID,
+        directory_only: bool,
+    ) -> Result<Option<OplogEntry>, TLogFSError> {
+        utilities::sprintr::attributes! {
+            /// SQL step within a latest-record request
+            phase: str = "watertown.oplog.phase";
+        }
+        utilities::sprintr::instruments! {
+            /// Timestamp breaking ties between rows at the same logical version
+            revision_time: gauge<i64> = "watertown.oplog.timestamp", unit = "us";
+        }
         #[derive(Deserialize)]
         struct Revision {
             version: i64,
@@ -3395,22 +3433,30 @@ impl InnerState {
         }
         // A LIMIT on SELECT * can still scan payload columns while finding
         // the winning row. Resolve its identity first within this snapshot.
-        let revisions: Vec<Revision> = self
-            .query_oplog_rows(&format!(
-                "SELECT version, timestamp FROM delta_table WHERE {predicate} \
-                 ORDER BY version DESC, timestamp DESC LIMIT 1"
-            ))
-            .await?;
+        let sql = format!(
+            "SELECT version, timestamp FROM delta_table WHERE {predicate} \
+             ORDER BY version DESC, timestamp DESC LIMIT 1"
+        );
+        let revisions: Vec<Revision> = utilities::pond_trace_await!(
+            self.query_oplog_rows(&sql),
+            "select oplog {}",
+            phase = "revision"
+        )?;
         let Some(revision) = revisions.into_iter().next() else {
             return Ok(None);
         };
-        let records = self
-            .query_oplog_rows(&format!(
-                "SELECT * FROM delta_table WHERE {predicate} AND version = {} \
-                 AND timestamp = to_timestamp_micros({}) LIMIT 1",
-                revision.version, revision.timestamp
-            ))
-            .await?;
+        let sql = format!(
+            "SELECT * FROM delta_table WHERE {predicate} AND version = {} \
+             AND timestamp = to_timestamp_micros({}) LIMIT 1",
+            revision.version, revision.timestamp
+        );
+        let records = utilities::pond_trace_await!(
+            self.query_oplog_rows(&sql),
+            "read oplog {} for version {} at {} us",
+            phase = "payload",
+            utilities::recording::file_version = revision.version as u64,
+            revision_time = revision.timestamp
+        )?;
         Ok(records.into_iter().next())
     }
 
