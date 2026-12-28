@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use arrow::record_batch::RecordBatch;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
 use std::io::{self, IsTerminal, Write};
@@ -31,24 +32,75 @@ fn resolve_auto_format(format: &str, is_queryable: bool, is_testing: bool) -> &s
     }
 }
 
-/// Handle output from a DataFusion stream based on display mode
-/// Consolidates common output logic used by all cat operations
-#[allow(clippy::print_stdout)]
+/// Count only batches delivered to the formatter. Internal scans and CSV's
+/// synthetic header batch never pass through this boundary.
+struct QueryResults {
+    inner: SendableRecordBatchStream,
+    rows: u64,
+    batches: u64,
+}
+
+impl QueryResults {
+    async fn next(&mut self) -> Option<datafusion::error::Result<RecordBatch>> {
+        let next = self.inner.next().await?;
+        if let Ok(batch) = &next {
+            self.rows += batch.num_rows() as u64;
+            self.batches += 1;
+        }
+        Some(next)
+    }
+}
+
 async fn handle_stream_output(
-    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+    stream: SendableRecordBatchStream,
     display: &str,
-    _sql_query: Option<&str>,
+    output: Option<&mut String>,
+    source_desc: &str,
+) -> Result<()> {
+    utilities::sprintr::attributes! {
+        /// Resolved CLI display mode for a query result
+        output_format: str = "watertown.cat.format";
+        /// Whether the formatter completed, including finalizing the writer
+        output_status: str = "watertown.cat.outcome";
+    }
+    utilities::sprintr::instruments! {
+        /// Rows consumed from the final query stream
+        result_rows: counter<u64> = "watertown.cat.rows", unit = "{row}";
+        /// Record batches consumed from the final query stream
+        result_batches: counter<u64> = "watertown.cat.batches", unit = "{batch}";
+    }
+    let mut results = QueryResults {
+        inner: stream,
+        rows: 0,
+        batches: 0,
+    };
+    let result = write_query_results(&mut results, display, output, source_desc).await;
+    utilities::pond_trace_event!(
+        "cat {} output {}: {} rows in {} batches",
+        output_format = match display {
+            "csv" | "raw" | "table" => display,
+            _ => "unknown",
+        },
+        output_status = if result.is_ok() { "complete" } else { "failed" },
+        result_rows = results.rows,
+        result_batches = results.batches
+    );
+    result
+}
+
+#[allow(clippy::print_stdout)]
+async fn write_query_results(
+    stream: &mut QueryResults,
+    display: &str,
     output: Option<&mut String>,
     source_desc: &str, // For debug messages: "url" or "path"
 ) -> Result<()> {
     if display == "table" {
         // Collect batches for table formatting
         let mut batches = Vec::new();
-        let mut total_rows = 0;
         while let Some(batch_result) = stream.next().await {
             let batch = batch_result
                 .map_err(|e| anyhow::anyhow!("Failed to process batch from stream: {}", e))?;
-            total_rows += batch.num_rows();
             batches.push(batch);
         }
 
@@ -67,9 +119,9 @@ async fn handle_stream_output(
             print!("{}", formatted);
         }
 
-        let batch_count = batches.len();
         debug!(
-            "Successfully formatted {total_rows} rows in {batch_count} batches from: {source_desc}"
+            "Successfully formatted {} rows in {} batches from: {source_desc}",
+            stream.rows, stream.batches
         );
     } else if display == "csv" {
         if let Some(output) = output {
@@ -90,7 +142,7 @@ async fn handle_stream_output(
                     batch_result.map_err(|e| anyhow::anyhow!("Failed to read batch: {}", e))?;
                 batches.push(batch);
             }
-            write_batches_to_buffer(&batches, output)?;
+            write_batches_to_buffer(&batches, output, stream.rows)?;
         } else {
             // Production mode - stream directly to stdout
             write_stream_to_stdout(stream).await?;
@@ -104,24 +156,19 @@ async fn handle_stream_output(
     Ok(())
 }
 
-async fn write_stream_to_csv<W: Write>(
-    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
-    output: W,
-) -> Result<()> {
-    let schema = stream.schema();
+async fn write_stream_to_csv<W: Write>(stream: &mut QueryResults, output: W) -> Result<()> {
+    let schema = stream.inner.schema();
     let mut writer = arrow_csv::WriterBuilder::new()
         .with_header(true)
         .build(output);
-    let mut wrote_batch = false;
     while let Some(batch_result) = stream.next().await {
         let batch =
             batch_result.map_err(|e| anyhow::anyhow!("Failed to read batch for CSV: {e}"))?;
         writer
             .write(&batch)
             .map_err(|e| anyhow::anyhow!("Failed to write CSV batch: {e}"))?;
-        wrote_batch = true;
     }
-    if !wrote_batch {
+    if stream.batches == 0 {
         writer
             .write(&RecordBatch::new_empty(schema))
             .map_err(|e| anyhow::anyhow!("Failed to write empty CSV result: {e}"))?;
@@ -130,9 +177,7 @@ async fn write_stream_to_csv<W: Write>(
 }
 
 /// Write stream directly to stdout as parquet
-async fn write_stream_to_stdout(
-    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
-) -> Result<()> {
+async fn write_stream_to_stdout(stream: &mut QueryResults) -> Result<()> {
     // Get the first batch to determine schema
     let first_batch = match stream.next().await {
         Some(Ok(batch)) => batch,
@@ -152,9 +197,6 @@ async fn write_stream_to_stdout(
     let mut writer = ArrowWriter::try_new(stdout, schema.clone(), Some(props))
         .map_err(|e| anyhow::anyhow!("Failed to create parquet writer: {}", e))?;
 
-    let mut total_rows = first_batch.num_rows();
-    let mut batch_count = 1;
-
     utilities::parquet_policy::validate_batch(&first_batch)?;
     writer
         .write(&first_batch)
@@ -165,8 +207,6 @@ async fn write_stream_to_stdout(
         let batch =
             batch_result.map_err(|e| anyhow::anyhow!("Failed to read batch from stream: {}", e))?;
         utilities::parquet_policy::validate_batch(&batch)?;
-        total_rows += batch.num_rows();
-        batch_count += 1;
         writer
             .write(&batch)
             .map_err(|e| anyhow::anyhow!("Failed to write batch to parquet: {}", e))?;
@@ -179,13 +219,17 @@ async fn write_stream_to_stdout(
 
     debug!(
         "Streamed parquet data to stdout ({} rows in {} batches)",
-        total_rows, batch_count
+        stream.rows, stream.batches
     );
     Ok(())
 }
 
 /// Write batches to in-memory buffer as parquet
-fn write_batches_to_buffer(batches: &[RecordBatch], output: &mut String) -> Result<()> {
+fn write_batches_to_buffer(
+    batches: &[RecordBatch],
+    output: &mut String,
+    total_rows: u64,
+) -> Result<()> {
     if batches.is_empty() {
         return Ok(());
     }
@@ -199,10 +243,8 @@ fn write_batches_to_buffer(batches: &[RecordBatch], output: &mut String) -> Resu
     let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), Some(props))
         .map_err(|e| anyhow::anyhow!("Failed to create parquet writer: {}", e))?;
 
-    let mut total_rows = 0;
     for batch in batches {
         utilities::parquet_policy::validate_batch(batch)?;
-        total_rows += batch.num_rows();
         writer
             .write(batch)
             .map_err(|e| anyhow::anyhow!("Failed to write batch to parquet: {}", e))?;
@@ -380,7 +422,7 @@ async fn cat_impl(
     // If we reach here, content is queryable (non-queryable returned early above)
     let effective_display = resolve_auto_format(display, true, output.is_some());
     utilities::pond_trace_await!(
-        handle_stream_output(stream, effective_display, sql_query, output, path),
+        handle_stream_output(stream, effective_display, output, path),
         "consume query results"
     )?;
 
@@ -591,6 +633,84 @@ mod tests {
         assert_eq!(resolve_auto_format("raw", true, false), "raw");
         assert_eq!(resolve_auto_format("table", false, false), "table");
         assert_eq!(resolve_auto_format("csv", true, false), "csv");
+    }
+
+    #[test]
+    fn recording_counts_only_result_batches_and_distinguishes_partial_failure() -> Result<()> {
+        use datafusion::error::DataFusionError;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let batch = record_batch!(("value", Int64, [11_i64, 22]))?;
+        let mut logger = Logger::new(Vec::new());
+        logger.start()?;
+        logger.with_default(|| -> Result<()> {
+            let _root = span!("consume query results").enter();
+            let render = |display: &str, batches: Vec<datafusion::error::Result<RecordBatch>>| {
+                let stream =
+                    RecordBatchStreamAdapter::new(batch.schema(), futures::stream::iter(batches));
+                let mut output = String::new();
+                futures::executor::block_on(handle_stream_output(
+                    Box::pin(stream),
+                    display,
+                    Some(&mut output),
+                    "test",
+                ))?;
+                Ok::<_, anyhow::Error>(output)
+            };
+            for display in ["table", "csv", "raw"] {
+                let output = render(display, vec![Ok(batch.clone()), Ok(batch.slice(0, 1))])?;
+                assert!(!output.is_empty());
+            }
+            assert_eq!(render("csv", vec![])?, "value\n");
+            let error = render(
+                "csv",
+                vec![
+                    Ok(batch.clone()),
+                    Err(DataFusionError::Execution("interrupted query".into())),
+                ],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("interrupted query"));
+            Ok(())
+        })?;
+
+        let mut reader = Renderer::default();
+        let mut reports = Vec::new();
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event?;
+            _ = reader.render(&event)?;
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            let field = |key: &str| {
+                statement.refs.iter().find_map(|refs| {
+                    refs.get(key)
+                        .map(|binding| event.args[binding.argument].clone())
+                })
+            };
+            if let Some(format) = field("watertown.cat.format") {
+                reports.push((
+                    format,
+                    field("watertown.cat.outcome").unwrap(),
+                    field("watertown.cat.rows").unwrap(),
+                    field("watertown.cat.batches").unwrap(),
+                ));
+            }
+        }
+        let text = |s: &str| Argument::String(s.into());
+        let n = Argument::Unsigned;
+        assert_eq!(
+            reports,
+            [
+                (text("table"), text("complete"), n(3), n(2)),
+                (text("csv"), text("complete"), n(3), n(2)),
+                (text("raw"), text("complete"), n(3), n(2)),
+                (text("csv"), text("complete"), n(0), n(0)),
+                (text("csv"), text("failed"), n(2), n(1)),
+            ]
+        );
+        Ok(())
     }
 
     /// Test setup helper - creates pond and returns context for testing
