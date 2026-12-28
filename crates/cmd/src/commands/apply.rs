@@ -52,6 +52,8 @@ use std::collections::HashSet;
 use std::fs;
 use utilities::env_substitution;
 
+mod recording;
+
 // ---------------------------------------------------------------------------
 // Resource document structure
 // ---------------------------------------------------------------------------
@@ -145,6 +147,8 @@ enum ApplyKind {
 struct ApplySpec {
     /// Source file path (for error messages)
     source_file: String,
+    /// Zero-based document position before sorting by resource dependency
+    index: usize,
     /// Pond path from metadata
     path: String,
     /// Parsed and validated kind
@@ -191,6 +195,7 @@ fn split_yaml_documents(content: &str) -> Vec<String> {
 /// Parse a single resource document into a validated ApplySpec.
 fn parse_resource(yaml: &str, source_file: &str, index: usize) -> Result<ApplySpec> {
     let doc: ResourceDoc = serde_yaml::from_str(yaml).map_err(|e| {
+        recording::invalid_document(source_file, index);
         anyhow!(
             "{}[{}]: failed to parse resource: {}",
             source_file,
@@ -200,6 +205,7 @@ fn parse_resource(yaml: &str, source_file: &str, index: usize) -> Result<ApplySp
     })?;
 
     if doc.version != "v1" {
+        recording::rejected(source_file, index, &doc, "version");
         return Err(anyhow!(
             "{}[{}]: unsupported version '{}', expected 'v1'",
             source_file,
@@ -209,6 +215,7 @@ fn parse_resource(yaml: &str, source_file: &str, index: usize) -> Result<ApplySp
     }
 
     if !doc.metadata.path.starts_with('/') {
+        recording::rejected(source_file, index, &doc, "path");
         return Err(anyhow!(
             "{}[{}]: metadata.path must be absolute, got '{}'",
             source_file,
@@ -221,6 +228,7 @@ fn parse_resource(yaml: &str, source_file: &str, index: usize) -> Result<ApplySp
 
     Ok(ApplySpec {
         source_file: source_file.to_string(),
+        index,
         path: doc.metadata.path,
         kind,
     })
@@ -228,11 +236,13 @@ fn parse_resource(yaml: &str, source_file: &str, index: usize) -> Result<ApplySp
 
 /// Parse the kind-specific spec into an ApplyKind.
 fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<ApplyKind> {
+    let reject = |step| recording::rejected(source_file, index, doc, step);
     match doc.kind.as_str() {
         "mkdir" => {
             if let Some(ref spec) = doc.spec
                 && !spec.is_null()
             {
+                reject("spec");
                 return Err(anyhow!(
                     "{}[{}]: mkdir does not accept a spec",
                     source_file,
@@ -243,6 +253,7 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
         }
         "copy" => {
             let spec_value = doc.spec.as_ref().ok_or_else(|| {
+                reject("spec");
                 anyhow!(
                     "{}[{}]: copy requires a spec with 'source'",
                     source_file,
@@ -251,6 +262,7 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             })?;
 
             let spec_yaml = serde_yaml::to_string(spec_value).map_err(|e| {
+                reject("spec");
                 anyhow!(
                     "{}[{}]: failed to serialize copy spec: {}",
                     source_file,
@@ -259,11 +271,14 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
                 )
             })?;
             let expanded = env_substitution::substitute_env_vars(&spec_yaml)
+                .inspect_err(|_| reject("expand"))
                 .map_err(|e| anyhow!("{}[{}]: env expansion failed: {}", source_file, index, e))?;
             let config: CopySpec = serde_yaml::from_str(&expanded)
+                .inspect_err(|_| reject("spec"))
                 .map_err(|e| anyhow!("{}[{}]: invalid copy spec: {}", source_file, index, e))?;
 
             if !config.source.starts_with("host:///") && !config.source.starts_with("host+") {
+                reject("spec");
                 return Err(anyhow!(
                     "{}[{}]: copy source must be a host URL (host:///...), got '{}'",
                     source_file,
@@ -276,6 +291,7 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
         }
         "mknod" => {
             let spec_value = doc.spec.as_ref().ok_or_else(|| {
+                reject("spec");
                 anyhow!(
                     "{}[{}]: mknod requires a spec with 'factory'",
                     source_file,
@@ -284,9 +300,11 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             })?;
 
             let mknod: MknodSpec = serde_yaml::from_value(spec_value.clone())
+                .inspect_err(|_| reject("spec"))
                 .map_err(|e| anyhow!("{}[{}]: invalid mknod spec: {}", source_file, index, e))?;
 
             let raw_config = serde_yaml::to_string(&mknod.config).map_err(|e| {
+                reject("serialize_config");
                 anyhow!(
                     "{}[{}]: failed to serialize factory config: {}",
                     source_file,
@@ -299,6 +317,7 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             // as "this credential must remain an ${env:...} reference".
             FactoryRegistry::validate_raw_config(&mknod.factory, raw_config.as_bytes()).map_err(
                 |e| {
+                    reject("raw_config");
                     anyhow!(
                         "{}[{}]: invalid config for factory '{}': {}",
                         source_file,
@@ -310,10 +329,12 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             )?;
 
             let expanded = env_substitution::substitute_env_vars(&raw_config)
+                .inspect_err(|_| reject("expand"))
                 .map_err(|e| anyhow!("{}[{}]: env expansion failed: {}", source_file, index, e))?;
 
             _ = FactoryRegistry::validate_config(&mknod.factory, expanded.as_bytes()).map_err(
                 |e| {
+                    reject("factory_config");
                     anyhow!(
                         "{}[{}]: invalid config for factory '{}': {}",
                         source_file,
@@ -330,14 +351,19 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
                 expanded_config: expanded,
             })
         }
-        "remote" | "backup" => parse_remote_kind(doc, source_file, index),
-        other => Err(anyhow!(
-            "{}[{}]: unknown kind '{}', expected 'mkdir', 'copy', 'mknod', \
-             'remote', or 'backup'",
-            source_file,
-            index,
-            other
-        )),
+        "remote" | "backup" => {
+            parse_remote_kind(doc, source_file, index).inspect_err(|_| reject("attachment_spec"))
+        }
+        other => {
+            reject("kind");
+            Err(anyhow!(
+                "{}[{}]: unknown kind '{}', expected 'mkdir', 'copy', 'mknod', \
+                 'remote', or 'backup'",
+                source_file,
+                index,
+                other
+            ))
+        }
     }
 }
 
@@ -540,7 +566,7 @@ fn parse_remote_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Resu
 /// Apply one or more configuration files to the pond.
 ///
 /// Each file may contain multiple resource documents separated by `---`.
-/// All changes are made in a single transaction.
+/// Local resources share one transaction. Remote attachments run after it closes.
 pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Result<()> {
     if files.is_empty() {
         return Err(anyhow!("no files specified; use -f <file.yaml>"));
@@ -552,10 +578,12 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
 
     for file_path in files {
         let content = fs::read_to_string(file_path)
+            .inspect_err(|_| recording::invalid_file(file_path, "read"))
             .map_err(|e| anyhow!("failed to read '{}': {}", file_path, e))?;
 
         let documents = split_yaml_documents(&content);
         if documents.is_empty() {
+            recording::invalid_file(file_path, "empty");
             return Err(anyhow!("{}: no YAML documents found", file_path));
         }
 
@@ -563,6 +591,7 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
             let spec = parse_resource(doc_yaml, file_path, i)?;
 
             if !claimed_paths.insert(spec.path.clone()) {
+                recording::resource(&spec, "duplicate_path", "rejected");
                 return Err(anyhow!(
                     "{}[{}]: duplicate path '{}' (already claimed by another resource)",
                     file_path,
@@ -571,6 +600,7 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
                 ));
             }
 
+            recording::resource(&spec, "preflight", "validated");
             specs.push(spec);
         }
     }
@@ -636,20 +666,27 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
     let mut unchanged = 0usize;
 
     for spec in &specs {
-        let result = apply_one(&tx, &tx, spec, host_read.as_ref())
-            .await
-            .map_err(|e| anyhow!("{}: {}", spec.source_file, e))?;
+        let result = utilities::pond_trace_await!(
+            apply_one(&tx, &tx, spec, host_read.as_ref()),
+            "apply {}",
+            recording::path = utilities::recording::redact_credentials(&spec.path).as_ref()
+        )
+        .inspect_err(|_| recording::resource(spec, "transaction", "failed"))
+        .map_err(|e| anyhow!("{}: {}", spec.source_file, e))?;
 
         match result {
             ApplyResult::Created => {
+                recording::resource(spec, "transaction", "created");
                 log::info!("  created  {}", spec.path);
                 created += 1;
             }
             ApplyResult::Updated => {
+                recording::resource(spec, "transaction", "updated");
                 log::info!("  updated  {}", spec.path);
                 updated += 1;
             }
             ApplyResult::Unchanged => {
+                recording::resource(spec, "transaction", "unchanged");
                 log::info!("  unchanged  {}", spec.path);
                 unchanged += 1;
             }
@@ -717,6 +754,7 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
         )
         .await
         .map_err(|e| {
+            recording::resource(spec, "attachment", "failed");
             anyhow!(
                 "{}: attach {} `{}`: {}",
                 spec.source_file,
@@ -725,6 +763,7 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
                 e
             )
         })?;
+        recording::resource(spec, "attachment", "complete");
         log::info!("  attached  {}", spec.path);
     }
 
@@ -1354,6 +1393,86 @@ mod tests {
         let spec = parse_resource(yaml, "test.yaml", 0).unwrap();
         assert_eq!(spec.path, "/data/derived");
         assert!(matches!(spec.kind, ApplyKind::Mknod { .. }));
+    }
+
+    #[test]
+    fn recording_identifies_the_rejected_document_and_validation_step() -> Result<()> {
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let dir = TempDir::new()?;
+        let ctx = ShipContext::pond_only(Some(dir.path().join("absent")), vec![]);
+        let file = dir.path().join("batch.yaml");
+        for (expected, spec) in [
+            (
+                "spec",
+                "factory: sql-derived-table\n  config: {}\n  misplaced: do-not-record",
+            ),
+            ("factory_lookup", "factory: unknown-factory\n  config: {}"),
+            (
+                "duplicate_path",
+                "factory: sql-derived-table\n  config:\n    patterns: {source: 'table:///data/*.table'}",
+            ),
+            (
+                "raw_config",
+                "factory: storage-minio\n  config:\n    endpoint: http://localhost:9000\n    access_key_id: ${env:ACCESS_KEY}\n    secret_access_key: do-not-record",
+            ),
+            (
+                "factory_config",
+                "factory: sql-derived-table\n  config:\n    patterns: {}\n    query: do-not-record",
+            ),
+        ] {
+            let target = if expected == "duplicate_path" {
+                "/data"
+            } else {
+                "/data/bad"
+            };
+            fs::write(
+                &file,
+                format!(
+                    "version: v1\nkind: mkdir\nmetadata: {{path: /data}}\n---\n\
+                 version: v1\nkind: mknod\nmetadata: {{path: {target}}}\nspec:\n  {spec}\n"
+                ),
+            )?;
+            let mut logger = Logger::new(Vec::new());
+            logger.start()?;
+            let result = logger.with_default(|| {
+                span!("apply").in_scope(|| {
+                    futures::executor::block_on(apply_command(&ctx, &[file.display().to_string()]))
+                })
+            });
+            assert!(result.unwrap_err().to_string().contains("batch.yaml[1]"));
+            let bytes = logger.into_inner();
+            assert!(!String::from_utf8_lossy(&bytes).contains("do-not-record"));
+            let mut reader = Renderer::default();
+            let mut steps = Vec::new();
+            for event in serde_json::Deserializer::from_slice(&bytes).into_iter::<Message>() {
+                let event = event?;
+                _ = reader.render(&event)?;
+                let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+                let field = |key: &str| {
+                    statement.refs.iter().find_map(|refs| {
+                        refs.get(key)
+                            .map(|binding| event.args[binding.argument].clone())
+                    })
+                };
+                if let Some(index) = field("watertown.apply.document") {
+                    steps.push((
+                        index,
+                        field("watertown.apply.phase").unwrap(),
+                        field("watertown.apply.outcome").unwrap(),
+                    ));
+                }
+            }
+            let text = |s: &str| Argument::String(s.into());
+            assert_eq!(
+                steps,
+                [
+                    (Argument::Unsigned(0), text("preflight"), text("validated")),
+                    (Argument::Unsigned(1), text(expected), text("rejected")),
+                ]
+            );
+        }
+        Ok(())
     }
 
     // -- integration tests --
