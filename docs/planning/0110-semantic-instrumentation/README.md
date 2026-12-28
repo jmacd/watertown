@@ -639,6 +639,29 @@ events joined to their statement definitions. In 001, `pond init` recorded
 152 reported DataFusion metrics and 48 started operator partitions.
 Event volume alone does not establish unnecessary work.
 
+### Which command did the work?
+
+**2026-12-28 UTC.** [jmacd/watertown#265](https://github.com/jmacd/watertown/pull/265)
+moved transaction recording into Steward. The [main-branch capture](https://github.com/jmacd/watertown/actions/runs/52329061421/artifacts/18068067414)
+at `8780ae50`, attempt 1, answers the open question in
+[jmacd/watertown#258](https://github.com/jmacd/watertown/issues/258).
+In 030, 031 and 032, `mknod` committed Delta version 4. Its automatic
+`logfile-ingest` child committed version 5 before either manual run.
+Both manual runs reported zero pending records and `unchanged`.
+
+In 030, execution `e9c3bab972704d8ab31cfda27da0ce9c`, follow the child
+begin at thread/record `46/709` back to `46/54` through
+`watertown.transaction.parent`. Its commit at `46/1063` points to
+`46/709`. Match the parent and execution sequence 1 to the successful
+factory result at `46/1114`. The manual attempts both proposed sequence
+6, so sequence alone cannot identify the attempt.
+
+The corresponding [Sprintr query guide](https://github.com/jmacd/sprintr/blob/9302292c/.github/skills/sprintr-debug/queries.md)
+explains how to join these records. Check coverage before comparing
+work: [case 065](../0112-ordered-appends/README.md#measuring-delta-reads)
+also runs `pre-commit-fixture`, which does not start the `pond` CLI
+recorder. Its own counters cover the hook and Delta probe.
+
 ## Original documents
 
 | Document | Earliest revision | Merged into main |
