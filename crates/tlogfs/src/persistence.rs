@@ -5,12 +5,14 @@
 mod collapse;
 mod commit;
 mod metadata;
+mod startup;
 
 pub use collapse::{COLLAPSE_FANOUT, CollapseStats, CollapsibleSeries};
 pub use commit::ExternalAddAction;
 pub use metadata::latest_version_floor;
 
 use self::metadata::{VersionMetadata, file_version_info_from_metadata};
+use self::startup::{Identity, Startup};
 use super::directory::OpLogDirectory;
 use super::error::TLogFSError;
 use super::schema::{DirectoryEntry, ForArrow, OplogEntry};
@@ -392,66 +394,7 @@ impl OpLogPersistence {
         let Some(table) = open_existing_table(url).await? else {
             return Ok(None);
         };
-        let snapshot = table.snapshot()?;
-
-        let batch = snapshot.add_actions_table(true)?;
-        if batch.num_rows() == 0 {
-            return Ok(None);
-        }
-
-        let Some(col_idx) = batch.schema().index_of("partition.pond_id").ok() else {
-            return Ok(None);
-        };
-        let array = batch
-            .column(col_idx)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                TLogFSError::Internal("partition.pond_id column is not a StringArray".to_string())
-            })?;
-
-        let mut unique: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for i in 0..array.len() {
-            if !array.is_null(i) {
-                let _inserted = unique.insert(array.value(i).to_string());
-            }
-        }
-
-        match unique.len() {
-            0 => Ok(None),
-            1 => Ok(unique.into_iter().next()),
-            _ => {
-                // Cross-pond import: multiple pond_ids share this data
-                // table.  Walk the Delta commit history (newest first)
-                // looking for a commit whose user.args do NOT mark it
-                // as `apply_pulled_bundle` -- that's a local-origin
-                // commit and its stamped pond_id is the local one.
-                let history: Vec<CommitInfo> = table.history(None).try_collect().await?;
-                // history is an iterator newest-first; collect so we
-                // can scan in reverse order (oldest-first) for the
-                // first local-origin commit.
-                let mut commits = history;
-                commits.reverse();
-                for commit in &commits {
-                    let Some(meta) = PondTxnMetadata::from_delta_metadata(&commit.info) else {
-                        continue;
-                    };
-                    if meta.pond_id.is_empty() {
-                        continue;
-                    }
-                    let is_apply_pulled = meta.user.args.len() >= 2
-                        && meta.user.args[0] == "internal"
-                        && meta.user.args[1] == "apply_pulled_bundle";
-                    if !is_apply_pulled {
-                        return Ok(Some(meta.pond_id));
-                    }
-                }
-                // All commits are foreign-applied (no local writes yet
-                // beyond bundle replay).  Let the caller fall back to
-                // the control table cache.
-                Ok(None)
-            }
-        }
+        Startup::pond_id(&table, None).await
     }
 
     /// Reconstruct the write-transaction history of the data Delta table
@@ -575,6 +518,12 @@ impl OpLogPersistence {
         Self::open_or_create(path, pond_id, false, None).await
     }
 
+    /// Resolve the local pond and its sequence allocator from the same
+    /// data snapshot. An empty restoration scaffold needs the cached ID.
+    pub async fn open_with_cached_id(path: &Path, cached_id: String) -> Result<Self, TLogFSError> {
+        Self::open_inner(path, Identity::Cached(cached_id), false, None).await
+    }
+
     /// Create an empty Delta table structure for restoration
     /// This creates the table schema but does NOT initialize the root directory.
     /// Used when restoring from bundles - the first bundle will write transaction #1
@@ -629,6 +578,15 @@ impl OpLogPersistence {
     pub async fn open_or_create<P: AsRef<Path>>(
         path: P,
         pond_id: String,
+        create_new: bool,
+        root_metadata: Option<PondUserMetadata>,
+    ) -> Result<Self, TLogFSError> {
+        Self::open_inner(path, Identity::Known(pond_id), create_new, root_metadata).await
+    }
+
+    async fn open_inner<P: AsRef<Path>>(
+        path: P,
+        identity: Identity,
         create_new: bool,
         root_metadata: Option<PondUserMetadata>,
     ) -> Result<Self, TLogFSError> {
@@ -729,12 +687,18 @@ impl OpLogPersistence {
             }
         };
 
+        let startup = if create_new {
+            Startup::default()
+        } else {
+            Startup::read(&table).await?
+        };
+        let (pond_id, seqs) = startup.resolve(&table, identity).await?;
         let mut persistence = Self {
-            table: table.clone(),
+            table,
             path: path.as_ref().to_path_buf(),
             fs: None,
             state: None,
-            seqs: HashMap::new(), // Will be updated below
+            seqs,
             txn_state: Arc::new(TinyFsTransactionState::new()),
             large_file_options: Default::default(),
             pond_id,
@@ -758,46 +722,6 @@ impl OpLogPersistence {
                 .await?;
 
             _ = tx.commit().await.map_err(TLogFSError::TinyFS)?;
-        } else {
-            // Opening existing table - recover the per-pond_id seq
-            // allocator from the data Delta commit history.  This is the
-            // authoritative source (not the control table, which is
-            // Steward's).
-            //
-            // We scan ALL commits and bucket each `pond_txn` by its
-            // `pond_id`, taking the per-pond MAX `txn_seq` rather than
-            // trusting only the single most-recent commit: Delta
-            // maintenance operations (vacuum's VACUUM START/END commits,
-            // optimize/compaction, checkpoints) append commits that carry
-            // no `pond_txn` blob.  After a `pond maintain --compact` the
-            // newest commits are vacuum entries, so `history(Some(1))`
-            // alone would miss the compaction's `pond_txn`.  Sequences are
-            // monotonic per pond, so the per-pond max is the true value.
-            //
-            // Bucketing per pond_id keeps the LOCAL allocator decoupled
-            // from foreign frontiers: a fast cross-pond producer no longer
-            // drags `last_txn_seq()` (= local) upward.  A `pond_txn` with
-            // an empty pond_id (defensive; current ponds always stamp one)
-            // is attributed to the local pond so the local allocator is
-            // never under-recovered (which could collide on the next write).
-            let history: Vec<CommitInfo> = table.history(None).try_collect().await?;
-            let mut seqs: HashMap<String, i64> = HashMap::new();
-            for commit in history {
-                if let Some(meta) = PondTxnMetadata::from_delta_metadata(&commit.info) {
-                    let key = if meta.pond_id.is_empty() {
-                        persistence.pond_id.clone()
-                    } else {
-                        meta.pond_id.clone()
-                    };
-                    let entry = seqs.entry(key).or_insert(0);
-                    *entry = (*entry).max(meta.txn_seq);
-                }
-            }
-            debug!(
-                "Loaded per-pond seq allocator {:?} from Delta metadata at {} (local pond_id={})",
-                seqs, path_str, persistence.pond_id,
-            );
-            persistence.seqs = seqs;
         }
 
         Ok(persistence)

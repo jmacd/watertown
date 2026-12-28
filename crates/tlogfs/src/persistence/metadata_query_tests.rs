@@ -117,6 +117,47 @@ fn row(id: FileID, version: i64) -> OplogEntry {
 }
 
 #[tokio::test]
+async fn startup_resolves_mixed_ponds_before_assigning_legacy_sequences()
+-> Result<(), Box<dyn std::error::Error>> {
+    use deltalake::kernel::transaction::CommitBuilder;
+    use deltalake::protocol::DeltaOperation;
+
+    let (_dir, mut persistence, id) = fixture().await;
+    let path = persistence.store_path().to_owned();
+    let local = persistence.pond_id().to_owned();
+    let foreign = uuid7::uuid7();
+    commit_rows(&mut persistence, vec![row(id.with_pond_id(foreign), 1)]).await;
+
+    let mut table = persistence.table().clone();
+    for (owner, seq) in [(foreign.to_string(), 91), (String::new(), 7)] {
+        let mut meta = PondTxnMetadata::new(
+            seq,
+            PondUserMetadata::new(vec!["internal".into(), "apply_pulled_bundle".into()]),
+        );
+        meta.pond_id = owner;
+        let committed = CommitBuilder::default()
+            .with_app_metadata(meta.to_delta_metadata())
+            .build(
+                Some(table.snapshot()?),
+                table.log_store().clone(),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                },
+            )
+            .await?;
+        table.state = Some(committed.snapshot);
+    }
+    let opened = OpLogPersistence::open_with_cached_id(&path, foreign.to_string()).await?;
+    assert_eq!(opened.pond_id(), local);
+    assert_eq!(opened.last_txn_seq(), 7);
+    assert_eq!(opened.last_txn_seq_for(&foreign.to_string()), 91);
+    assert_eq!(OpLogPersistence::peek_pond_id(&path).await?, Some(local));
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordinary_append_preserves_expired_commit_history_after_a_checkpoint()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, SystemTime};
