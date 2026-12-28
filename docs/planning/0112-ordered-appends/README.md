@@ -28,8 +28,8 @@ and process only the new transitions after a verified append.
 per suffix lookup at all three history sizes. Finding the committed
 snapshot opened 7, 13 and 29 commit-log files, confirming the
 [growing scan identified with Sprintr](#finding-the-commit-tip).
-The branch now uses Delta file statistics to narrow that scan,
-[reuses the writer's metadata](#reserving-the-next-version) for allocation
+With Delta file statistics the same lookup opened one at each size.
+TLogFS [reuses the writer's metadata](#reserving-the-next-version) for allocation
 and [checks a suffix of the byte stream](#resuming-a-byte-stream)
 before reading older revisions. After commit, [a matching export](#publishing-one-commit)
 can reuse the new leaf without recounting the log. [Checkpoint publication](#appending-a-checkpoint)
@@ -237,9 +237,20 @@ they have such evidence. A newer file without statistics stays eligible.
 With no evidence, the original query runs. File order affects how much
 work this saves, never which row wins.
 
-Case 065 now requires the series-identity phase to open one commit-log
-object at each of its three history sizes. This is a target for the
-fixture's layout; the post-change measurements are pending.
+**After pruning, 2026-12-28 UTC.** [Case 065 at `f5b159ed`, attempt 1](https://github.com/jmacd/watertown/actions/runs/52346722574/job/161903626489)
+used the [same probe and layout](#measuring-delta-reads). All five
+other phases returned the same file, GET and byte counts as before.
+
+| Series identity | Commit-log files | GETs | Bytes returned |
+|---|---:|---:|---:|
+| 2 transitions | 1 | 3 | 6,574 |
+| 8 transitions | 1 | 3 | 6,589 |
+| 24 transitions | 1 | 3 | 6,589 |
+
+At 24 transitions this took the lookup from 116 GETs to 3. The
+[next run at `8ca13fbd`](https://github.com/jmacd/watertown/actions/runs/52348101370/job/161908370546)
+reported the same counts. The one-file requirement applies to this
+layout. The reader can visit more files when the sample is less useful.
 
 ### Reserving the next version
 
@@ -282,8 +293,8 @@ length. Only the unfinished block needs bytes from prior appends. A full
 
 The [commit writer](../../../crates/tlogfs/src/persistence/commit.rs)
 records logical sizes and collapse statistics in new Delta Add actions.
-Within the same
-64-file sample used for the commit tip, [TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
+Within the same 64-file sample used for the commit tip,
+[TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
 counts `minimum size * row count` for files with known sizes and no
 merges. It works back from the greatest minimum version until it has
 one block. The query keeps that version and above, **plus every row
@@ -301,7 +312,7 @@ requires the cold writer to open three of four files: versions 5 and 7
 supply the partial block and empty version 12 requires reserving 13.
 A fresh full read must open all four and return the same outboard. A
 second case imports a merge at version 2 covering 3 through 7; the writer
-must recover the prefix before that merge. These are CI expectations.
+must recover the prefix before that merge. [Both passed at `071031e2`](https://github.com/jmacd/watertown/actions/runs/52350950714/job/161918160574).
 The [case 065 identity probe](#measuring-delta-reads) measures a separate
 read, not the cost of opening a byte writer.
 
@@ -335,8 +346,9 @@ leaves the data commit intact.
 The comparison starts the Delta meter after local commit and suppresses
 factory dispatch. It requires zero data-store GETs on a match, positive
 reads after receipt loss or damage, and identical tile leaves to a full
-read in every case. CI results are pending. The meter excludes local
-files: at that revision, checkpoint publication still read the full
+read in every case. [It passed at `4628af08`](https://github.com/jmacd/watertown/actions/runs/52354281662/job/161929579354),
+alongside recovery from a lagging or deleted export. The meter excludes
+local files: at that revision, checkpoint publication still read the full
 `checkpoints` history before appending a line.
 
 ### Appending a checkpoint

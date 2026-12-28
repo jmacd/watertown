@@ -271,7 +271,7 @@ The [verified append path](0112-ordered-appends/README.md#extending-a-saved-resu
 
 [Case 065 measured Delta reads](0112-ordered-appends/README.md#measuring-delta-reads) after 2, 8 and 24 separately committed transitions. Before tip pruning, finding the series opened 7, 13 and 29 commit-log files. Suffix metadata and the exact payload each reached one ledger file at every size.
 
-[Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) returned one row but scanned 4 and then 29 commit-log rows in two Sprintr recordings. The reserved-node readers now use the pinned Delta snapshot's minimum versions to exclude older files when possible.
+[Finding the commit tip](0112-ordered-appends/README.md#finding-the-commit-tip) now uses the pinned Delta snapshot's minimum versions to exclude older files. The same case 065 probe opened one commit-log file at each size, reducing 116 GETs to 3 at 24 transitions.
 
 [Reserving the next version](0112-ordered-appends/README.md#reserving-the-next-version) used to scan the same files again after the byte writer had read every version. The allocator now reuses those records, keeping the physical version distinct from the last live bytes.
 
