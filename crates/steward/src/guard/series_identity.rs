@@ -6,15 +6,23 @@
 
 use crate::{StewardError, content_tree, local_content::LocalContentStore};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use sync_store::content::{Commit, ManifestMapEditor, ObjectHash, PayloadKind, SeriesManifest};
 use tinyfs::{EntryType, FileID, ResultExt};
 use tlogfs::persistence::State;
+
+#[cfg(test)]
+mod tests;
+
+type NodeLoader = Box<dyn FnMut(ObjectHash) -> Result<Vec<u8>, String> + Send>;
 
 #[derive(Default)]
 pub(super) struct ParentSnapshot {
     // Only the parent is immutable. Pending membership must be checked on every lookup.
     roots: tokio::sync::OnceCell<Option<(ObjectHash, ObjectHash)>>,
+    map: OnceLock<Mutex<ManifestMapEditor<NodeLoader>>>,
+    #[cfg(test)]
+    map_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ParentSnapshot {
@@ -73,9 +81,22 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
         else {
             return Ok(None);
         };
-        let store = LocalContentStore::new(&self.pond_path);
-        let mut map = ManifestMapEditor::new(Some(root), |hash| store.read_string_error(hash));
+        // The editor caches decoded paths. Share them across point reads of
+        // the same immutable root, but never mutate the map or hold it over I/O awaits.
+        let map = self.parent.map.get_or_init(|| {
+            let store = LocalContentStore::new(&self.pond_path);
+            #[cfg(test)]
+            let reads = self.parent.map_reads.clone();
+            let loader: NodeLoader = Box::new(move |hash| {
+                #[cfg(test)]
+                let _ = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                store.read_string_error(hash)
+            });
+            Mutex::new(ManifestMapEditor::new(Some(root), loader))
+        });
         let record = map
+            .lock()
+            .map_other_context(format!("lock manifest {root}"))?
             .lookup(&id.node_id().to_string())
             .map_other_context(format!("read manifest {root} for {id}"))?
             .ok_or_else(|| {
@@ -102,7 +123,7 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
         let coherence = self.state.coherence_state();
         let generation = coherence.generation();
         coherence.ensure_open()?;
-        if id.pond_id() != self.pond_id || id.entry_type() != EntryType::TablePhysicalSeries {
+        if self.lookup(id).await?.as_deref() != Some(current) {
             return Ok(None);
         }
         let store = LocalContentStore::new(&self.pond_path);
