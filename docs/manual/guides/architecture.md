@@ -72,9 +72,13 @@ Keep three layers distinct:
 - **Physical packing:** how content is encoded in Parquet, external blobs,
   or maintenance packs.
 
-Changing physical packing must not change logical series identity or row
-semantics. Not every payload is inline in its directory's Delta Parquet:
-large content can live in external objects referenced by the records.
+On an ordinary write, TLogFS groups records by pond, partition and node.
+Updating six files in one directory in one transaction writes six Delta
+Parquet objects for those files. Node and version statistics help Delta
+skip unrelated objects. Small payloads sit inside the records; large
+payloads can live in external objects. For an inline table, the outer
+statistics describe filesystem records. The inner Parquet footer describes
+the table rows. A query must locate the record before it can use that footer.
 
 ## Choose a node before inventing a store
 
@@ -93,11 +97,91 @@ The references for [SQL-derived series](../reference/factories/sql-derived-serie
 and [materialization](../reference/factories/materialize-series.md) describe
 their public interfaces.
 
-In particular, `materialize-series` reads beyond the target event-time
-watermark. It does not repair late rows behind that watermark and must not
-be used as a general checkpoint for changing aggregates. The query foundation
-models replacement publication, but an abstract contract is not evidence that
-every concrete sink implements it.
+`materialize-series` appends rows strictly beyond the target event-time
+watermark. It can also read earlier rows to verify that the published prefix
+still agrees with the source. A new contribution exactly at the watermark
+can change that prefix. The append-only sink rejects such a change rather
+than repairing a historical aggregate. The query foundation models
+replacement publication separately; this sink implements append only.
+
+## What one append costs
+
+Suppose a station appends one row after a year of readings. Steward can
+compute the new series identity from the previous identity and that
+append. A query for the last reading can still list a year of versions.
+To find the growing cost, separate **discovering what changed** from
+**processing the change**.
+
+### How a commit reuses history
+
+1. **Identify the append.** TLogFS records a logical leaf for each
+   nonempty native series append. A file leaf counts bytes; a table
+   leaf counts rows and records its schema fingerprint. A metadata-only
+   touch contributes no leaf. Repacking preserves the leaves in order.
+2. **Find the previous series.** The committed manifest root names a
+   persistent map from node ID to node metadata. A series entry points
+   to its `SeriesManifest`. Steward checks the local root cursor against
+   the parent commit and can recover the pointer from `.pond-node-index`.
+3. **Extend the series.** The manifest retains a compact summary of the
+   ordered leaf hashes (the Merkle frontier). Steward extends it with the
+   new leaves and builds a pack index describing just that suffix. It
+   reuses unchanged map branches and recomputes affected directory trees.
+   Directory width still matters: hashing a changed directory visits its
+   children.
+4. **Commit the result.** Steward writes the new root pointer and a
+   `.pond-commit-log` entry in the same Delta transaction as the data.
+   The commit identifies the new pack indexes. The local cursor can be
+   refreshed afterwards; a cursor alone cannot establish which commit
+   a reader sees.
+
+An incremental pull uses this same map to look up changed nodes and their
+parents. The destination compares its existing series with the prefix
+the incoming segment extends. It can accept the suffix without enumerating
+the old leaves. On a backup remote, a lookup by series hash locates the
+ordinary append segment. A separate [consolidated pack](operations.md#housekeeping)
+can shorten a fresh clone without changing what an incremental pull reads.
+
+### What the reader still has to find
+
+The manifest identifies the **ordered contents of one series**. Its
+minimum and maximum summarize the leaves that supplied those endpoints.
+If one leaf lacks a maximum, it could contain a later observation. Even
+complete ranges tell us where the values fall, not their order within
+each leaf. The leaf count tells us how many appends contributed data,
+not which local record holds the last row.
+
+For an exact record, TinyFS uses a `FileID` and `RecordName` (version and
+occurrence). TLogFS can fetch that version directly. When the record is
+unknown, the work depends on the reader:
+
+| Reader | Work it avoids | Work it still does |
+|---|---|---|
+| Batched version listing | A separate query for each file in a partition | Returns the requested files' version histories and resolves live membership. |
+| Native table provider with `LatestVersion` | Reading every version's table rows | Lists versions before selecting the highest nonempty version. |
+| TinyFS snapshot adapter for the query foundation | Decoding table rows during capture | Lists versions and reads Parquet footers to establish membership, schemas and ranges. |
+| Sitegen journal status | Folding old messages again on a warm update | Lists versions to discover the maximum, then requests versions beyond its saved position. |
+| Series materialization | Executing an unchanged source with a matching checkpoint | Checks target versions, source lineage and recipe before deciding to reuse the result. |
+
+For example, a late journal message arrives in a **new version** with an
+**old event time**. The status grid uses the version to decide what to
+process and event time to decide which message to display. Its initial
+seed covers a recent window. A reader that must recover a long-standing
+condition after losing its cache needs a complete history or an exact
+checkpoint for the missing prefix.
+
+### Check the work as well as the result
+
+Hold the change fixed and vary prior versions, unrelated commits and
+directory width independently. Compare a cold open, an unchanged read and
+one append. Count metadata entries examined, objects opened, bytes read
+and rows decoded separately. `LIMIT 1` describes the result size; one
+Delta scan can still visit many files.
+
+For a correctness comparison, `POND_VERIFY_FOLD=1` makes Steward recompute
+the tree and manifest roots from the full live state and compare them with
+the incremental result during commit preparation. Leave it unset when
+measuring ordinary work. For queries, compare the same snapshot with a
+full read, including ties, late arrivals and missing time ranges.
 
 ## Reuse the query services
 
@@ -277,6 +361,10 @@ checkout when working on another revision.
 | Responsibility | Implementation entry points |
 |---|---|
 | Directory partitions and exact node reads | [tlogfs directory](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/directory.rs), [persistence](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/persistence.rs) |
+| Version discovery and table selection | [TLogFS metadata](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/persistence/metadata.rs), [table provider](https://github.com/jmacd/watertown/blob/main/crates/provider/src/table_creation.rs) |
+| Commit roots and series appends | [reserved nodes](https://github.com/jmacd/watertown/blob/main/crates/steward/src/guard/reserved_nodes.rs), [incremental update](https://github.com/jmacd/watertown/blob/main/crates/steward/src/content_tree/incremental.rs), [series manifests and segments](https://github.com/jmacd/watertown/blob/main/crates/steward/src/content_tree/series.rs) |
+| Incremental pull and its cost checks | [destination lookups](https://github.com/jmacd/watertown/blob/main/crates/steward/src/content_pull/plan/target.rs), [remote pack locators](https://github.com/jmacd/watertown/blob/main/crates/sync-store/src/content_remote/packs.rs), [publication costs](https://github.com/jmacd/watertown/blob/main/crates/steward/tests/publication_cost_test.rs) |
+| Folding new journal messages | [status grid](https://github.com/jmacd/watertown/blob/main/crates/sitegen/src/factory/mod.rs), [unit summary](https://github.com/jmacd/watertown/blob/main/crates/sitegen/src/status_summary.rs) |
 | Transaction context and coherence | [ProviderContext](https://github.com/jmacd/watertown/blob/main/crates/tinyfs/src/context.rs), [coherence](https://github.com/jmacd/watertown/blob/main/crates/tinyfs/src/coherence.rs) |
 | Parsed-version caching and membership | [format cache](https://github.com/jmacd/watertown/blob/main/crates/provider/src/format_cache.rs), [version cache](https://github.com/jmacd/watertown/blob/main/crates/provider/src/version_cache.rs) |
 | Partial aggregates and incremental reduction | [partial cache](https://github.com/jmacd/watertown/blob/main/crates/provider/src/partial_aggregate_cache.rs), [temporal reduction](https://github.com/jmacd/watertown/blob/main/crates/provider/src/factory/temporal_reduce/mod.rs) |

@@ -21,11 +21,12 @@ checks. Even the plain write slowed down. The [0111](../0111-pre-commit-hooks/RE
 producer makes a useful first client: it owns the order of its decisions
 even when sensor observations arrive late.
 
-**Current direction:** Look up the last decision by append position.
-Use [version ranges](#incremental-range-index) to find the latest
-observation. The [six-series control](#six-heads-after-reopen) separates
-finding those positions from reading their payloads. Both experiments
-run only in tests. Existing ponds keep their current semantics.
+**Current direction:** [Reuse the incremental commit and pull paths](#reuse-the-incremental-paths)
+before choosing a new index. Look up the last decision by append position.
+Use [version ranges](#incremental-range-index) to find the latest observation.
+The [six-series control](#six-heads-after-reopen) separates finding those
+positions from reading their payloads. Both experiments run only in tests.
+Existing ponds keep their current semantics.
 
 **2026-12-28 UTC.** [Series metadata and instrument deployment windows](metadata-and-deployment-windows.md)
 develops the distinction between facts about an append, obligations of
@@ -179,7 +180,7 @@ groups; it does not implement a new merge operator.
 
 ## Six heads after reopen
 
-**2026-12-28 UTC · Storage control.** A head names the last nonempty
+**2026-12-28 UTC · [Storage control](https://github.com/jmacd/watertown/commit/4823492211e747f8fecf1b1bede31b7a375cec13).** A head names the last nonempty
 append to one series. The [TLogFS fixture](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
 `six_series_heads_after_reopen` writes six one-row tables together,
 then updates three, two and one in successive transactions. A sibling
@@ -207,7 +208,69 @@ unique. Keep the [ordinary selection rules](../../../crates/provider/src/table_c
 for general inputs. Empty appends, [repeated version numbers](../../../crates/tinyfs/src/persistence.rs)
 and replacement of historical runs all require more evidence.
 
-### Where to maintain the lookup
+## Reuse the incremental paths
+
+**2026-12-28 UTC · Architecture review.** [What one append costs](../../manual/guides/architecture.md#what-one-append-costs)
+describes the current implementation. The important precedent for 0112
+is [0100's destination planner](../../../crates/steward/src/content_pull/plan/target.rs).
+It starts from a known commit boundary, looks up the changed nodes in
+[0084's manifest map](../0084-incremental-content-tree/README.md) and
+loads a changed series' prior manifest. Its [one-leaf comparison](../../../crates/steward/src/content_pull.rs)
+requires the same local planning work after 1, 100 and 1,000 leaves,
+with zero retained leaf hashes scanned. That comparison starts with
+the boundary in hand. A fresh local query has to find it.
+
+### Which step is missing?
+
+| From | To | Existing mechanism |
+|---|---|---|
+| A committed pond snapshot | Manifest root | [Commit tip and reserved index](../../../crates/steward/src/content_tree/commit_log.rs). The local cursor is useful once checked against the expected root. Charge the tip query itself. |
+| Root and node ID | Exact series identity | [`ManifestMapEditor::lookup`](../../../crates/sync-store/src/content/manifest_map.rs) and the entry's child hash. Share one map reader across the requested nodes. |
+| Series identity | Last append segment | [0100](../0100-low-cost-publication/README.md) supplies a [fixed-key locator on the remote](../../../crates/sync-store/src/content_remote/packs.rs). Locally, the introducing commit names the segment by pack hash. |
+| Segment | Logical leaves and physical spans | [0097's pack index](../../../crates/sync-store/src/content/series_pack.rs) carries the leaf range, descriptors and object spans. A segment can cover several leaves. |
+| Local file and record name | Exact payload | [TLogFS](../../../crates/tlogfs/src/persistence.rs) reads a particular version and resolves its occurrence. A logical leaf position alone does not supply this name. |
+
+The local [pond-to-pond source](../../../crates/steward/src/content_source.rs)
+builds its series-to-pack map by replaying commits. [0109](../0109-selfmon-incremental-packing/README.md)
+instead [searches up to 64 recent commits](../../../crates/steward/src/pack_maintenance/prefix.rs)
+for file-pack reuse. A miss can cost a full repack. A quiet alarm may
+be older than every commit searched. A miss cannot mean that the alarm
+is clear. Measure **local discovery of an unchanged series' last append**
+before adding a persistent event-time index.
+
+### Compare two uses of the same prefix
+
+Start with a quiet tick. Other files in the pond have changed, but the
+ledger's manifest hash is the same. A previously verified answer for
+that exact input and recipe should require **no segment lookup and no
+ledger payload read**. Check for closed pending writes first. On a
+changed hash, establish that the new series extends the verified prefix
+before applying a suffix. A larger count alone cannot establish that.
+
+1. **Keep the current ledger.** [0090's status grid](../0090-journal-status/README.md)
+   folds new journal versions into a small summary. It still
+   [lists versions](../../../crates/sitegen/src/factory/mod.rs) to find the
+   latest, and its initial seed covers a recent window. For the
+   [alert ledger](../../../crates/sitegen/src/monitor/alerts.rs), compare a
+   verified prefix plus the new transitions against full replay. Keep
+   condition and monitor health separately for each check. Check the
+   first new transition against the saved state and sequence for its
+   kind. Losing a derived summary requires a full replay, including
+   the old well alarm.
+2. **Try six independently changing series.** Compare the grouped Delta
+   query with a lookup of the same six nodes through one manifest root.
+   First try the existing segment descriptors and exact record reads.
+   If finding the segment dominates, compare a local equivalent of the
+   remote locator with recording the exact local record at append time.
+   A complete state row per check can answer the current-state question.
+   [Delivery](../../../crates/sitegen/src/monitor/alerts/delivery.rs) still
+   needs every unacknowledged transition in producer sequence.
+
+Neither comparison requires a chronological sensor stream. Evaluate the
+range prototype separately for observation-time queries where the last
+append may lose to an earlier one.
+
+### Conditions for reusing a lookup
 
 Both [ordinary selection](../../../crates/provider/src/table_creation.rs)
 and [snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
@@ -215,20 +278,25 @@ list every version today. Snapshot capture also reads each footer.
 Building the index there on every open would pay the discovery cost
 before the first search.
 
-Try maintaining a **derived lookup alongside Steward's incremental
-manifest**. [Commit preparation](../../../crates/steward/src/guard/reserved_nodes.rs)
+Share the read-only part of Steward's sparse lookup with the query
+path. Steward should supply the root for the caller's snapshot; TinyFS
+should resolve local records. Keep manifest traversal and commit-log
+access out of the monitor. A reader must never combine a newer pond
+tip with an older open transaction.
+
+[Commit preparation](../../../crates/steward/src/guard/reserved_nodes.rs)
 already checks the prior manifest root against the parent commit.
 The [series update](../../../crates/steward/src/content_tree/incremental.rs)
 has the prior series manifest and the appended versions together.
-Keep a direct reference to the last nonempty leaf for decisions. Add
-range summaries only for queries that need them. The [manifest fold](../../../crates/steward/src/content_tree/series.rs)
+If a derived lookup proves necessary, this is where to extend it.
+Add range summaries only for queries that need them. The [manifest fold](../../../crates/steward/src/content_tree/series.rs)
 aggregates known endpoints even when other leaves lack them. Its
 maximum alone cannot exclude a leaf of unknown time.
 
-1. Associate the lookup with the exact series manifest, time column,
-   unit and interpretation. Keep logical leaf positions separate from
-   the local mapping to records and packs. Recheck the mapping after
-   repacking or replication.
+1. Match the exact pond, node and series manifest. For a derived answer,
+   also match its recipe and any time column, unit and interpretation.
+   Keep logical leaf positions separate from the local mapping to records
+   and packs. Recheck the mapping after repacking or replication.
 2. [Hooks run before commit preparation](../../../crates/steward/src/guard.rs).
    Overlay closed pending writes on the committed positions for hook
    reads. Make the new lookup visible only with its committed root.
@@ -237,11 +305,13 @@ maximum alone cannot exclude a leaf of unknown time.
    authoritative snapshot. Propagate unreadable records, contradictory
    evidence and corrupt required metadata to the caller.
 
-Next, repeat the [six-file comparison](ordered-appends-plan.md#first-experiment-count-the-work)
-at 10, 100 and 1,000 versions. Count object opens and bytes separately
-for locating the committed root, finding heads and fetching rows. Compare
-grouped discovery with the direct lookup before choosing a persistent
-format. Charge index updates and cold recovery separately.
+Repeat the [six-file comparison](ordered-appends-plan.md#first-experiment-count-the-work)
+at 10, 100 and 1,000 versions. Reuse the categories in
+[`LocalPullCost`](../../../crates/steward/src/content_pull.rs) for manifest
+work. Count Delta files, object opens and bytes separately for locating
+the committed root, finding heads and fetching rows. Vary unrelated
+commits and directory width independently. Include no change, one append
+and restart. Charge maintenance and recovery separately.
 
 ## Original documents
 

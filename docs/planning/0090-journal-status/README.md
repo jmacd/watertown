@@ -10,7 +10,7 @@ The "unimplemented" label predates event-time pruning ([`9ce877ff`][9ce877ff]), 
 |---|---|---|
 | [journal-status-bounded-memory-design.md](journal-status-bounded-memory-design.md) | [2026-07-16 · `68f7bbe8`](https://github.com/jmacd/watertown/blob/68f7bbe841a2dabe1271b663f13dad79726f5176/docs/journal-status-bounded-memory-design.md) | [jmacd/watertown#115][pr115] on 2026-07-16 |
 
-Related: [0069 Log viewer](../0069-log-viewer/README.md) · [0070 Delta history and the journal memory experiment](../0070-journal-memory/README.md) · [0088 Selfmon as a workload](../0088-selfmon/README.md) · [0093 Selfmon storage investigation](../0093-selfmon-findings/README.md)
+Related: [0069 Log viewer](../0069-log-viewer/README.md) · [0070 Delta history and the journal memory experiment](../0070-journal-memory/README.md) · [0088 Selfmon as a workload](../0088-selfmon/README.md) · [0093 Selfmon storage investigation](../0093-selfmon-findings/README.md) · [0112 Incremental alert state](../0112-ordered-appends/README.md#compare-two-uses-of-the-same-prefix)
 
 Previous: [0089 Sealed runs and the hot window](../0089-sealed-rollups/README.md) · [Planning history](../README.md#the-remote-rewrite) · Next: [0091 Previewing a remote pond](../0091-remote-preview/README.md)
 
