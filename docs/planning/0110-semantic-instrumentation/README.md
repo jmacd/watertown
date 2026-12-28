@@ -6,8 +6,9 @@
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
 Installing the image alone leaves capture off. [Testsuite recordings](#testsuite-recordings)
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
-now support investigations from closed recordings. [Command outcomes, factory
-causes and rollup decisions](#diagnostic-coverage) await comparison in CI.
+now support investigations from closed recordings. On the development
+branch, service and suite recordings share [one level of diagnostic
+detail](#diagnostic-coverage). Comparison against new CI captures is pending.
 
 ## Progress and next steps
 
@@ -649,29 +650,52 @@ in tests 030-032. In [the follow-up run](https://github.com/jmacd/watertown/acti
 manual attempts saw unchanged input. The fixtures still need independent
 assertions about persisted data.
 
+**One recording policy, 2026-12-28 UTC.** [Automatic and grouped capture](https://github.com/jmacd/watertown/commit/ea8523c546a5eda9a3434b1c59fd7187cda1ea05)
+now retain the same evidence. This supersedes the restricted service
+profile of December 22. Both include command arguments, provider and scan
+details, paths and error references. The recorder masks known credential
+options, URL user information and common credential parameters. Keep
+free-form input private. Service opt-in, directory permissions and
+admission limits are unchanged. Deployment remains a separate decision.
+
 Use the next [suite recordings](../../../testsuite/README.md#inspect-sprintr-recordings)
-to check three questions. These revisions add observations; readback of
-the new CI captures is pending.
+to check the following questions.
 
 - **What did the command return?** [Root completion](https://github.com/jmacd/watertown/commit/ebb4fa070ba0256475d1f802590fafb63831a72f)
   records `span.outcome`. Compare `ok` and `err` with the manifest's
   `success` and `error`, including help, version, usage and dispatch
-  failures. In detailed recordings, follow `span.outcome.error` to
-  `watertown.command.usage_error` for a rejected invocation. Service
-  recordings keep only the status.
+  failures. Follow `span.outcome.error` to `watertown.command.usage_error`
+  for a rejected invocation.
 - **Why did the factory fail?** [Structured causes](https://github.com/jmacd/watertown/commit/7ed046f5ede83063f6991bfdf0ff5a30981943f3)
   distinguish a missing or unusable timestamp (056), a changed prefix
   (634) and an empty required export (049). Follow `watertown.run.outcome.error`
   through `exception.cause`. Check the field and absolute byte offset
   against the fixture and confirm that the optional export still succeeds.
-  Other failures, including strict documentation checks, can still end in
-  an opaque Rust error.
+  In 213, [Sitegen validation](https://github.com/jmacd/watertown/commit/01e1765aa24e84ff7312599ae3459b1f7fa046fb)
+  records `watertown.sitegen.check` with the source and target at the
+  rejection site, even when the returned error loses that detail.
 - **Which level did the work?** [Per-level decisions](https://github.com/jmacd/watertown/commit/11672c46713aa182fd8e75dcd9d032c621381cfd)
   identify the input, resolution and reason. In 732, compare the first
   and repeated hourly reads at 60, 600 and 3,600 seconds. Follow each
   `watertown.rollup.decision` to its operation and check which level
   recomputed the hot window. Reuse at 60 seconds alone cannot settle that
   question.
+- **Why did Sitegen rewrite a partition?** [Export decisions](https://github.com/jmacd/watertown/commit/a703cd220b36d18e291b036864606f49f2032aae)
+  distinguish a matching digest, an unchanged output, reconciliation and
+  a complete rewrite. Compare `watertown.export.changed_since` with
+  `watertown.export.rewrite_from`: a change in July can require scanning
+  from July 1 while retaining June.
+- **Did materialization read the source?** [Checkpoint decisions](https://github.com/jmacd/watertown/commit/7846e2e0ce46b612428bf8cd5c07034be361005b)
+  distinguish an exact match from verifying history, scanning a tail or
+  appending. A `progress_only` result means the scan produced no new rows.
+- **Why did maintenance select this series?** [Pack decisions](https://github.com/jmacd/watertown/commit/8cf4e987b044d2d2bbb7b3271e27f5932fb490c9)
+  compare live versions, physical objects and the proposed layout. Compare
+  the selection with the published pack and a repeat run. Checkpoint and
+  vacuum decisions are per Delta table.
+- **What crossed the replication boundary?** [Push and pull records](https://github.com/jmacd/watertown/commit/a05b44e4a613f7fd7fb9cbbae2fc12674d04129e)
+  compare local acknowledgements, remote tips and graft pins. Distinguish
+  an object already present from one newly created. A blob stream opening
+  establishes neither the bytes consumed nor the physical network cost.
 
 ## Original documents
 

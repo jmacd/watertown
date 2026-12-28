@@ -111,6 +111,16 @@ the parent's begin record through `watertown.transaction.parent`; match
 `watertown.post_commit.execution_sequence` within that parent to see the
 factory result separately from the child's data result.
 
+For repeated work, start with the decision and check the resulting work:
+
+| Question | Sprintr fields |
+|---|---|
+| Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |
+| Why did an export scan earlier rows? | Compare `watertown.export.changed_since` with `watertown.export.rewrite_from` in Unix seconds. |
+| Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` |
+| Which series did maintenance select? | `watertown.pack.decision` and `watertown.pack.reason` by `watertown.file.id`; a published pack has `watertown.pack.index`. |
+| What did replication transfer? | Follow `watertown.replication.remote` to the operation. Match `watertown.push.object` to `watertown.pull.object` by content address; `watertown.push.effect` distinguishes created and existing payloads. |
+
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
 another log. Keep the objects in stream order so readers see definitions
