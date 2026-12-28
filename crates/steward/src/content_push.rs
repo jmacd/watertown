@@ -24,6 +24,38 @@ use crate::content_tree::{build_initial_pack_index, materialize_content_objects}
 use crate::limiter::LimiterSet;
 use crate::{Ship, StewardError};
 
+mod trace {
+    utilities::sprintr::attributes! {
+        /// Snapshot selected for publication
+        pub(super) tip: str = "watertown.push.tip";
+        /// Snapshot in the local producer acknowledgement
+        pub(super) acknowledged: str = "watertown.push.acknowledged_tip";
+        /// Snapshot observed by opening the remote
+        pub(super) remote: str = "watertown.push.remote_tip";
+        /// Result of the local tip and manifest comparison
+        pub(super) comparison: str = "watertown.push.acknowledgement";
+        /// Publication strategy after remote validation
+        pub(super) decision: str = "watertown.push.decision";
+        /// Published immutable record
+        pub(super) publication: str = "watertown.push.publication";
+        /// Content address of the object or pack index
+        pub(super) object: str = "watertown.push.object";
+        /// Semantic role of the immutable payload
+        pub(super) kind: str = "watertown.push.kind";
+        /// Whether this write created a new payload key
+        pub(super) effect: str = "watertown.push.effect";
+    }
+
+    pub(super) fn written(hash: super::ObjectHash, role: &str, created: bool) {
+        utilities::pond_trace_event!(
+            "push {} {}: {}",
+            kind = role,
+            object = hash.to_hex(),
+            effect = if created { "created" } else { "present" }
+        );
+    }
+}
+
 /// Result of one successful publication or converged retry.
 #[derive(Debug, Clone)]
 pub struct ContentPushOutcome {
@@ -106,10 +138,23 @@ pub async fn remote_ref_is_acknowledged(
     let Some(acknowledgement) =
         crate::read_push_ack(ship.control_table(), url, pond_id, ref_name).await?
     else {
+        utilities::pond_trace_event!(
+            "push {}: acknowledgement {}",
+            trace::tip = snapshot.tip.to_hex(),
+            trace::comparison = "missing"
+        );
         return Ok(false);
     };
     let state = acknowledgement.state(url, pond_id, ref_name)?;
-    Ok(state.snapshot_tip == snapshot.tip && state.manifest_root == snapshot.commit.manifest_root)
+    let matches =
+        state.snapshot_tip == snapshot.tip && state.manifest_root == snapshot.commit.manifest_root;
+    utilities::pond_trace_event!(
+        "push {}: acknowledgement {} for {}",
+        trace::tip = snapshot.tip.to_hex(),
+        trace::comparison = if matches { "exact" } else { "different" },
+        trace::acknowledged = state.snapshot_tip.to_hex()
+    );
+    Ok(matches)
 }
 
 /// Convenience check for the ordinary `main` publication ref.
@@ -188,6 +233,16 @@ async fn push_content_inner(
         .current_publication(ref_name)
         .await
         .map_err(|error| StewardError::Content(format!("read publication state: {error}")))?;
+    utilities::pond_trace_event!(
+        "push {}: remote tip {}, acknowledged {}",
+        trace::tip = snapshot.tip.to_hex(),
+        trace::remote = remote_state
+            .as_ref()
+            .map_or_else(|| "empty".to_owned(), |s| s.snapshot_tip.to_hex()),
+        trace::acknowledged = local_ack
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |s| s.snapshot_tip.to_hex())
+    );
 
     if let Some(current) = remote_state.as_ref() {
         if let Some(acknowledged) = &local_ack {
@@ -215,13 +270,32 @@ async fn push_content_inner(
             authenticate_remote_history(ship, remote, state, false).await?;
         }
         validate_local_publication_state(ship, state)?;
+        utilities::pond_trace_event!(
+            "push {}: {} publication {}",
+            trace::tip = snapshot.tip.to_hex(),
+            trace::decision = "reuse",
+            trace::publication = state.publication_record.to_hex()
+        );
         return Ok(outcome_for_existing(state.clone()));
     }
 
     let mut delta = match remote_state.as_ref() {
-        None => initial_publication_delta(ship, &snapshot).await?,
+        None => {
+            utilities::pond_trace_event!(
+                "push {}: {}",
+                trace::tip = snapshot.tip.to_hex(),
+                trace::decision = "initial"
+            );
+            initial_publication_delta(ship, &snapshot).await?
+        }
         Some(baseline) => {
             validate_local_publication_state(ship, baseline)?;
+            utilities::pond_trace_event!(
+                "push {}: {} from {}",
+                trace::tip = snapshot.tip.to_hex(),
+                trace::decision = "incremental",
+                trace::remote = baseline.snapshot_tip.to_hex()
+            );
             collect_incremental_delta(ship, &snapshot, baseline.snapshot_tip)
                 .await?
                 .delta
@@ -278,6 +352,11 @@ async fn push_content_inner(
             )));
         };
         physical_objects += usize::from(outcome.payload_created);
+        trace::written(
+            descriptor.hash,
+            descriptor.kind.as_str(),
+            outcome.payload_created,
+        );
         processed_objects += 1;
         remote
             .publication_stage(PublicationFailurePoint::AfterObject(processed_objects))
@@ -298,7 +377,7 @@ async fn push_content_inner(
                 descriptor.pack_hash
             ))
         })?;
-        let _ = remote
+        let created = remote
             .put_immutable_pack(descriptor, &bytes)
             .await
             .map_err(|error| {
@@ -307,6 +386,7 @@ async fn push_content_inner(
                     descriptor.pack_hash
                 ))
             })?;
+        trace::written(descriptor.pack_hash, "pack_index", created);
     }
     remote
         .publication_stage(PublicationFailurePoint::AfterPacks)
@@ -361,6 +441,11 @@ async fn push_content_inner(
         .compare_and_swap_publication(expectation, state)
         .await
         .map_err(|error| StewardError::Content(format!("advance publication ref: {error}")))?;
+    utilities::pond_trace_event!(
+        "published {} at {}",
+        trace::tip = state.snapshot_tip.to_hex(),
+        trace::publication = state.publication_record.to_hex()
+    );
     remote
         .publication_stage(PublicationFailurePoint::AfterRef)
         .map_err(|error| StewardError::Content(error.to_string()))?;

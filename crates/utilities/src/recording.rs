@@ -21,6 +21,8 @@ sprintr_prototype::attributes! {
     pub file: str = "watertown.file.id";
     /// Path of the resolved file
     pub file_path: str = "watertown.file.path";
+    /// Local attachment name, independent of the remote URL and credentials
+    pub remote_name: str = "watertown.replication.remote";
     /// TinyFS entry type of the resolved node
     pub file_type: str = "watertown.file.entry_type";
     /// Command-line argument vector, including the executable, with credentials masked

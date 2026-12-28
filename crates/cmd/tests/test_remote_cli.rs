@@ -229,8 +229,55 @@ async fn consolidated_pack_command_publishes_maintained_pack() {
 
 /// End-to-end: `pond init` -> write a file -> `pond remote add` -> `pond push`
 /// -> bootstrap a second pond -> `pond pull` -> read the file out.
-#[tokio::test]
-async fn pond_remote_push_pull_roundtrip() {
+#[test]
+fn pond_remote_push_pull_roundtrip() {
+    use sprintr_prototype::{Argument, Logger, Message, Renderer, span};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut logger = Logger::new(Vec::new());
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let _root = span!("replicate").enter();
+        runtime.block_on(push_and_pull_twice());
+    });
+    let mut reader = Renderer::default();
+    let mut published = None;
+    let mut pulls = Vec::new();
+    let mut acknowledged = None;
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event.unwrap();
+        _ = reader.render(&event).unwrap();
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        let field = |key: &str| {
+            statement.refs.iter().find_map(|refs| {
+                refs.get(key)
+                    .map(|binding| event.args[binding.argument].clone())
+            })
+        };
+        if field("watertown.push.publication").is_some() {
+            published = field("watertown.push.tip");
+        }
+        if field("watertown.push.acknowledgement") == Some(Argument::String("exact".into())) {
+            acknowledged = field("watertown.push.acknowledged_tip");
+        }
+        if let Some(decision) = field("watertown.pull.decision") {
+            pulls.push((decision, field("watertown.pull.remote_tip")));
+        }
+    }
+    assert!(published.is_some());
+    assert_eq!(acknowledged, published);
+    assert_eq!(
+        pulls,
+        [
+            (Argument::String("rebuild_mirror".into()), published.clone()),
+            (Argument::String("unchanged".into()), published),
+        ]
+    );
+}
+
+async fn push_and_pull_twice() {
     init_log();
     let scratch = TempDir::new().expect("tempdir");
     let src_pond = scratch.path().join("src_pond");
@@ -269,6 +316,9 @@ async fn pond_remote_push_pull_roundtrip() {
     push_command(&src_ctx, Some("origin".to_string()))
         .await
         .expect("push");
+    push_command(&src_ctx, Some("origin".to_string()))
+        .await
+        .expect("repeat push");
 
     // 3) Empty replica (same pond_id, minimal root v1), pull -> mirror rebuild.
     let src_pond_id = {
@@ -296,6 +346,9 @@ async fn pond_remote_push_pull_roundtrip() {
     pull_command(&dst_ctx, Some("origin".to_string()))
         .await
         .expect("pull origin on dst");
+    pull_command(&dst_ctx, Some("origin".to_string()))
+        .await
+        .expect("repeat pull");
 
     let bytes = read_small_file(&dst_ctx, "/hello.txt")
         .await

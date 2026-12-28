@@ -109,7 +109,11 @@ impl PostCommit<'_> {
         };
 
         for (name, attachment) in to_push {
-            match crate::remote_ref_is_acknowledged(ship, &attachment.url, "main").await {
+            match utilities::pond_trace_await!(
+                crate::remote_ref_is_acknowledged(ship, &attachment.url, "main"),
+                "check push acknowledgement for {}",
+                utilities::recording::remote_name = name.as_str()
+            ) {
                 Ok(true) => {
                     self.trace.remote(&name, "already_acknowledged");
                     info!(
@@ -172,14 +176,17 @@ impl PostCommit<'_> {
 
             // Open inside the budget, not before it: opening a Delta table
             // reads the log, and that is the larger half of a tick's traffic.
-            let pushed = crate::open_and_push_to_remote_limited(
-                ship,
-                &attachment.url,
-                storage_options,
-                "main",
-                &mut limits,
-            )
-            .await;
+            let pushed = utilities::pond_trace_await!(
+                crate::open_and_push_to_remote_limited(
+                    ship,
+                    &attachment.url,
+                    storage_options,
+                    "main",
+                    &mut limits,
+                ),
+                "push to {}",
+                utilities::recording::remote_name = name.as_str()
+            );
 
             // Record usage regardless of outcome: a push that failed partway
             // still spent what it spent, and an unattended retry every commit
