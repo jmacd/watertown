@@ -312,6 +312,29 @@ async fn cold_heads(
     Ok(answers)
 }
 
+async fn check_latest_provider(
+    tx: &StewardTransactionGuard<'_>,
+    id: FileID,
+    expected: Decision,
+    metrics: &ObjectStoreMetrics,
+) -> anyhow::Result<()> {
+    let context = tx.provider_context()?;
+    metrics.reset();
+    let table = provider::create_latest_table_provider(id, &context).await?;
+    let schema = table.schema();
+    let batches = context
+        .datafusion_session
+        .read_table(table)?
+        .collect()
+        .await?;
+    let batch = arrow::compute::concat_batches(&schema, &batches)?;
+    assert_eq!(one_row::<Decision>(&batch)?, expected);
+    let work = metrics.snapshot();
+    assert_eq!(files_read(&work, id.node_id()), 1, "{work:?}");
+    assert_eq!(work.opened_objects.len(), 1, "{work:?}");
+    Ok(())
+}
+
 async fn seed_decisions(
     tx: &StewardTransactionGuard<'_>,
     producer_seq: i64,
@@ -404,6 +427,10 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         let (well_version, well) = cold[1];
         assert_eq!(well_version, 1);
         assert!(well.active, "cold discovery lost the old well alarm");
+        _ = tx.commit().await?;
+
+        let tx = ship.begin_read(&meta).await?;
+        check_latest_provider(&tx, active, late, &metrics).await?;
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;

@@ -312,6 +312,13 @@ pub trait PersistenceLayer: Send + Sync {
     /// Returns versions in chronological order (oldest to newest)
     async fn list_file_versions(&self, id: FileID) -> Result<Vec<FileVersionInfo>>;
 
+    /// Candidates for the greatest live version with nonzero size. Backends
+    /// may omit older versions, but must preserve listing order and occurrence
+    /// numbers for every record at the winning version, including pending writes.
+    async fn latest_version_candidates(&self, id: FileID) -> Result<Vec<FileVersionInfo>> {
+        self.list_file_versions(id).await
+    }
+
     /// List the versions of several files, in the order of `ids`.
     ///
     /// Equivalent to calling [`Self::list_file_versions`] for each id.

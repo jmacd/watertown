@@ -3044,6 +3044,129 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
 }
 
 #[tokio::test]
+async fn latest_table_candidates_keep_occurrences_and_closed_pending_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    // The empty occurrence still participates in naming the payload.
+    let empty = OplogEntry::new_small_file(id, 10, 7, Vec::new(), 2);
+    let mut legacy = row(id, 7);
+    legacy.size = None;
+    commit_rows(&mut persistence, vec![empty, legacy]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let candidates = state.latest_version_candidates(id).await?;
+    let names = |rows: &[FileVersionInfo]| {
+        rows.iter()
+            .map(FileVersionInfo::record_name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&candidates),
+        names(&state.list_file_versions(id).await?[1..])
+    );
+    let payload = candidates.iter().find(|v| v.size > 0).expect("payload");
+    assert_eq!(
+        payload.record_name(),
+        RecordName {
+            version: 7,
+            occurrence: 1
+        }
+    );
+    assert_eq!(
+        state.read_file_version(id, payload.record_name()).await?,
+        vec![7; 4096]
+    );
+
+    let bytes = utilities::test_helpers::generate_parquet_with_timestamps(vec![(500, 10.0)])?;
+    _ = state
+        .store_file_series_from_parquet(id, &bytes, None)
+        .await?;
+    let candidates = state.latest_version_candidates(id).await?;
+    assert_eq!(
+        names(&candidates),
+        names(&state.list_file_versions(id).await?[1..])
+    );
+    let pending = candidates.last().expect("pending append");
+    assert_eq!(pending.version, 8);
+    assert_eq!(
+        state.read_file_version(id, pending.record_name()).await?,
+        bytes
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_table_candidates_recover_below_empty_and_superseded_tips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    // The lower-numbered merge covers v7, but the loose v3 is still live.
+    let mut merge = row(id, 2);
+    merge.collapsed_from = Some(4);
+    merge.collapsed_through = Some(7);
+    commit_rows(&mut persistence, vec![merge, row(id, 3)]).await;
+    for tip in [
+        row(id, 7),
+        OplogEntry::new_small_file(id, 1, 8, Vec::new(), 2),
+    ] {
+        commit_rows(&mut persistence, vec![tip]).await;
+        let tx = persistence.begin_test().await?;
+        let state = tx.state()?;
+        let candidates = state.latest_version_candidates(id).await?;
+        let winner = candidates
+            .iter()
+            .filter(|v| v.size > 0)
+            .map(|v| v.version)
+            .max();
+        assert_eq!(winner, Some(3));
+        tx.commit_test().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_table_candidates_propagate_invalid_tip_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let mut invalid = row(id, 2);
+    invalid.size = Some(-1);
+    commit_rows(&mut persistence, vec![invalid]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let error = state
+        .latest_version_candidates(id)
+        .await
+        .expect_err("invalid size");
+    assert!(
+        error.to_string().contains("invalid logical size"),
+        "{error}"
+    );
+    assert_eq!(
+        scans.lock().expect("scans").len(),
+        1,
+        "must not retry a failed read"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn table_suffix_pushes_the_version_cursor_into_delta()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, mut persistence, file) = fixture().await;

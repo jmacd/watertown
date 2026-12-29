@@ -204,6 +204,27 @@ enum VersionFilter {
     All,
     Exact(u64),
     After(u64),
+    LiveSuffix(i64),
+}
+
+// Even a lower-numbered imported merge can supersede a row in the suffix.
+fn live_suffix_predicate(floor: i64) -> String {
+    format!(
+        " AND (version >= {floor} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)"
+    )
+}
+
+fn check_version_floor(
+    id: FileID,
+    floor: i64,
+    mut versions: impl Iterator<Item = i64>,
+) -> TinyFSResult<()> {
+    if versions.any(|version| version >= floor) {
+        return Ok(());
+    }
+    Err(tinyfs::Error::Other(format!(
+        "Delta statistics require a version >= {floor} for {id}, but the snapshot returned none"
+    )))
 }
 
 impl State {
@@ -377,11 +398,7 @@ impl InnerState {
         );
         let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
         let limit = if byte_series { "" } else { " LIMIT 1" };
-        // Even an older imported row can cover newer versions. Retain both
-        // range endpoints for tail selection and the allocator's watermark.
-        let suffix = floor.map_or_else(String::new, |v| {
-            format!(" AND (version >= {v} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)")
-        });
+        let suffix = floor.map_or_else(String::new, live_suffix_predicate);
         let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
                 "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
@@ -389,12 +406,8 @@ impl InnerState {
             ))
             .await
             .map_err(error_utils::to_tinyfs_error)?;
-        if let Some(v) = floor
-            && !candidates.iter().any(|row| row.version >= v)
-        {
-            return Err(tinyfs::Error::Other(format!(
-                "Delta statistics require a version >= {v} for {id}, but the snapshot returned none"
-            )));
+        if let Some(floor) = floor {
+            check_version_floor(id, floor, candidates.iter().map(|row| row.version))?;
         }
         candidates.extend(
             self.records
@@ -584,6 +597,41 @@ impl InnerState {
         self.finish_version_listing(id, records).await
     }
 
+    pub(super) async fn latest_version_candidates(
+        &mut self,
+        id: FileID,
+    ) -> TinyFSResult<Vec<FileVersionInfo>> {
+        if id.entry_type() != EntryType::TablePhysicalSeries {
+            return self.list_file_versions(id).await;
+        }
+        let Some(floor) = latest_version_floor(
+            &self.table,
+            &id.pond_id().to_string(),
+            &id.part_id().to_string(),
+            &id.node_id().to_string(),
+        )
+        .map_err(error_utils::to_tinyfs_error)?
+        .filter(|&floor| floor > 0) else {
+            return self.list_file_versions(id).await;
+        };
+        let records = self
+            .query_committed_version_metadata(id, VersionFilter::LiveSuffix(floor))
+            .await?;
+        check_version_floor(id, floor, records.iter().map(|row| row.version))?;
+
+        // A physical version can be empty or superseded. Only a live payload
+        // at or above the floor proves that no omitted version can win.
+        let candidates = self.finish_version_listing(id, records).await?;
+        if candidates
+            .iter()
+            .any(|v| v.size > 0 && v.version >= floor as u64)
+        {
+            return Ok(candidates);
+        }
+        debug!("No live payload from version {floor} for {id}; reading full metadata");
+        self.list_file_versions(id).await
+    }
+
     /// List several files' versions with one committed-metadata query per
     /// partition instead of one per file.
     pub(super) async fn list_files_versions(
@@ -749,6 +797,7 @@ impl InnerState {
             VersionFilter::All => String::new(),
             VersionFilter::Exact(version) => format!(" AND version = {version}"),
             VersionFilter::After(version) => format!(" AND version > {version}"),
+            VersionFilter::LiveSuffix(floor) => live_suffix_predicate(floor),
         };
         self.query_oplog_rows(&format!(
             "SELECT {VERSION_METADATA_COLUMNS} \

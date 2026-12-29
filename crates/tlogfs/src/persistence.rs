@@ -1506,6 +1506,11 @@ impl PersistenceLayer for State {
         self.inner.lock().await.list_file_versions(id).await
     }
 
+    async fn latest_version_candidates(&self, id: FileID) -> TinyFSResult<Vec<FileVersionInfo>> {
+        self.coherence.ensure_open()?;
+        self.inner.lock().await.latest_version_candidates(id).await
+    }
+
     async fn list_files_versions(&self, ids: &[FileID]) -> TinyFSResult<Vec<Vec<FileVersionInfo>>> {
         self.coherence.ensure_open()?;
         self.inner.lock().await.list_files_versions(ids).await
