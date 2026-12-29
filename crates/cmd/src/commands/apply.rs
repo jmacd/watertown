@@ -683,7 +683,13 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
             recording::path = utilities::recording::redact_credentials(&spec.path).as_ref()
         )
         .inspect_err(|_| recording::resource(spec, "transaction", "failed"))
-        .map_err(|e| anyhow!("{}: {}", spec.source_file, e))?;
+        .map_err(|e| {
+            crate::common::failure::operation(
+                "apply_resource",
+                e.as_ref(),
+                format!("{}: {e}", spec.source_file),
+            )
+        })?;
 
         match result {
             ApplyResult::Created => {
@@ -766,12 +772,14 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
         .await
         .map_err(|e| {
             recording::resource(spec, "attachment", "failed");
-            anyhow!(
-                "{}: attach {} `{}`: {}",
-                spec.source_file,
-                mode.as_str(),
-                name,
-                e
+            crate::common::failure::operation(
+                "attach_remote",
+                e.as_ref(),
+                format!(
+                    "{}: attach {} `{name}`: {e}",
+                    spec.source_file,
+                    mode.as_str()
+                ),
             )
         })?;
         recording::resource(spec, "attachment", "complete");
@@ -881,27 +889,20 @@ async fn apply_copy(
     // Ensure parent dirs exist
     ensure_parent_dirs(&pond_root, dest_path).await?;
 
-    if host_root.open_dir_path(&host_path).await.is_ok() {
-        // Directory copy
-        if !config.overwrite && pond_root.exists(dest_path).await {
-            return Err(anyhow!(
-                "destination '{}' already exists; set overwrite: true to replace",
-                dest_path
-            ));
-        }
-        copy_directory_into_pond(&host_root, &pond_root, &host_path, dest_path).await?;
-        Ok(ApplyResult::Created)
-    } else {
-        // Single file copy
-        if !config.overwrite && pond_root.exists(dest_path).await {
-            return Err(anyhow!(
-                "destination '{}' already exists; set overwrite: true to replace",
-                dest_path
-            ));
-        }
-        copy_single_file_into_pond(&host_root, &pond_root, &host_path, dest_path).await?;
-        Ok(ApplyResult::Created)
+    let directory = host_root.open_dir_path(&host_path).await.is_ok();
+    if !config.overwrite && pond_root.exists(dest_path).await {
+        return Err(crate::common::failure::rejected(
+            "apply_copy",
+            "overwrite_required",
+            format!("destination '{dest_path}' already exists; set overwrite: true to replace"),
+        ));
     }
+    if directory {
+        copy_directory_into_pond(&host_root, &pond_root, &host_path, dest_path).await?;
+    } else {
+        copy_single_file_into_pond(&host_root, &pond_root, &host_path, dest_path).await?;
+    }
+    Ok(ApplyResult::Created)
 }
 
 /// Apply a mknod spec: create or update a factory node.
@@ -1492,6 +1493,55 @@ mod tests {
     }
 
     // -- integration tests --
+
+    #[test]
+    fn overwrite_refusal_survives_the_apply_source_prefix() -> Result<()> {
+        use utilities::sprintr::{Argument, Logger, Message, span};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let setup = runtime.block_on(TestSetup::new())?;
+        let mkdir = setup.write_resource(
+            "dir.yaml",
+            "version: v1\nkind: mkdir\nmetadata: {path: /content}\n",
+        );
+        runtime.block_on(apply_command(
+            &setup.ship_context,
+            &[mkdir.display().to_string()],
+        ))?;
+        let copy = setup.write_resource("copy.yaml", &format!(
+            "version: v1\nkind: copy\nmetadata: {{path: /content}}\nspec:\n  source: 'host://{}'\n",
+            mkdir.display()
+        ));
+        let mut logger = Logger::new(Vec::new());
+        logger.start()?;
+        let result = logger.with_default(|| {
+            crate::common::failure::command(span!("pond"), || {
+                runtime.block_on(apply_command(
+                    &setup.ship_context,
+                    &[copy.display().to_string()],
+                ))
+            })
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("copy.yaml: destination '/content' already exists")
+        );
+        let events: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .collect::<Result<_, _>>()?;
+        let target = &events.last().unwrap().context["span.outcome.error"];
+        let key = target.entity.split_once("#/defs/").unwrap().1;
+        let cause = events.iter().find(|e| e.defs.contains_key(key)).unwrap();
+        assert_eq!(
+            cause.args,
+            ["apply_copy", "overwrite_required"].map(|s| Argument::String(s.into()))
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_apply_mknod_create() -> Result<()> {
