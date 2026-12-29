@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Explaining a cold read](#explaining-a-cold-read).**
+Sprintr now distinguishes a search without a usable version hint from
+a second search after the first found no live payload. It also records
+whether a pending append needed a committed lookup.
+
 **2026-12-29 UTC · [Six wells outside the sample](#six-wells-outside-the-sample).**
 Without a version hint for any of the six requested wells, discovery
 opened their 12 files and none of the other 64 wells' histories.
@@ -928,6 +933,29 @@ also checked a pending append with zero Delta scans, an integrity failure
 and a repeated version below empty and missing-size revisions.
 Byte series still concatenate their live contents, and all-versions SQL
 still sees the complete table history.
+
+### Explaining a cold read
+
+**2026-12-29 UTC · [TLogFS instrumentation](https://github.com/jmacd/watertown/commit/1dde4827d5500123ee63227f08365651f21574a0).**
+Start with [0110's lookup records](../0110-semantic-instrumentation/README.md#diagnostic-coverage).
+For the same file, transaction attempt and Delta snapshot,
+`watertown.oplog.table_read` distinguishes `latest_version` from `raw`.
+The [read plan](../../../crates/tlogfs/src/persistence/recording.rs)
+explains the work each requested:
+
+| `watertown.oplog.read_plan` | Meaning |
+|---|---|
+| `suffix` | Start the search at `watertown.oplog.version_floor`. Earlier covering merges remain eligible for provider selection. |
+| `unrestricted` | Search without a version floor. The raw reader still requires a positive stored size. |
+| `retry_full` | The provider found no live payload at or above the recorded floor and requested the full listing. |
+| `pending` | The pending version exceeded the known committed maximum. Skip the committed lookup. |
+| `pending_after_lookup` | The raw reader compared against the snapshot before choosing the pending version. |
+
+Both pending decisions carry `watertown.oplog.pending_version`. The
+[recording fixture](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+uses an empty version 4 above a payload at 3. The provider must retry
+from its floor of 4, while the raw reader can start at 3. These events
+explain the choice of search. The store meter measures files opened.
 
 ### Conditions for reusing a lookup
 

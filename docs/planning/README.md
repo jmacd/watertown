@@ -271,6 +271,8 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: Explaining a cold read](0112-ordered-appends/README.md#explaining-a-cold-read) · 2026-12-29 UTC.** Sprintr records the version floor, distinguishes a missing hint from a full retry, and identifies pending reads that skip the committed lookup.
+
 **[0112: Six wells outside the sample](0112-ordered-appends/README.md#six-wells-outside-the-sample) · 2026-12-29 UTC.** Cold discovery opened the 12 files belonging to six unsampled wells and none from their 64 neighbors. Fetching the decisions opened six files and matched replay.
 
 **[0112: Reading a native table by path](0112-ordered-appends/README.md#reading-a-native-table-by-path) · 2026-12-29 UTC.** The path-based read opened one pressure file at all three history sizes. The hook opened one sample file and one decision file after reopen, then neither on a repeat tick.
