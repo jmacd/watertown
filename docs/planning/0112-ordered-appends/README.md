@@ -8,6 +8,10 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Six wells outside the sample](#six-wells-outside-the-sample).**
+The wide-directory experiment checks how much history a cold read
+opens when none of the six requested series has a version hint.
+
 **2026-12-29 UTC · [Reading a native table by path](#reading-a-native-table-by-path).**
 The path-based read opened one pressure file at 10, 100 and 1,000
 prior versions. The hook read one sample file and one decision file
@@ -852,6 +856,21 @@ can require more reads.
 The result answers the producer-order question only for this fixture's
 one nonempty decision per unique version. The grouped query lives in
 the fixture.
+
+### Six wells outside the sample
+
+**2026-12-29 UTC · [Steward fixture](https://github.com/jmacd/watertown/commit/c2c046d4087882185f13e226fbfd7edf7f5988d0).**
+Each of 70 wells has two separately committed decisions: clear, then an
+alarm for an older observation. A later commit changes unrelated files
+inside and outside the directory. After reopen, at least six wells must
+be absent from the 64-file sample, regardless of Delta's file order.
+Choose six of those wells and compare the answers with replay.
+
+The expected cost is 12 files for grouped discovery and six for exact
+payloads. The explicit provider should open both files of one well.
+The raw reader can stop earlier. None of the three reads should open
+another well's files. This separates the cost of a missed hint from the
+cost of reading unrelated histories.
 
 ### Explicit latest-version reads
 
