@@ -221,6 +221,114 @@ fn recording_groups_revision_and_payload_by_lookup_in_one_snapshot() {
     assert_eq!(phases[4].1, text("revision"));
 }
 
+#[test]
+fn recording_distinguishes_missing_hints_retries_and_pending_table_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut logger = Logger::new(Vec::new());
+    logger.start()?;
+    let (id, missing, transaction, snapshot) = logger.with_default(|| {
+        runtime.block_on(async {
+            let (_dir, mut persistence, file) = fixture().await;
+            let series = || {
+                FileID::new_in_partition(
+                    file.part_id(),
+                    EntryType::TablePhysicalSeries,
+                    file.pond_id(),
+                )
+            };
+            let id = series();
+            let missing = series();
+            commit_rows(&mut persistence, vec![row(id, 3)]).await;
+            let empty = OplogEntry::new_small_file(id, 200, 4, Vec::new(), 2);
+            commit_rows(&mut persistence, vec![empty]).await;
+            let tx = persistence.begin_test().await?;
+            let state = tx.state()?;
+            let mut inner = state.inner.lock().await;
+            let _root = span!("read native tables").enter();
+            assert!(inner.latest_version_candidates(missing).await?.is_empty());
+            let candidates = inner.latest_version_candidates(id).await?;
+            let payload = candidates.iter().find(|v| v.size > 0).expect("payload");
+            assert_eq!(payload.version, 3);
+
+            // An imported row needs a comparison until the allocator knows the snapshot maximum.
+            inner.records.push(row(id, 5));
+            let imported = inner.latest_table_content(id).await?.expect("import");
+            assert_eq!(imported.version, 5);
+            let next = inner.allocate_version_for_write(id).await?;
+            inner.records.push(row(id, next));
+            let appended = inner.latest_table_content(id).await?.expect("append");
+            assert_eq!(appended.version, 6);
+            Ok::<_, Box<dyn std::error::Error>>((
+                id,
+                missing,
+                inner.txn_id,
+                inner.table.version().expect("snapshot"),
+            ))
+        })
+    })?;
+
+    let text = |s: &str| Argument::String(s.into());
+    let number = |n| Some(Argument::Unsigned(n));
+    let mut reader = Renderer::default();
+    let mut plans = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event?;
+        _ = reader.render(&event)?;
+        let statement = reader
+            .statement(event.attrs["log.statement"])
+            .expect("statement");
+        let field = |key: &str| {
+            statement.refs.iter().find_map(|refs| {
+                refs.get(key)
+                    .map(|binding| event.args[binding.argument].clone())
+            })
+        };
+        let Some(plan) = field("watertown.oplog.read_plan") else {
+            continue;
+        };
+        assert_eq!(
+            field("watertown.oplog.transaction_id"),
+            Some(text(&transaction.to_string()))
+        );
+        assert_eq!(
+            field("watertown.oplog.snapshot"),
+            Some(text(&snapshot.to_string()))
+        );
+        let expected = if plan == text("unrestricted") {
+            missing
+        } else {
+            id
+        };
+        assert_eq!(
+            field("watertown.file.id"),
+            Some(text(&expected.to_string()))
+        );
+        plans.push((
+            field("watertown.oplog.table_read").expect("read kind"),
+            plan,
+            field("watertown.oplog.version_floor"),
+            field("watertown.oplog.pending_version"),
+        ));
+    }
+    assert_eq!(
+        plans,
+        [
+            (text("latest_version"), text("unrestricted"), None, None),
+            (text("latest_version"), text("suffix"), number(4), None),
+            (text("latest_version"), text("retry_full"), number(4), None),
+            (text("raw"), text("suffix"), number(3), None),
+            (text("raw"), text("pending_after_lookup"), None, number(5)),
+            (text("raw"), text("pending"), None, number(6)),
+        ]
+    );
+    Ok(())
+}
+
 async fn append_metadata(
     table: &mut DeltaTable,
     info: HashMap<String, serde_json::Value>,

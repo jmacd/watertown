@@ -5,6 +5,7 @@
 mod collapse;
 mod commit;
 mod metadata;
+mod recording;
 mod startup;
 
 pub use collapse::{COLLAPSE_FANOUT, CollapseStats, CollapsibleSeries};
@@ -12,6 +13,7 @@ pub use commit::ExternalAddAction;
 pub use metadata::{latest_version_floor, latest_version_floors};
 
 use self::metadata::{VersionMetadata, file_version_info_from_metadata};
+use self::recording::TableReadPlan;
 use self::startup::{Identity, Startup};
 use super::directory::OpLogDirectory;
 use super::error::TLogFSError;
@@ -3342,6 +3344,7 @@ impl InnerState {
                 .and_then(|v| v.committed)
                 .is_some_and(|max| row.version > max)
         {
+            self.record_table_read(id, TableReadPlan::Pending(row.version));
             return Ok(Some(row.clone()));
         }
         let committed = self
@@ -3350,6 +3353,7 @@ impl InnerState {
         if let Some(row) = pending
             && committed.as_ref().is_none_or(|prior| key(row) > key(prior))
         {
+            self.record_table_read(id, TableReadPlan::PendingAfterLookup(row.version));
             return Ok(Some(row.clone()));
         }
         Ok(committed)
@@ -3363,10 +3367,6 @@ impl InnerState {
         utilities::sprintr::attributes! {
             /// Kind of latest-record request and its eligibility predicate
             lookup_kind: str = "watertown.oplog.lookup";
-            /// Transaction attempt that owns the Delta table snapshot
-            transaction: str = "watertown.oplog.transaction_id";
-            /// Delta table version used by this transaction, or unversioned
-            snapshot: str = "watertown.oplog.snapshot";
         }
         utilities::recording::trace_work(
             self.select_latest_record(id, lookup),
@@ -3380,11 +3380,8 @@ impl InnerState {
                         LatestLookup::TableContent => "table content",
                     },
                     utilities::recording::file = id.to_string(),
-                    transaction = self.txn_id.to_string(),
-                    snapshot = self
-                        .table
-                        .version()
-                        .map_or_else(|| "unversioned".to_owned(), |v| v.to_string())
+                    recording::transaction = self.txn_id.to_string(),
+                    recording::snapshot = self.recorded_snapshot()
                 )
             },
         )
@@ -3428,7 +3425,9 @@ impl InnerState {
             }
             LatestLookup::TableContent => {
                 predicate.push_str(" AND size > 0");
-                metadata::table_content_floor(&self.table, id)?
+                let floor = metadata::table_content_floor(&self.table, id)?;
+                self.record_table_read(id, TableReadPlan::Raw(floor));
+                floor
             }
         };
         if let Some(version) = floor {

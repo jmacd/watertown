@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, error_utils};
+use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, TableReadPlan, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -634,14 +634,16 @@ impl InnerState {
         if id.entry_type() != EntryType::TablePhysicalSeries {
             return self.list_file_versions(id).await;
         }
-        let Some(floor) = latest_version_floor(
+        let floor = latest_version_floor(
             &self.table,
             &id.pond_id().to_string(),
             &id.part_id().to_string(),
             &id.node_id().to_string(),
         )
         .map_err(error_utils::to_tinyfs_error)?
-        .filter(|&floor| floor > 0) else {
+        .filter(|&floor| floor > 0);
+        self.record_table_read(id, TableReadPlan::LatestVersion(floor));
+        let Some(floor) = floor else {
             return self.list_file_versions(id).await;
         };
         let records = self
@@ -659,6 +661,7 @@ impl InnerState {
             return Ok(candidates);
         }
         debug!("No live payload from version {floor} for {id}; reading full metadata");
+        self.record_table_read(id, TableReadPlan::RetryFull(floor));
         self.list_file_versions(id).await
     }
 
