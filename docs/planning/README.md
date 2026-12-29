@@ -271,7 +271,7 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
-**[0112: Reading a native table by path](0112-ordered-appends/README.md#reading-a-native-table-by-path) · 2026-12-29 UTC.** The pressure hook reads its sample as a raw Parquet file. TLogFS now locates the newest revision with a positive stored size before fetching its contents, preserving modification-time ties and pending writes.
+**[0112: Reading a native table by path](0112-ordered-appends/README.md#reading-a-native-table-by-path) · 2026-12-29 UTC.** The path-based read opened one pressure file at all three history sizes. The hook opened one sample file and one decision file after reopen, then neither on a repeat tick.
 
 **[0112: Explicit latest-version reads](0112-ordered-appends/README.md#explicit-latest-version-reads) · 2026-12-29 UTC.** The table provider opened one pressure file for `LatestVersion` at 10, 100 and 1,000 prior versions. All-versions queries retain their existing schema and event-time behavior.
 

@@ -9,9 +9,9 @@ also answer "which observation has the greatest timestamp?"
 ## Starting point and outcome
 
 **2026-12-29 UTC · [Reading a native table by path](#reading-a-native-table-by-path).**
-The pressure hook opens its input as a Parquet file. TLogFS now selects
-the latest nonempty revision before fetching its contents. The comparison
-measures this read separately from the explicit table provider.
+The path-based read opened one pressure file at 10, 100 and 1,000
+prior versions. The hook read one sample file and one decision file
+after reopen, then neither on a repeat tick.
 
 **2026-12-29 UTC · [Explicit latest-version reads](#explicit-latest-version-reads).**
 The provider opened one pressure file at all three history sizes for
@@ -897,10 +897,14 @@ revisions. A closed pending append above the allocator's committed
 maximum can supply the bytes directly. Other pending rows compete with
 the committed result in the same order as before.
 
-The [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
-now opens `/alerts/pressure.series` by path in a fresh transaction.
-The target is one pressure file at each history size. The hook also
-counts its sample file separately from the decision file on reopen.
+[CI at `c8f92875`](https://github.com/jmacd/watertown/actions/runs/52459866129/job/162285905891)
+confirmed that the [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
+opened one pressure file when reading `/alerts/pressure.series` by path
+in a fresh transaction at each history size. The late alarm at 500 won.
+On reopen, the hook opened one sample file and one decision file. The
+next tick opened neither. The [TLogFS cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+also checked a pending append with zero Delta scans, an integrity failure
+and a repeated version below empty and missing-size revisions.
 Byte series still concatenate their live contents, and all-versions SQL
 still sees the complete table history.
 
