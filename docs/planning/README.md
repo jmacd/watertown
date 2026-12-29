@@ -255,11 +255,15 @@ The [image and Debian builds](0110-semantic-instrumentation/README.md#watershop-
 
 ## Pre-commit hooks
 
-[0111](0111-pre-commit-hooks/README.md) adds opt-in hooks to local Steward writes on the development branch. Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. [060](../../testsuite/tests/060-pre-commit-monitor.sh) compares monitor decisions and evidence before and after commit over OTLP and SQL-derived data.
+[0111](0111-pre-commit-hooks/README.md) added opt-in hooks to local Steward writes in [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255). Testsuite cases [058](../../testsuite/tests/058-pre-commit-freshness.sh) and [059](../../testsuite/tests/059-pre-commit-rollback.sh) cover freshness transitions on idle ticks and rollback across restarts. [060](../../testsuite/tests/060-pre-commit-monitor.sh) compares monitor decisions and evidence before and after commit over OTLP and SQL-derived data.
 
 The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#transition-experiment) distinguishes [a failed check alongside a recovery](../../testsuite/tests/061-monitor-transitions.sh) from [a ledger error that aborts the write](../../testsuite/tests/062-monitor-ledger-error.sh). [063](../../testsuite/tests/063-monitor-email.sh) exercises grouped email, restart and lost replies with a [simulated mailbox](0108-five-minute-water-monitoring/README.md#simulated-email-delivery). Production integration remains open.
 
 [065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook. With three days of readings and 24 committed transitions, reading the ledger took 1.78 seconds of a 2.64-second hook in the debug image. The plain write also slowed down.
+
+The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-reading) confirmed that a pending reading superseded a saved answer and committed with its decision. A repeat tick left all six series unchanged.
+
+**[Disk-backed decisions](0111-pre-commit-hooks/README.md#committed-answers-across-a-rejected-write) · 2026-12-29 UTC.** After commit the hook read one new pressure decision file. After a second hook rejected the pending alarm, all six original answers remained usable without replay.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|
@@ -267,7 +271,9 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 ## Ordered appends and latest-row reads
 
-**[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero warm rows and with a 24-row replay. The next comparison separates producer order from event time across six independently updated series.
+**[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Saved answers needed one new pressure file at 10, 100 and 1,000 prior versions. Grouped discovery opened the same 8, 10 and 12 series files as full replay. A late decision changed the alarm while an earlier append still had the greatest timestamp.
+
+**[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero ledger files opened on reuse and 24 on replay.
 
 **2026-12-28 UTC · [0112: End-to-end incremental query planning](0112-ordered-appends/README.md#end-to-end-incremental-query-planning).** The agreed direction connects Parquet statistics, TLogFS version metadata and Delta Lake pruning with Steward's existing manifest lookups. Ordered appends and latest-row reads are the first use case. Start by recovering unchanged alert state without enumerating ledger history or reading ledger payloads.
 

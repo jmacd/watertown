@@ -483,26 +483,12 @@ mod tests {
 
     #[tokio::test]
     async fn matching_export_skips_delta_reads_and_receipt_loss_recovers() -> anyhow::Result<()> {
-        use deltalake::DeltaTableBuilder;
-        use query_foundation::metrics::ObjectStoreMetrics;
-        use query_foundation::testkit::InstrumentedObjectStore;
-        use std::sync::Arc;
         use sync_store::TileLog;
 
         let tmp = tempfile::tempdir()?;
         let pond = tmp.path().join("pond");
         let mut ship = Ship::create_pond(&pond, "test-host").await?;
-        let metrics = Arc::new(ObjectStoreMetrics::default());
-        let table = ship.data_persistence().table();
-        let store = InstrumentedObjectStore::new(table.object_store(), metrics.clone())
-            .with_ordered_listing();
-        let url = url::Url::parse("memory:///")?;
-        let measured = DeltaTableBuilder::from_url(url.clone())?
-            .with_storage_backend(Arc::new(store), url)
-            .load()
-            .await?;
-        assert_eq!(measured.version(), table.version());
-        ship.data_persistence_mut().set_table(measured);
+        let metrics = ship.meter_data_reads().await?;
 
         let receipt = pond.join("cache/tlog-export");
         let log = TileLog::new(
