@@ -4,9 +4,13 @@
 
 **Next: verify the installed builds on Watershop.** The first producer
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
-Installing the image alone leaves capture off. [Runtime recording](#runtime-recording),
-[fluent scopes](#fluent-scopes), the [recorded `pond run` lifecycle](#following-a-pond-run)
-and [testsuite recordings](#testsuite-recordings) are development changes.
+Installing the image alone leaves capture off. [Testsuite recordings](#testsuite-recordings)
+and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
+now support investigations from closed recordings. On the development
+branch, service and suite recordings share [one level of diagnostic
+detail](#diagnostic-coverage), including `apply` validation, `exec` output
+decisions, logfile byte ranges and `pond cat` from input lookup to result
+counts. Comparison against new CI captures is pending.
 
 ## Progress and next steps
 
@@ -638,6 +642,99 @@ events joined to their statement definitions. In 001, `pond init` recorded
 24 events and the first `pond list /` recorded 449. Of those 449 events,
 152 reported DataFusion metrics and 48 started operator partitions.
 Event volume alone does not establish unnecessary work.
+
+### Diagnostic coverage
+
+**2026-12-28 UTC, development branch.** The [follow-up run](https://github.com/jmacd/watertown/actions/runs/52240705377)
+and [main-branch recording](#which-command-did-the-work) agree on which
+command ingested the file in tests 030-032. The fixtures still need
+independent assertions about persisted data.
+
+**One recording policy, 2026-12-28 UTC.** [Automatic and grouped capture](https://github.com/jmacd/watertown/commit/ea8523c546a5eda9a3434b1c59fd7187cda1ea05)
+now retain the same evidence. This supersedes the restricted service
+profile of December 22. Both include command arguments, provider and scan
+details, paths and error references. The recorder masks known credential
+options, URL user information and common credential parameters. Keep
+free-form input private. Service opt-in, directory permissions and
+admission limits are unchanged. Deployment remains a separate decision.
+
+Use the next [suite recordings](../../../testsuite/README.md#inspect-sprintr-recordings)
+to check the following questions.
+
+- **What did the command return?** [Root completion](https://github.com/jmacd/watertown/commit/ebb4fa070ba0256475d1f802590fafb63831a72f)
+  records `span.outcome`. Compare `ok` and `err` with the manifest's
+  `success` and `error`, including help, version, usage and dispatch
+  failures. Follow `span.outcome.error` to `watertown.command.usage_error`
+  for a rejected invocation.
+- **Which validator rejected the document?** [Fixture 043](https://github.com/jmacd/watertown/issues/260)
+  originally failed on the outer `mknod` spec. The [revised fixture](https://github.com/jmacd/watertown/commit/c14fc6f2dbcc41730580de623cfcc7cadc1890e4)
+  supplies a valid spec with empty SQL patterns. In the mixed batch, look
+  for `preflight` / `validated` on `good.yaml[0]` and `factory_config` /
+  `rejected` on `bad.yaml[0]`. [Apply records](https://github.com/jmacd/watertown/commit/07885a1da059ef8fbd570f8d59f23e0643dd80f5)
+  keep the original file and document index through sorting. Check the
+  transaction outcome separately from each resource's local result.
+- **Did `pond cat` resolve the same node twice?** In [fixture 100](../../../testsuite/tests/100-synthetic-timeseries-basic.sh),
+  compare [input inspection and provider resolution](https://github.com/jmacd/watertown/commit/2956c82e63368e36427035d9c1e719f1275c58e4)
+  before `plan SQL`. A [latest-record lookup](https://github.com/jmacd/watertown/commit/ec299654e25225bb53ad89b7ed47d2eb98974444)
+  selects a revision before fetching its payload. Both phases share
+  `watertown.requested_by`. Compare distinct requests by `watertown.file.id`,
+  `watertown.oplog.lookup`, `watertown.oplog.transaction_id` and
+  `watertown.oplog.snapshot`, then compare the selected version and timestamp.
+  [Whether the second lookup can safely be reused](https://github.com/jmacd/watertown/issues/253)
+  remains open.
+- **How many rows reached the formatter?** The [result event](https://github.com/jmacd/watertown/commit/8963eb51c6171dac23978a5e919a6fcac78237de)
+  counts only the final stream, once per query. In [fixture 020](../../../testsuite/tests/020-cat-with-sql.sh),
+  expect `watertown.cat.outcome = complete` and `watertown.cat.rows` of
+  2, 1 and 5 for the filter, averages and conversion. A failed stream
+  reports the prefix consumed. A header-only CSV can have zero batches.
+  The [revised CSV fixtures](https://github.com/jmacd/watertown/commit/367178ed9715514823eb71c08b452336aa260b23)
+  check the actual values independently of the recording.
+- **Why did the factory fail?** [Structured causes](https://github.com/jmacd/watertown/commit/7ed046f5ede83063f6991bfdf0ff5a30981943f3)
+  distinguish a missing or unusable timestamp (056), a changed prefix
+  (634) and an empty required export (049). Follow `watertown.run.outcome.error`
+  through `exception.cause`. Check the field and absolute byte offset
+  against the fixture and confirm that the optional export still succeeds.
+  In 213, [Sitegen validation](https://github.com/jmacd/watertown/commit/01e1765aa24e84ff7312599ae3459b1f7fa046fb)
+  records `watertown.sitegen.check` with the source and target at the
+  rejection site, even when the returned error loses that detail.
+- **Did the child write before it failed?** [Fixture 741](https://github.com/jmacd/watertown/issues/254)
+  passed with child exit 2 when the intended exit was 1. The [revised
+  fixtures](https://github.com/jmacd/watertown/commit/93a39be8eb3ef76a1e2296017f13cf9c0ebbdbd2)
+  reserve exit 42 for a verified write inside staging. Compare
+  `watertown.exec.exit_code` with `watertown.exec.decision`: expect
+  `discard_on_exit` in 741, `stage_changes` then `unchanged` in 740.
+  [Exec observations](https://github.com/jmacd/watertown/commit/145504c950f5bedf510739b6f41becc54ded1c8a)
+  distinguish the child's staging directory from [writes handed to the
+  transaction](../0104-exec-factory/README.md). In 744, check that
+  `watertown.exec.bytes_written` counts only the appended suffix.
+- **Where did ingestion resume?** [Logfile decisions](https://github.com/jmacd/watertown/commit/f9274d4ffe00814d53579c2a4357a2a0bc431012)
+  record `[start_offset, end_offset)` and the bytes deferred at a partial
+  line. In 056, compare the first staged end with the next append's start.
+  In 633, follow `rotation_tail` from the [tracked prefix](../0085-logfile-prefix/README.md)
+  to the matched archive. `watertown.ingest.versions_staged` counts closed
+  writers. Steward reports whether the transaction committed.
+- **Which level did the work?** [Per-level decisions](https://github.com/jmacd/watertown/commit/11672c46713aa182fd8e75dcd9d032c621381cfd)
+  identify the input, resolution and reason. In 732, compare the first
+  and repeated hourly reads at 60, 600 and 3,600 seconds. Follow each
+  `watertown.rollup.decision` to its operation and check which level
+  recomputed the hot window. Reuse at 60 seconds alone cannot settle that
+  question.
+- **Why did Sitegen rewrite a partition?** [Export decisions](https://github.com/jmacd/watertown/commit/a703cd220b36d18e291b036864606f49f2032aae)
+  distinguish a matching digest, an unchanged output, reconciliation and
+  a complete rewrite. Compare `watertown.export.changed_since` with
+  `watertown.export.rewrite_from`: a change in July can require scanning
+  from July 1 while retaining June.
+- **Did materialization read the source?** [Checkpoint decisions](https://github.com/jmacd/watertown/commit/7846e2e0ce46b612428bf8cd5c07034be361005b)
+  distinguish an exact match from verifying history, scanning a tail or
+  appending. A `progress_only` result means the scan produced no new rows.
+- **Why did maintenance select this series?** [Pack decisions](https://github.com/jmacd/watertown/commit/8cf4e987b044d2d2bbb7b3271e27f5932fb490c9)
+  compare live versions, physical objects and the proposed layout. Compare
+  the selection with the published pack and a repeat run. Checkpoint and
+  vacuum decisions are per Delta table.
+- **What crossed the replication boundary?** [Push and pull records](https://github.com/jmacd/watertown/commit/a05b44e4a613f7fd7fb9cbbae2fc12674d04129e)
+  compare local acknowledgements, remote tips and graft pins. Distinguish
+  an object already present from one newly created. A blob stream opening
+  establishes neither the bytes consumed nor the physical network cost.
 
 ### Which command did the work?
 

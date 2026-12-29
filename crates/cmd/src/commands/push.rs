@@ -44,7 +44,11 @@ pub async fn push_command(ship_context: &ShipContext, name: Option<String>) -> R
     // more pushes failed" makes a routine throttle look like an outage.
     let mut failures: Vec<String> = Vec::new();
     for name in targets {
-        if let Err(e) = push_one(&mut ship, &name).await {
+        if let Err(e) = utilities::pond_trace_await!(
+            Box::pin(push_one(&mut ship, &name)),
+            "push to {}",
+            utilities::recording::remote_name = name.as_str()
+        ) {
             log::error!("[ERR] push {}: {}", name, e);
             failures.push(format!("{}: {}", name, e));
         }

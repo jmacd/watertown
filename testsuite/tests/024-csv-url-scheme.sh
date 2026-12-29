@@ -3,7 +3,8 @@
 # DESCRIPTION: The provider layer supports csv:// URLs - test if that works for querying
 # HYPOTHESIS: Using csv:// prefix instead of file:// should enable CSV querying
 #
-set -e
+set -euo pipefail
+source check.sh
 
 echo "=== Experiment: CSV URL Scheme ==="
 echo ""
@@ -27,16 +28,26 @@ pond describe /data/readings.csv
 echo ""
 echo "=== Try querying with csv:// URL scheme ==="
 # This should use CsvProvider instead of ParquetFormat
-pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" 2>&1 || echo "csv:// scheme failed"
+pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" > /tmp/024-csv
+cat /tmp/024-csv
+check_contains /tmp/024-csv "two matching rows" "Summary: 2 total rows"
+check 'grep -Eq "\| 25(\.0)? +\| 44 +\|" /tmp/024-csv' "CSV retains the threshold row"
+check 'grep -Eq "\| 30(\.0)? +\| 46 +\|" /tmp/024-csv' "CSV retains the warmer row"
 
 echo ""
 echo "=== Try querying with file:// URL scheme ==="
-# This currently fails because it assumes Parquet
-pond cat file:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" 2>&1 || echo "file:// scheme failed (expected)"
+if pond cat file:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" > /tmp/024-file 2>&1; then
+    echo "Expected table display to reject raw file bytes" >&2
+    exit 1
+fi
+check_contains /tmp/024-file "raw file is not a table" "Table display mode only supports"
 
 echo ""
 echo "=== Check if we can use table:// scheme ==="
-pond cat table:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" 2>&1 || echo "table:// scheme failed"
+if pond cat table:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" > /tmp/024-table 2>&1; then
+    echo "Expected the Parquet cast to reject CSV bytes" >&2
+    exit 1
+fi
+check_contains /tmp/024-table "table cast requires Parquet" "not a valid Parquet file"
 
-echo ""
-echo "=== Experiment Complete ==="
+check_finish

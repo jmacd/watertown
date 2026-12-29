@@ -31,7 +31,7 @@ impl<'a> TemporaryTable<'a> {
             let _provider = role.enter();
             utilities::pond_trace_event!(
                 "registered table {}",
-                utilities::recording::table_alias = utilities::recording::detail(name)
+                utilities::recording::table_alias = name
             );
         }
         Ok(Self {

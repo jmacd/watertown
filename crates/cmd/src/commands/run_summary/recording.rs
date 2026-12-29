@@ -11,7 +11,7 @@ attributes! {
     /// Operation within the run
     pub(super) step: str = "watertown.run.step";
     /// Result of the command, independent of recording success
-    pub(crate) outcome: result = "watertown.run.outcome";
+    outcome: result = "watertown.run.outcome";
     /// Registered factory implementation
     pub(crate) factory: str = "watertown.run.factory";
     /// Stage of a pond-backed run

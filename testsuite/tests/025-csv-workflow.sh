@@ -5,7 +5,8 @@
 #   2. CSV should be copied as --format=data (default)
 #   3. CSV should be queried using csv:// URL scheme
 #
-set -e
+set -euo pipefail
+source check.sh
 
 echo "=== Experiment: CSV Workflow ==="
 echo ""
@@ -47,11 +48,21 @@ echo "✓ CSV copied as raw data"
 echo ""
 echo "=== Test 3: Query CSV with csv:// scheme ==="
 echo "--- All rows (with SELECT *) ---"
-pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source"
+pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source" > /tmp/025-all
+cat /tmp/025-all
+check_contains /tmp/025-all "all three rows returned" "Summary: 3 total rows"
 
 echo ""
 echo "--- With SQL filter (temp >= 25) ---"
-pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25"
+pond cat csv:///data/readings.csv --format=table --query "SELECT * FROM source WHERE temperature >= 25" > /tmp/025-filter
+cat /tmp/025-filter
+check_contains /tmp/025-filter "two rows after filtering" "Summary: 2 total rows"
 
-echo ""
-echo "=== Experiment Complete ==="
+temperatures() {
+    awk -F'|' '/^\| *2024-/ {print $3 + 0}' "$1" | sort -n | paste -sd, -
+}
+all=$(temperatures /tmp/025-all)
+filtered=$(temperatures /tmp/025-filter)
+check '[[ "$all" == "20,25,30" ]]' "unfiltered temperatures"
+check '[[ "$filtered" == "25,30" ]]' "filter includes 25 and excludes 20"
+check_finish

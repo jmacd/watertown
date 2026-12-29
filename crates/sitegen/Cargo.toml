@@ -22,6 +22,7 @@ documentation = ["dep:schemars"]
 schemars = { workspace = true, optional = true }
 provider.workspace = true
 tinyfs.workspace = true
+utilities.workspace = true
 serde.workspace = true
 serde_arrow.workspace = true
 serde_json.workspace = true

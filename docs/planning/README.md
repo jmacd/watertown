@@ -203,7 +203,17 @@ November's work made it cheaper to find series that needed packing. December's m
 
 ## Semantic instrumentation
 
-**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-23 UTC.** The [Watertown producer](https://github.com/jmacd/watertown/pull/245) shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245). Next, verify the installed builds and compare two supervised reads on `water-staging`. [Fluent scopes](0110-semantic-instrumentation/README.md#fluent-scopes) are in development separately.
+**[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-28 UTC.** The [Watertown producer](https://github.com/jmacd/watertown/pull/245) shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245). Next, verify the installed builds and compare two supervised reads on `water-staging`.
+
+[Diagnostic coverage](0110-semantic-instrumentation/README.md#diagnostic-coverage) · Steward records showed that creating a factory ingested the file before the first manual run. The development branch gives service and suite recordings the same detail. Logfile ingestion records selected byte ranges, deferred lines and rotation. Other observations explain command outcomes, factory failures, rollups, exports, materialization, maintenance and replication. Comparison against new suite captures is pending.
+
+For [`pond cat` lookups](https://github.com/jmacd/watertown/issues/253), the revision and payload scans now share a request reference. This lets a reader distinguish the two steps of one lookup from a second request for the same node in the same snapshot.
+
+At the other end of `pond cat`, the formatter records how many rows and batches it consumed and whether it finished. The [CSV fixtures](https://github.com/jmacd/watertown/issues/264) check the returned values independently.
+
+The [`exec` failure fixture](https://github.com/jmacd/watertown/issues/254) now requires a verified write before the child deliberately exits. Recordings distinguish the sandbox result, the factory's output decision and the enclosing transaction's outcome.
+
+The [`apply` validation fixture](https://github.com/jmacd/watertown/issues/260) now reaches the SQL factory validator. Each document keeps its source and index so a reader can tell which check rejected a batch before the write transaction began.
 
 Selfmon's counters exposed repeated work. The Sprintr proposal asks whether a recording can also explain which operations requested that work. It puts the cost to Watertown and the OpenTelemetry Arrow dataflow engine first, the legibility of the instrumentation second, and human and agent diagnostics third. The proposed [entity handles](0110-semantic-instrumentation/semantic-instrumentation-plan.md#who-owns-an-entity) have typed, infallible constructors, explicit [identity scopes](0110-semantic-instrumentation/semantic-instrumentation-plan.md#which-bank-issued-the-account-number), first-use definitions and explicit sharing.
 

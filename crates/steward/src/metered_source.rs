@@ -33,6 +33,27 @@ use crate::storage_meter::MeterGuard;
 use sync_store::PublicationState;
 use sync_store::content::{ObjectHash, PackDescriptor, PublicationRecord};
 
+fn record_read(hash: ObjectHash, kind: &str, bytes: Option<&[u8]>) {
+    utilities::sprintr::attributes! {
+        /// Content address requested through the metered source
+        address: str = "watertown.pull.object";
+        /// Kind of immutable data requested
+        object_kind: str = "watertown.pull.kind";
+        /// Bytes returned to the caller, independent of physical storage traffic
+        bytes_returned: u64 = "watertown.pull.bytes_returned";
+    }
+    if let Some(bytes) = bytes {
+        utilities::pond_trace_event!(
+            "read {} {}: {} bytes",
+            object_kind = kind,
+            address = hash.to_hex(),
+            bytes_returned = bytes.len() as u64
+        );
+    } else {
+        utilities::pond_trace_event!("opened {} {}", object_kind = kind, address = hash.to_hex());
+    }
+}
+
 /// Wraps a source so every request it makes to a remote store is charged.
 pub struct MeteredSource {
     inner: Arc<dyn ContentSource>,
@@ -102,21 +123,30 @@ impl ContentSource for MeteredSource {
         &self,
         hash: ObjectHash,
     ) -> Result<Option<PublicationRecord>, StewardError> {
-        let outcome = self.inner.get_publication_record(hash).await;
-        self.charged(outcome)
+        let record = self.charged(self.inner.get_publication_record(hash).await)?;
+        if record.is_some() {
+            record_read(hash, "publication", None);
+        }
+        Ok(record)
     }
 
     async fn get_publication_pack(
         &self,
         descriptor: PackDescriptor,
     ) -> Result<Option<Vec<u8>>, StewardError> {
-        let outcome = self.inner.get_publication_pack(descriptor).await;
-        self.charged(outcome)
+        let bytes = self.charged(self.inner.get_publication_pack(descriptor).await)?;
+        if let Some(data) = &bytes {
+            record_read(descriptor.pack_hash, "pack_index", Some(data));
+        }
+        Ok(bytes)
     }
 
     async fn get_object(&self, hash: ObjectHash) -> Result<Option<Vec<u8>>, StewardError> {
-        let outcome = self.inner.get_object(hash).await;
-        self.charged(outcome)
+        let bytes = self.charged(self.inner.get_object(hash).await)?;
+        if let Some(data) = &bytes {
+            record_read(hash, "object", Some(data));
+        }
+        Ok(bytes)
     }
 
     async fn object_size(&self, hash: ObjectHash) -> Result<Option<u64>, StewardError> {
@@ -128,8 +158,13 @@ impl ContentSource for MeteredSource {
         &self,
         hashes: &[ObjectHash],
     ) -> Result<HashMap<ObjectHash, Vec<u8>>, StewardError> {
-        let outcome = self.inner.get_objects(hashes).await;
-        self.charged(outcome)
+        let objects = self.charged(self.inner.get_objects(hashes).await)?;
+        if utilities::recording::active() {
+            for (&hash, data) in &objects {
+                record_read(hash, "object", Some(data));
+            }
+        }
+        Ok(objects)
     }
 
     async fn has_blob(&self, hash: ObjectHash) -> Result<bool, StewardError> {
@@ -143,8 +178,11 @@ impl ContentSource for MeteredSource {
     }
 
     async fn get_blob_reader(&self, hash: ObjectHash) -> Result<Option<BlobReader>, StewardError> {
-        let outcome = self.inner.get_blob_reader(hash).await;
-        self.charged(outcome)
+        let reader = self.charged(self.inner.get_blob_reader(hash).await)?;
+        if reader.is_some() {
+            record_read(hash, "blob_stream", None);
+        }
+        Ok(reader)
     }
 
     async fn get_series_pack(
@@ -176,7 +214,10 @@ impl ContentSource for MeteredSource {
         series_hash: ObjectHash,
         pack_hash: ObjectHash,
     ) -> Result<Option<Vec<u8>>, StewardError> {
-        let outcome = self.inner.get_pack_index(series_hash, pack_hash).await;
-        self.charged(outcome)
+        let bytes = self.charged(self.inner.get_pack_index(series_hash, pack_hash).await)?;
+        if let Some(data) = &bytes {
+            record_read(pack_hash, "pack_index", Some(data));
+        }
+        Ok(bytes)
     }
 }

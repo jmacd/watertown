@@ -45,7 +45,17 @@ fn main() -> Result<()> {
     {
         return recording::spool::record_each(std::path::Path::new(&root), original_args);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if let Some(dir) = destination {
+                _ = recording::record(std::path::Path::new(&dir), log_capture, || {
+                    recording::cli_result(&error)
+                });
+            }
+            error.exit()
+        }
+    };
     log::debug!("CLI parsed successfully");
 
     if let Some(dir) = destination {
@@ -54,7 +64,7 @@ fn main() -> Result<()> {
         });
     }
     #[cfg(unix)]
-    if let Some(capture) = recording::spool::prepare(&cli) {
+    if let Some(capture) = recording::spool::prepare(&cli, &original_args) {
         return capture.run(|| dispatch(cli, original_args));
     }
     dispatch(cli, original_args)
@@ -337,7 +347,8 @@ async fn dispatch(cli: Cli, original_args: Vec<String>) -> Result<()> {
                 query.as_deref(),
                 explain,
             ),
-            attributes = [utilities::recording::command_args.bind(&original_args)],
+            attributes = [utilities::recording::command_args
+                .bind(&utilities::recording::recorded_args(&original_args))],
             "pond cat"
         ),
 

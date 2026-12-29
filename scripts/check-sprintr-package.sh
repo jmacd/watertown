@@ -21,6 +21,7 @@ set -- "$spool"/*
 test "$#" = 1
 grep -q '"complete":true' "$1/manifest.json"
 grep -q '"command":"maintain"' "$1/manifest.json"
+grep -q '"argv":\["[^"]*pond","maintain","--dry-run"\]' "$1/manifest.json"
 grep -q '"command_outcome":"success"' "$1/manifest.json"
 for table in logs log_attrs resource_attrs scope_attrs; do
     test -n "$(find "$1/capture/$table" -name '*.parquet' -size +0c -print -quit)"

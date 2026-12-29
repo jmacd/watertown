@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Closed recordings in a restricted service spool or a caller-owned run directory.
+//! Closed recordings in a private service spool or a caller-owned run directory.
 
 use crate::common::{TargetContext, classify_target};
 use anyhow::{Context as _, Result, ensure};
@@ -24,14 +24,9 @@ const MAX_BYTES: u64 = 1 << 30;
 pub(crate) struct Capture {
     instance: String,
     command: String,
-    profile: Profile,
+    argv: Vec<String>,
     staging: TempDir,
     destination: PathBuf,
-}
-
-enum Profile {
-    Service,
-    Detailed { argv: Vec<String> },
 }
 
 /// One directory per invocation, even for concurrent calls and expected failures.
@@ -62,7 +57,7 @@ pub(crate) fn record_each(root: &Path, args: Vec<String>) -> Result<()> {
                 _ => "usage",
             };
             if let Some(capture) = per_command(root, command.to_owned(), &args) {
-                capture.record(|| (), |_| error.exit_code() == 0);
+                _ = capture.run(|| super::cli_result(&error));
             }
             error.exit()
         }
@@ -82,9 +77,7 @@ fn per_command(root: &Path, command: String, args: &[String]) -> Option<Capture>
                 .to_string_lossy()
                 .into_owned(),
             command,
-            profile: Profile::Detailed {
-                argv: args.to_vec(),
-            },
+            argv: utilities::recording::recorded_args(args),
             staging: super::stage(&destination)?,
             destination,
         })
@@ -112,9 +105,9 @@ fn private_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare(cli: &Cli) -> Option<Capture> {
+pub(crate) fn prepare(cli: &Cli, args: &[String]) -> Option<Capture> {
     let instance = env::var_os("POND_INSTANCE")?;
-    match reserve(Path::new(ROOT), &instance, cli) {
+    match reserve(Path::new(ROOT), &instance, cli, args) {
         Ok(capture) => capture,
         Err(error) => {
             log::warn!("automatic Sprintr capture paused under {ROOT}: {error:#}");
@@ -123,7 +116,12 @@ pub(crate) fn prepare(cli: &Cli) -> Option<Capture> {
     }
 }
 
-fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<Capture>> {
+fn reserve(
+    root: &Path,
+    instance: &std::ffi::OsStr,
+    cli: &Cli,
+    args: &[String],
+) -> Result<Option<Capture>> {
     let command = match &cli.command {
         Commands::Maintain { .. } => "maintain",
         Commands::Run { path, .. } if matches!(classify_target(path)?, TargetContext::Pond(_)) => {
@@ -174,7 +172,7 @@ fn reserve(root: &Path, instance: &std::ffi::OsStr, cli: &Cli) -> Result<Option<
     Ok(Some(Capture {
         instance: instance.to_owned(),
         command: command.to_owned(),
-        profile: Profile::Service,
+        argv: utilities::recording::recorded_args(args),
         staging,
         destination,
     }))
@@ -204,28 +202,18 @@ impl Capture {
         fs::create_dir(&directory)?;
         sprintr_prototype::set_stack_limit(0)?;
         super::set_join_set_tracer(&super::DataFusionTasks)?;
-        if matches!(self.profile, Profile::Service) {
-            utilities::recording::restrict_details();
-            crate::commands::run_summary::recording::outcome.restrict_to_status();
-        }
         super::start_threaded(&directory)
     }
 
     pub(crate) fn run(self, work: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.record(work, Result::is_ok)
-    }
-
-    fn record<T>(self, work: impl FnOnce() -> T, succeeded: impl FnOnce(&T) -> bool) -> T {
         let started = chrono::Utc::now();
         let timer = Instant::now();
         let (command, finish) = super::execute(self.start(), None, || {
-            if matches!(self.profile, Profile::Detailed { .. }) {
-                utilities::pond_trace_event!("pond {:s}", self.command);
-            }
+            utilities::pond_trace_event!("pond {:s}", self.command);
             work()
         });
         let elapsed = timer.elapsed();
-        let ok = succeeded(&command);
+        let ok = command.is_ok();
         let status = finish.and_then(|()| self.write_manifest(started, elapsed, ok));
         super::publish(self.staging, &self.destination, status, ok);
         command
@@ -262,13 +250,14 @@ impl Capture {
             Ok(())
         })?;
         ensure!(events > 0, "empty automatic recording");
-        let mut manifest = serde_json::json!({
+        let manifest = serde_json::json!({
             "format": "watertown.sprintr.v1",
             "complete": true,
             "instance": self.instance,
             "execution_guid": format!("{:032x}", utilities::recording::execution_guid()),
             "pond_version": env!("WATERTOWN_VERSION"),
             "command": self.command,
+            "argv": self.argv,
             "factory": crate::commands::run_summary::factory_name(),
             "command_outcome": if ok { "success" } else { "error" },
             "started_at": started.to_rfc3339(),
@@ -279,9 +268,6 @@ impl Capture {
             "events": events,
             "files": files,
         });
-        if let Profile::Detailed { argv } = &self.profile {
-            manifest["argv"] = serde_json::to_value(argv)?;
-        }
         let temp = root.join(".manifest.tmp");
         serde_json::to_writer(fs::File::create_new(&temp)?, &manifest)?;
         fs::rename(temp, root.join("manifest.json"))?;
@@ -296,8 +282,12 @@ mod tests {
     use std::ffi::OsStr;
 
     fn request(root: &Path, args: &[&str]) -> Result<Option<Capture>> {
-        let cli = Cli::try_parse_from(std::iter::once("pond").chain(args.iter().copied()))?;
-        reserve(root, OsStr::new("water-staging"), &cli)
+        let args: Vec<_> = std::iter::once("pond")
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        let cli = Cli::try_parse_from(&args)?;
+        reserve(root, OsStr::new("water-staging"), &cli, &args)
     }
 
     #[test]
@@ -317,7 +307,47 @@ mod tests {
         assert!(capture(&["run", "/etc/ingest"])?.is_some());
         assert!(capture(&["maintain", "--dry-run"])?.is_some());
         let cli = Cli::try_parse_from(["pond", "maintain"])?;
-        assert!(reserve(root.path(), OsStr::new(".."), &cli).is_err());
+        assert!(reserve(root.path(), OsStr::new(".."), &cli, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_spools_keep_command_detail_without_credential_values() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("water-staging");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let args = [
+            "pond",
+            "run",
+            "/etc/ingest",
+            "--",
+            "--access-key-id",
+            "private-id",
+            "--secret-access-key=private value",
+            "--endpoint",
+            "https://user:pass@example.org/data?sig=private&format=csv",
+        ]
+        .map(str::to_owned);
+        let cli = Cli::try_parse_from(&args)?;
+        let service = reserve(root.path(), OsStr::new("water-staging"), &cli, &args)?.unwrap();
+        let grouped = per_command(&dir, "run".into(), &args).unwrap();
+        assert_eq!(service.argv, grouped.argv);
+        assert_eq!(
+            service.argv,
+            [
+                "pond",
+                "run",
+                "/etc/ingest",
+                "--",
+                "--access-key-id",
+                "<redacted>",
+                "--secret-access-key=<redacted>",
+                "--endpoint",
+                "https://<redacted>@example.org/data?sig=<redacted>&format=csv",
+            ]
+        );
+        assert_eq!(args[5], "private-id");
         Ok(())
     }
 

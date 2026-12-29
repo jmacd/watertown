@@ -2718,11 +2718,11 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sprintr-prototype",
  "tempfile",
  "thiserror 2.0.21",
  "tinyfs",
  "tokio",
+ "utilities",
  "yaml_serde",
 ]
 
@@ -7519,6 +7519,7 @@ dependencies = [
  "tl",
  "tokio",
  "url",
+ "utilities",
  "uuid",
  "yaml_serde",
 ]
@@ -8562,6 +8563,7 @@ dependencies = [
  "futures",
  "log",
  "parquet",
+ "regex",
  "serde_json",
  "sprintr-prototype",
  "tempfile",

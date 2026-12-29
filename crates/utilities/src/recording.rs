@@ -5,8 +5,14 @@
 sprintr_prototype::attributes! {
     /// Resolution of the output time bucket, in seconds
     pub resolution: u64 = "watertown.rollup.resolution_seconds";
-    /// Plan selected from the current source map and the persisted manifest
+    /// Input to this level: original sources or the next-finer level
+    pub rollup_input: str = "watertown.rollup.input";
+    /// Resolution folded into this level, absent for direct source aggregation
+    pub finer_resolution: u64 = "watertown.rollup.finer_resolution_seconds";
+    /// Plan selected for this resolution
     pub decision: str = "watertown.rollup.decision";
+    /// Observation that determined this level's plan
+    pub decision_reason: str = "watertown.rollup.reason";
     /// Number of entries in the current source map
     pub current_sources: u64 = "watertown.rollup.current_sources";
     /// Number of entries in the previous source map
@@ -15,9 +21,11 @@ sprintr_prototype::attributes! {
     pub file: str = "watertown.file.id";
     /// Path of the resolved file
     pub file_path: str = "watertown.file.path";
+    /// Local attachment name, independent of the remote URL and credentials
+    pub remote_name: str = "watertown.replication.remote";
     /// TinyFS entry type of the resolved node
     pub file_type: str = "watertown.file.entry_type";
-    /// Original command-line argument vector, including the executable
+    /// Command-line argument vector, including the executable, with credentials masked
     pub command_args: [String] = "process.command_args";
     /// Oplog version requested by a committed lookup
     pub file_version: u64 = "watertown.file.version";
@@ -139,21 +147,57 @@ pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<
     }
 }
 
-static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const CREDENTIAL_KEY: &str = concat!(
+    r"(?:access[-_]key(?:[-_]id)?|secret[-_](?:access[-_])?key|",
+    r"client[-_]secret|account[-_]key|api[-_]key|password|(?:access[-_]|sas[-_]|session[-_])?token|",
+    r"sig|x-amz-(?:signature|credential|security-token))",
+);
 
-/// Select the unattended profile before starting the process recorder.
-pub fn restrict_details() {
-    RESTRICTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn restricted() -> bool {
-    RESTRICTED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Paths, expressions and error messages may contain user input.
+/// Also used for rejected invocations, before Clap has produced a typed command.
 #[must_use]
-pub fn detail(text: &str) -> &str {
-    if restricted() { "[omitted]" } else { text }
+pub fn recorded_args(args: &[String]) -> Vec<String> {
+    static OPTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("(?i)^--{CREDENTIAL_KEY}$")).expect("credential options")
+    });
+    let mut mask_next = false;
+    args.iter()
+        .map(|arg| {
+            let mask_value = mask_next;
+            let key = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+            let credential = OPTION.is_match(key);
+            mask_next = credential && key == arg;
+            if mask_value {
+                "<redacted>".into()
+            } else if credential && !mask_next {
+                format!("{key}=<redacted>")
+            } else {
+                redact_credentials(arg).into_owned()
+            }
+        })
+        .collect()
+}
+
+/// Mask credentials in URLs and diagnostic text without discarding the resource or query.
+#[must_use]
+pub fn redact_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::sync::LazyLock;
+    static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r#"(?ix)
+            (://)[^/?\#\s]*@ |
+            (\b{CREDENTIAL_KEY}\s*=\s*)(?:"[^"]*"|'[^']*'|[^&\s\#]+) |
+            (\bauthorization:\s*(?:basic|bearer)\s+)\S+"#
+        ))
+        .expect("credential fields")
+    });
+    CREDENTIAL.replace_all(text, |m: &regex::Captures<'_>| {
+        if m.get(1).is_some() {
+            "://<redacted>@".to_owned()
+        } else {
+            let key = m.get(2).or_else(|| m.get(3)).expect("credential key");
+            format!("{}<redacted>", key.as_str())
+        }
+    })
 }
 
 pub fn resolved_provider(
@@ -202,7 +246,7 @@ pub fn provider_inputs(
             return;
         };
         let _input = binding.enter();
-        sprintr_prototype::info!("combined input {}", file_path = detail(path));
+        sprintr_prototype::info!("combined input {}", file_path = path);
     }
 }
 
@@ -227,8 +271,7 @@ macro_rules! pond_file_trace_await {
             $future,
             attributes = [
                 $crate::recording::file.bind($node.id().to_string()),
-                $crate::recording::file_path
-                    .bind($crate::recording::detail(&$node.path.to_string_lossy())),
+                $crate::recording::file_path.bind($node.path.to_string_lossy().as_ref()),
                 $crate::recording::file_type.bind($node.entry_type().as_str()),
             ],
             $message
@@ -252,36 +295,44 @@ pub async fn oplog_lookup<T, E>(
     version: u64,
     query: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    if active() {
-        use sprintr_prototype::{Instrument, span};
-        let lookup = span!(
+    trace_work(query, &requested_by, || {
+        sprintr_prototype::span!(
             "oplog lookup: version {} of {}",
             file_version = version,
             file = id.to_string().as_str()
-        );
-        // The binding applies to the work, not to the start or end of its requester.
-        if let Some(role) = span_role(&lookup, &requested_by) {
-            return query.instrument(lookup.with_binding(role)).await;
+        )
+    })
+    .await
+}
+
+/// Choose the scope before awaiting. Separate await sites reserve multiple
+/// large temporaries in debug poll frames, even when recording is off.
+pub fn trace_work<F: Future>(
+    work: F,
+    role: &'static sprintr_prototype::Attribute<sprintr_prototype::EntityHandle>,
+    start: impl FnOnce() -> sprintr_prototype::Span,
+) -> impl Future<Output = F::Output> {
+    use futures::future::Either;
+    use sprintr_prototype::Instrument;
+
+    if active() {
+        let owner = start();
+        if let Some(binding) = span_role(&owner, role) {
+            return Either::Left(work.instrument(owner.with_binding(binding)));
         }
     }
-    query.await
+    Either::Right(work)
 }
 
 /// A missing operation link leaves the original future and its output intact.
 #[macro_export]
 macro_rules! pond_trace_await {
-    ($future:expr, $($message:tt)*) => {{
-        let work = $future;
-        if $crate::recording::active() {
-            let owner = $crate::sprintr::span!($($message)*);
-            match $crate::recording::span_role(&owner, &$crate::recording::operation) {
-                Some(role) => $crate::sprintr::Instrument::instrument(work, owner.with_binding(role)).await,
-                None => work.await,
-            }
-        } else {
-            work.await
-        }
-    }};
+    ($future:expr, $($message:tt)*) => {
+        $crate::recording::trace_work($future, &$crate::recording::operation, || {
+            $crate::sprintr::span!($($message)*)
+        })
+        .await
+    };
 }
 
 #[macro_export]

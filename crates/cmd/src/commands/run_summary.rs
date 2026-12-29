@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-pub(crate) mod recording;
+pub(super) mod recording;
 
 pub(super) use recording::observe;
 

@@ -136,6 +136,91 @@ fn row(id: FileID, version: i64) -> OplogEntry {
     OplogEntry::new_small_file(id, 1000 - version, version, vec![version as u8; 4096], 2)
 }
 
+#[test]
+fn recording_groups_revision_and_payload_by_lookup_in_one_snapshot() {
+    use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut logger = Logger::new(Vec::new());
+    logger.start().unwrap();
+    let (file, transaction, snapshot) = logger.with_default(|| {
+        runtime.block_on(async {
+            let (_dir, mut persistence, id) = fixture().await;
+            commit_rows(&mut persistence, vec![row(id, 3)]).await;
+            let tx = persistence.begin_test().await.unwrap();
+            let state = tx.state().unwrap();
+            let mut inner = state.inner.lock().await;
+            let _root = span!("read twice").enter();
+            for _ in 0..2 {
+                assert_eq!(inner.query_latest_record(id).await.unwrap().version, 3);
+            }
+            // A directory-only miss needs no payload. A pending file needs neither query.
+            assert!(
+                inner
+                    .query_latest_directory_record(id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            inner.records.push(row(id, 4));
+            assert_eq!(inner.query_latest_record(id).await.unwrap().version, 4);
+            (
+                id.to_string(),
+                inner.txn_id.to_string(),
+                inner.table.version().unwrap().to_string(),
+            )
+        })
+    });
+
+    let mut reader = Renderer::default();
+    let mut lookups = Vec::new();
+    let mut phases = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event.unwrap();
+        _ = reader.render(&event).unwrap();
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        let field = |key: &str| {
+            statement.refs.iter().find_map(|refs| {
+                refs.get(key)
+                    .map(|binding| event.args[binding.argument].clone())
+            })
+        };
+        if let Some(kind) = field("watertown.oplog.lookup") {
+            assert_eq!(
+                field("watertown.file.id"),
+                Some(Argument::String(file.clone()))
+            );
+            assert_eq!(
+                field("watertown.oplog.transaction_id"),
+                Some(Argument::String(transaction.clone()))
+            );
+            assert_eq!(
+                field("watertown.oplog.snapshot"),
+                Some(Argument::String(snapshot.clone()))
+            );
+            lookups.push(kind);
+        }
+        if let Some(step) = field("watertown.oplog.phase") {
+            let request = &event.context["watertown.requested_by"].entity;
+            phases.push((request.clone(), step, field("watertown.file.version")));
+        }
+    }
+    let text = |s: &str| Argument::String(s.to_owned());
+    assert_eq!(lookups, ["node", "node", "directory"].map(text));
+    assert_eq!(phases.len(), 5);
+    for pair in phases[..4].chunks_exact(2) {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert_eq!(pair[0].1, text("revision"));
+        assert_eq!(pair[1].1, text("payload"));
+        assert_eq!(pair[1].2, Some(Argument::Unsigned(3)));
+    }
+    assert_ne!(phases[0].0, phases[2].0);
+    assert_eq!(phases[4].1, text("revision"));
+}
+
 async fn append_metadata(
     table: &mut DeltaTable,
     info: HashMap<String, serde_json::Value>,

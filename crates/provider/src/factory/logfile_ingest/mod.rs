@@ -12,6 +12,7 @@
 //! - `MemoryPersistence` for fast testing
 //! - `OpLogPersistence` (tlogfs) for production
 
+use crate::registry::FactoryError;
 use crate::series_append::PondSeriesState;
 use crate::{ExecutionContext, ExecutionMode, FactoryContext, register_executable_factory};
 use clap::{Parser, Subcommand};
@@ -23,8 +24,75 @@ use std::path::PathBuf;
 use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
 use utilities::bao_outboard::IncrementalHashState;
+use utilities::sprintr::{attributes, reason};
 
 use tinyfs::unique_json;
+
+attributes! {
+    /// Host log being ingested
+    source_path: str = "watertown.ingest.source";
+    /// Destination series in the pond
+    destination: str = "watertown.ingest.destination";
+    /// File decision before writing or skipping a range
+    decision: str = "watertown.ingest.decision";
+    /// Size observed when the host files were enumerated
+    observed_size: u64 = "watertown.ingest.observed_bytes";
+    /// Bytes withheld from the end of an active log until the line is complete
+    deferred: u64 = "watertown.ingest.deferred_bytes";
+    /// Versions closed successfully in this transaction, before commit
+    staged: u64 = "watertown.ingest.versions_staged";
+    /// Host archive matched to the previous active log by its tracked prefix
+    archive: str = "watertown.ingest.archive";
+    /// Absolute byte offset of the rejected record in the host log
+    record_offset: u64 = "watertown.ingest.record_offset";
+    /// One-based line within the proposed append
+    record_line: u64 = "watertown.ingest.record_line";
+    /// First byte of the proposed append
+    start_offset: u64 = "watertown.ingest.start_offset";
+    /// Exclusive end of the proposed append
+    end_offset: u64 = "watertown.ingest.end_offset";
+    /// Configured event-time field
+    time_field: str = "watertown.ingest.timestamp_field";
+    /// Interpretation of the configured event-time field
+    time_unit: str = "watertown.ingest.timestamp_unit";
+    /// Prefix recorded by the previous ingest
+    expected_prefix: str = "watertown.ingest.expected_prefix";
+    /// Prefix observed before the append
+    actual_prefix: str = "watertown.ingest.actual_prefix";
+}
+
+fn record_selection(
+    source: &std::path::Path,
+    action: &str,
+    start: u64,
+    available: usize,
+    selected: usize,
+) {
+    utilities::pond_trace_event!(
+        "ingest {}: {} [{}, {}), {} bytes deferred",
+        source_path = source.to_string_lossy().as_ref(),
+        decision = match (available, selected) {
+            (0, _) => "empty",
+            (_, 0) => "defer_partial_line",
+            _ => action,
+        },
+        start_offset = start,
+        end_offset = start + selected as u64,
+        deferred = (available - selected) as u64
+    );
+}
+
+fn record_comparison(host: &HostFileState, prior: &PondFileState, action: &str) {
+    utilities::pond_trace_event!(
+        "ingest {}: {}, {} bytes at offset {}",
+        source_path = host.path.to_string_lossy().as_ref(),
+        decision = action,
+        observed_size = host.size,
+        start_offset = prior.cumulative_size;
+        utilities::recording::file = prior.node_id.to_string(),
+        utilities::recording::file_version = prior.version
+    );
+}
 
 /// Logfile ingest factory subcommands
 #[derive(Debug, Parser)]
@@ -536,7 +604,7 @@ fn plan_ingest_runs(
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<Vec<IngestRun>> {
+) -> Result<Vec<IngestRun>, FactoryError> {
     let Some(field) = config.timestamp_field.as_deref() else {
         debug!(
             "No timestamp_field configured for {}; storing {} bytes with null event-time bounds. \
@@ -564,34 +632,49 @@ fn plan_ingest_runs(
                  nothing was written to {pond_dest} and the ingest offset did not advance",
             source.display(),
             source_offset + offset as u64,
-        ))),
-        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => {
-            Err(tinyfs::Error::Other(format!(
-                "logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {line} of the new \
-                 bytes [{source_offset}, {end})); nothing was written to {pond_dest} and the \
+        ))
+        .into()),
+        Err(TemporalScanFailure::InvalidUtf8 { line, offset }) => Err(reason!(
+            "Other: logfile-ingest: invalid UTF-8 in {} at byte offset {} (line {} of the new \
+                 bytes [{}, {})); nothing was written to {} and the \
                  ingest offset did not advance",
-                source.display(),
-                source_offset + offset as u64,
-            )))
-        }
-        Err(TemporalScanFailure::UnusableRecord { line, offset }) => {
-            Err(tinyfs::Error::Other(format!(
-                "logfile-ingest: refusing to ingest {} into {pond_dest}: the JSON record at byte \
-                 offset {} (line {line} of the new bytes [{source_offset}, {end})) has a missing \
-                 or unusable '{field}' timestamp for timestamp_unit '{unit}'. Nothing was written \
+            source_path = source.to_string_lossy().as_ref(),
+            record_offset = source_offset + offset as u64,
+            record_line = line as u64,
+            start_offset = source_offset,
+            end_offset = end,
+            destination = pond_dest
+        )
+        .into()),
+        Err(TemporalScanFailure::UnusableRecord { line, offset }) => Err(reason!(
+            "Other: logfile-ingest: refusing to ingest {} into {}: the JSON record at byte \
+                 offset {} (line {} of the new bytes [{}, {})) has a missing \
+                 or unusable '{}' timestamp for timestamp_unit '{}'. Nothing was written \
                  and the ingest offset did not advance, so this file stays blocked: fix the \
                  producer, then repair that record in the source log",
-                source.display(),
-                source_offset + offset as u64,
-            )))
-        }
-        Err(TemporalScanFailure::NoBounds) => Err(tinyfs::Error::Other(format!(
-            "logfile-ingest: refusing to ingest {} into {pond_dest}: no record in bytes \
-             [{source_offset}, {end}) has an in-range '{field}' timestamp for timestamp_unit \
-             '{unit}'. Nothing was written and the ingest offset did not advance; check \
+            source_path = source.to_string_lossy().as_ref(),
+            destination = pond_dest,
+            record_offset = source_offset + offset as u64,
+            record_line = line as u64,
+            start_offset = source_offset,
+            end_offset = end,
+            time_field = field,
+            time_unit = unit
+        )
+        .into()),
+        Err(TemporalScanFailure::NoBounds) => Err(reason!(
+            "Other: logfile-ingest: refusing to ingest {} into {}: no record in bytes \
+             [{}, {}) has an in-range '{}' timestamp for timestamp_unit \
+             '{}'. Nothing was written and the ingest offset did not advance; check \
              timestamp_field and timestamp_unit",
-            source.display(),
-        ))),
+            source_path = source.to_string_lossy().as_ref(),
+            destination = pond_dest,
+            start_offset = source_offset,
+            end_offset = end,
+            time_field = field,
+            time_unit = unit
+        )
+        .into()),
     }
 }
 
@@ -604,7 +687,7 @@ async fn write_ingest_runs(
     pond_dest: &str,
     source: &std::path::Path,
     source_offset: u64,
-) -> TinyFSResult<()> {
+) -> Result<(), FactoryError> {
     use tokio::io::AsyncWriteExt;
     let mut runs = plan_ingest_runs(config, content, pond_dest, source, source_offset)?
         .into_iter()
@@ -612,6 +695,7 @@ async fn write_ingest_runs(
     if runs.peek().is_none() {
         return Ok(());
     }
+    let versions = runs.len();
     let file = root
         .open_file_for_write_with_type(pond_dest, EntryType::FilePhysicalSeries)
         .await?;
@@ -653,6 +737,14 @@ async fn write_ingest_runs(
         }
         writer.shutdown().await.map_other()?;
     }
+    utilities::pond_trace_event!(
+        "staged {} [{}, {}) into {} as {} versions",
+        source_path = source.to_string_lossy().as_ref(),
+        start_offset = source_offset,
+        end_offset = source_offset + content.len() as u64,
+        destination = pond_dest,
+        staged = versions as u64
+    );
     Ok(())
 }
 
@@ -730,6 +822,28 @@ pub async fn execute(
     context: FactoryContext,
     ctx: ExecutionContext,
 ) -> Result<(), tinyfs::Error> {
+    execute_registered(config, context, ctx)
+        .await
+        .map_err(|error| match error.downcast::<tinyfs::Error>() {
+            Ok(error) => *error,
+            Err(error) => {
+                // The registered diagnostic already includes TinyFS's display prefix.
+                let message = error.to_string();
+                tinyfs::Error::Other(
+                    message
+                        .strip_prefix("Other: ")
+                        .unwrap_or(&message)
+                        .to_owned(),
+                )
+            }
+        })
+}
+
+async fn execute_registered(
+    config: Value,
+    context: FactoryContext,
+    ctx: ExecutionContext,
+) -> Result<(), FactoryError> {
     let config: LogfileIngestConfig =
         serde_json::from_value(config.clone()).map_other_context("Invalid config")?;
 
@@ -738,9 +852,14 @@ pub async fn execute(
 
     match cmd.command {
         Some(LogfileSubcommand::B3sum) => {
-            return execute_b3sum(&context, &config).await;
+            return execute_b3sum(&context, &config).await.map_err(Into::into);
         }
         Some(LogfileSubcommand::Pull) => {
+            utilities::pond_trace_event!(
+                "ingest {}: {}",
+                destination = config.pond_path.as_str(),
+                decision = "skip_pull"
+            );
             // Pull mode doesn't make sense for logfile-ingest - we only push from host to pond
             info!("logfile-ingest: 'pull' mode is a no-op (files only flow from host to pond)");
             return Ok(());
@@ -757,6 +876,13 @@ pub async fn execute(
 
     // Step 1: Enumerate host files
     let host_files = enumerate_host_files(&config).await?;
+    if host_files.is_empty() {
+        utilities::pond_trace_event!(
+            "ingest {}: {}",
+            destination = config.pond_path.as_str(),
+            decision = "no_files_selected"
+        );
+    }
     info!(
         "Found {} host files ({} archived, {} active)",
         host_files.len(),
@@ -872,6 +998,12 @@ pub async fn execute(
             };
 
             if might_be_rotated {
+                let reason = if host_active.size < pond_active.cumulative_size {
+                    "rotation_shrunk"
+                } else {
+                    "rotation_prefix_changed"
+                };
+                record_comparison(host_active, pond_active, reason);
                 // Find new archived files (not in pond) that might match
                 let new_archived: Vec<_> = host_files
                     .iter()
@@ -936,17 +1068,27 @@ pub async fn execute(
                         // THEN: Rename the (now complete) active pond file to archived name
                         rename_pond_file(&context, &config, active_filename, archived_filename)
                             .await?;
+                        utilities::pond_trace_event!(
+                            "rotated {} to {} at tracked offset {}",
+                            source_path = host_active.path.to_string_lossy().as_ref(),
+                            archive = matched_archived.path.to_string_lossy().as_ref(),
+                            start_offset = pond_active.cumulative_size;
+                            utilities::recording::file = pond_active.node_id.to_string()
+                        );
 
                         info!(
                             "Renamed pond file: {} -> {}",
                             active_filename, archived_filename
                         );
                     } else {
+                        record_comparison(host_active, pond_active, "no_matching_archive");
                         warn!(
                             "Active file {} changed but no matching archived file found",
                             active_filename
                         );
                     }
+                } else {
+                    record_comparison(host_active, pond_active, "no_new_archives");
                 }
             }
         }
@@ -1170,7 +1312,7 @@ async fn process_active_file(
     host_file: &HostFileState,
     pond_file: Option<&PondFileState>,
     stats: &mut IngestionStats,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1201,11 +1343,13 @@ async fn process_active_file(
                 stats.appended.0 += 1;
                 stats.appended.1 += written;
             } else if host_file.size < pond_state.cumulative_size {
+                record_comparison(host_file, pond_state, "skip_shrunk");
                 warn!(
                     "Active file {} SHRUNK from {} to {} bytes - unexpected!",
                     filename, pond_state.cumulative_size, host_file.size
                 );
             } else {
+                record_comparison(host_file, pond_state, "skip_same_size");
                 debug!(
                     "Active file {} unchanged ({} bytes)",
                     filename, host_file.size
@@ -1226,7 +1370,7 @@ async fn process_archived_file(
     host_file: &HostFileState,
     pond_file: Option<&PondFileState>,
     stats: &mut IngestionStats,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1255,13 +1399,16 @@ async fn process_archived_file(
             let host_hash = state.root_hash();
 
             if host_hash.to_hex().to_string() != pond_state.blake3 {
+                record_comparison(host_file, pond_state, "reject_changed_archive");
                 let host_hash_str = host_hash.to_hex().to_string();
                 return Err(tinyfs::Error::Other(format!(
                     "Archived file {} CHANGED - violates immutability assumption! \
                      Expected blake3={}, got blake3={}, size={} bytes",
                     filename, pond_state.blake3, host_hash_str, host_file.size
-                )));
+                ))
+                .into());
             } else {
+                record_comparison(host_file, pond_state, "archive_verified");
                 debug!("Archived file {} unchanged", filename);
                 stats.unchanged.0 += 1;
                 stats.unchanged.1 += host_file.size;
@@ -1278,7 +1425,7 @@ async fn ingest_new_file(
     config: &LogfileIngestConfig,
     host_file: &HostFileState,
     final_file: bool,
-) -> Result<u64, tinyfs::Error> {
+) -> Result<u64, FactoryError> {
     let raw = std::fs::read(&host_file.path).map_other()?;
     let filename = host_file
         .path
@@ -1287,6 +1434,17 @@ async fn ingest_new_file(
         .ok_or_else(|| tinyfs::Error::Other("Invalid filename".to_string()))?;
 
     let content = ingestible_slice(config, &raw, final_file);
+    record_selection(
+        &host_file.path,
+        if final_file {
+            "new_archive"
+        } else {
+            "new_active"
+        },
+        0,
+        raw.len(),
+        content.len(),
+    );
 
     if content.is_empty() {
         debug!(
@@ -1361,7 +1519,7 @@ async fn ingest_append(
     config: &LogfileIngestConfig,
     host_file: &HostFileState,
     pond_state: &PondFileState,
-) -> Result<u64, tinyfs::Error> {
+) -> Result<u64, FactoryError> {
     let filename = host_file
         .path
         .file_name()
@@ -1395,11 +1553,14 @@ async fn ingest_append(
     {
         let (prefix_matches, host_blake3) = verify_prefix_matches(&host_file.path, pond_state)?;
         if !prefix_matches {
-            return Err(tinyfs::Error::Other(format!(
-                "Prefix verification failed for {}: expected blake3={}, got blake3={}. \
+            return Err(reason!(
+                "Other: Prefix verification failed for {}: expected blake3={}, got blake3={}. \
                  File may have been rotated during ingestion.",
-                filename, pond_state.blake3, host_blake3
-            )));
+                source_path = filename,
+                expected_prefix = &pond_state.blake3,
+                actual_prefix = &host_blake3
+            )
+            .into());
         }
 
         info!("Prefix verification passed for {}", filename);
@@ -1409,6 +1570,13 @@ async fn ingest_append(
     // Withhold that fragment: the next tick sees it as growth and picks it up
     // once the line is complete.
     let new_content = ingestible_slice(config, &new_content, false);
+    record_selection(
+        &host_file.path,
+        "append",
+        pond_state.cumulative_size,
+        bytes_to_read,
+        new_content.len(),
+    );
     if new_content.is_empty() {
         debug!(
             "Append to {} contains no complete line yet ({} bytes buffered); deferring",
@@ -1506,7 +1674,7 @@ async fn append_to_active_pond_file(
     new_data: &[u8],
     source: &std::path::Path,
     source_offset: u64,
-) -> Result<(), tinyfs::Error> {
+) -> Result<(), FactoryError> {
     let pond_dest = format!("{}/{}", config.pond_path, filename);
 
     // Get filesystem from ProviderContext
@@ -1519,6 +1687,13 @@ async fn append_to_active_pond_file(
         filename
     );
 
+    record_selection(
+        source,
+        "rotation_tail",
+        source_offset,
+        new_data.len(),
+        new_data.len(),
+    );
     write_ingest_runs(&root, config, new_data, &pond_dest, source, source_offset).await?;
 
     info!("Appended missed bytes to pond file: {}", pond_dest);
@@ -1542,12 +1717,56 @@ register_executable_factory!(
     description: "Ingest rotating log files from host directory with bao-tree verification",
     validate: validate_config,
     initialize: initialize,
-    execute: execute
+    execute: execute_registered
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_rejection_keeps_the_absolute_offset_and_omits_record_contents() {
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let config = LogfileIngestConfig {
+            archived_pattern: "active.*".into(),
+            active_pattern: "active".into(),
+            pond_path: "/logs".into(),
+            timestamp_field: Some("ts".into()),
+            timestamp_unit: TimestampUnit::Seconds,
+        };
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let owner = span!("ingest");
+            let result = owner.in_scope(|| {
+                plan_ingest_runs(
+                    &config,
+                    b"{\"ts\":1}\n{\"private\":\"not-for-capture\"}\n",
+                    "/logs/active",
+                    std::path::Path::new("active"),
+                    100,
+                )
+            });
+            let error = owner.finish(result).unwrap_err();
+            assert!(error.to_string().contains("byte offset 109 (line 2"));
+        });
+        let bytes = logger.into_inner();
+        assert!(!String::from_utf8_lossy(&bytes).contains("not-for-capture"));
+        let mut reader = Renderer::default();
+        let mut offsets = Vec::new();
+        for event in serde_json::Deserializer::from_slice(&bytes).into_iter::<Message>() {
+            let event = event.unwrap();
+            _ = reader.render(&event).unwrap();
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            for (name, binding) in statement.refs.iter().flatten() {
+                if name == "watertown.ingest.record_offset" {
+                    offsets.push(event.args[binding.argument].clone());
+                }
+            }
+        }
+        assert_eq!(offsets, [Argument::Unsigned(109)]);
+    }
 
     #[test]
     fn test_validate_config() {
@@ -1598,6 +1817,105 @@ mod tests {
         f.write_all(bytes).unwrap();
         f.flush().unwrap();
         f
+    }
+
+    #[test]
+    fn recorded_ranges_distinguish_a_deferred_line_from_a_staged_append() {
+        use crate::factory::test_support::{create_test_environment, test_context};
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("ingest").enter();
+            runtime.block_on(async {
+                let (fs, provider) = create_test_environment().await;
+                let context = test_context(&provider, FileID::root());
+                let config = LogfileIngestConfig {
+                    archived_pattern: "active.*".into(),
+                    active_pattern: "active".into(),
+                    pond_path: "/logs".into(),
+                    timestamp_field: Some("ts".into()),
+                    timestamp_unit: TimestampUnit::Seconds,
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let first = b"{\"ts\":1}\n";
+                let mut host = HostFileState {
+                    path: dir.path().join("active"),
+                    size: 16,
+                    is_active: true,
+                };
+                std::fs::write(&host.path, b"{\"ts\":1}\n{\"ts\":2").unwrap();
+                assert_eq!(
+                    ingest_new_file(&context, &config, &host, false)
+                        .await
+                        .unwrap(),
+                    9
+                );
+                let prior = pond_state_for(first, true);
+                // The terminator arrives after enumeration. Only the next snapshot sees it.
+                std::fs::write(&host.path, b"{\"ts\":1}\n{\"ts\":2}\n").unwrap();
+                assert_eq!(
+                    ingest_append(&context, &config, &host, &prior)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                host.size = 18;
+                assert_eq!(
+                    ingest_append(&context, &config, &host, &prior)
+                        .await
+                        .unwrap(),
+                    9
+                );
+                let root = fs.root().await.unwrap();
+                assert_eq!(
+                    root.list_file_versions("/logs/active").await.unwrap().len(),
+                    2
+                );
+            });
+        });
+
+        let mut reader = Renderer::default();
+        let mut ranges = Vec::new();
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event.unwrap();
+            _ = reader.render(&event).unwrap();
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            let field = |key: &str| {
+                statement.refs.iter().find_map(|refs| {
+                    refs.get(key)
+                        .map(|binding| event.args[binding.argument].clone())
+                })
+            };
+            if let Some(start) = field("watertown.ingest.start_offset") {
+                ranges.push((
+                    start,
+                    field("watertown.ingest.end_offset").unwrap(),
+                    field("watertown.ingest.decision"),
+                    field("watertown.ingest.deferred_bytes"),
+                    field("watertown.ingest.versions_staged"),
+                ));
+            }
+        }
+        let action = |s: &str| Some(Argument::String(s.to_owned()));
+        let n = Argument::Unsigned;
+        assert_eq!(
+            ranges,
+            [
+                (n(0), n(9), action("new_active"), Some(n(7)), None),
+                (n(0), n(9), None, None, Some(n(1))),
+                (n(9), n(9), action("defer_partial_line"), Some(n(7)), None),
+                (n(9), n(18), action("append"), Some(n(0)), None),
+                (n(9), n(18), None, None, Some(n(1))),
+            ]
+        );
     }
 
     #[test]

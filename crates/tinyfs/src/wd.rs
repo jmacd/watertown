@@ -620,7 +620,7 @@ impl WD {
         match lookup {
             Lookup::Found(node) => {
                 let file_node = node.as_file().await?;
-                file_node.metadata().await
+                utilities::pond_file_trace_await!(file_node.metadata(), node, "read file metadata")
             }
             Lookup::NotFound(full_path, _) => Err(Error::not_found(&full_path)),
             Lookup::Empty(_) => Err(Error::empty_path()),
