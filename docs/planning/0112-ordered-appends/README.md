@@ -8,6 +8,12 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Explicit latest-version reads](#explicit-latest-version-reads).**
+The table provider can now ask TLogFS for a shorter list of candidates
+when the caller selects `LatestVersion`. This selects one physical
+version, which can contain many rows. An all-versions query for the
+greatest observation time still needs its own evidence.
+
 **2026-12-29 UTC · [Cold discovery from six file IDs](#cold-discovery-from-six-file-ids).**
 After [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267)
 established the cost of saved answers, the next experiment starts
@@ -836,12 +842,37 @@ the positions with the unrestricted grouped query and the decoded rows
 with full replay. This counts files after snapshot loading, not the work
 Delta does to plan a scan. A less useful sample can require more reads.
 The result answers the producer-order question only for this fixture's
-one nonempty decision per unique version. Ordinary table selection and
-event-time queries keep their existing behavior.
+one nonempty decision per unique version. The grouped query lives in
+the fixture.
+
+### Explicit latest-version reads
+
+**2026-12-29 UTC · [Provider change](https://github.com/jmacd/watertown/commit/5c1f0d7b1fbd1b79c158c5476369f0fd08280ee0).**
+[`create_latest_table_provider`](../../../crates/provider/src/table_creation.rs)
+and `create_table_provider` with `VersionSelection::LatestVersion` ask
+for the highest live version with nonzero size. The provider keeps its
+selection rule. [TinyFS](../../../crates/tinyfs/src/persistence.rs)
+lets a backend omit older candidates when it can prove the same result.
+
+For a native table series, [TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
+reads metadata from the sampled minimum onward, plus any earlier merge
+that could hide a newer row. It includes closed pending writes and ranks
+repeated version numbers before discarding empty records. A live payload
+at or above the minimum proves that no omitted version can win. With no
+useful minimum or no such payload, use the full listing. A failed read
+or a snapshot that contradicts its own statistics returns an error.
+
+The [pressure comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+uses a fresh transaction at each history size. Its target is one pressure
+file for provider construction and execution together. The late alarm at
+500 must win this read even though the greatest timestamp is 2,000.
+The [metadata cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+cover an empty occurrence sharing a version with a payload, a missing
+legacy size, a pending append, a covering merge and an invalid size.
 
 ### Conditions for reusing a lookup
 
-Both [ordinary selection](../../../crates/provider/src/table_creation.rs)
+Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
 and [snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
 list every version today. Snapshot capture also reads each footer.
 Building the index there on every open would pay the discovery cost
