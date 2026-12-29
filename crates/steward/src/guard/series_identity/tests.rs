@@ -282,6 +282,7 @@ async fn cold_heads(
     tx: &StewardTransactionGuard<'_>,
     files: &[FileID],
     metrics: &ObjectStoreMetrics,
+    discovery_files_per_node: usize,
 ) -> anyhow::Result<Vec<(u64, Decision)>> {
     metrics.reset();
     let floors = sample_floors(tx, files[0]).await?;
@@ -304,11 +305,18 @@ async fn cold_heads(
     assert_eq!(fetch.opened_objects.len(), files.len(), "{fetch:?}");
     for id in files {
         assert_eq!(files_read(&fetch, id.node_id()), 1, "{fetch:?}");
+        assert_eq!(
+            files_read(&discovery, id.node_id()),
+            discovery_files_per_node,
+            "{discovery:?}"
+        );
     }
     assert_eq!(
-        discovery.opened_objects, fetch.opened_objects,
-        "{discovery:?}"
+        discovery.opened_objects.len(),
+        files.len() * discovery_files_per_node,
+        "discovery opened unrelated files: {discovery:?}"
     );
+    assert!(fetch.opened_objects.is_subset(&discovery.opened_objects));
     Ok(answers)
 }
 
@@ -317,6 +325,7 @@ async fn check_latest_provider(
     id: FileID,
     expected: Decision,
     metrics: &ObjectStoreMetrics,
+    expected_files: usize,
 ) -> anyhow::Result<()> {
     let context = tx.provider_context()?;
     metrics.reset();
@@ -330,8 +339,8 @@ async fn check_latest_provider(
     let batch = arrow::compute::concat_batches(&schema, &batches)?;
     assert_eq!(one_row::<Decision>(&batch)?, expected);
     let work = metrics.snapshot();
-    assert_eq!(files_read(&work, id.node_id()), 1, "{work:?}");
-    assert_eq!(work.opened_objects.len(), 1, "{work:?}");
+    assert_eq!(files_read(&work, id.node_id()), expected_files, "{work:?}");
+    assert_eq!(work.opened_objects.len(), expected_files, "{work:?}");
     Ok(())
 }
 
@@ -422,7 +431,7 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         let mut ship = Ship::open_pond(&path).await?;
         let metrics = ship.meter_data_reads().await?;
         let tx = ship.begin_read(&meta).await?;
-        let cold = cold_heads(&tx, &files, &metrics).await?;
+        let cold = cold_heads(&tx, &files, &metrics, 1).await?;
         assert_eq!(cold[0], (retained, late));
         let (well_version, well) = cold[1];
         assert_eq!(well_version, 1);
@@ -430,7 +439,7 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;
-        check_latest_provider(&tx, active, late, &metrics).await?;
+        check_latest_provider(&tx, active, late, &metrics, 1).await?;
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;
@@ -516,5 +525,99 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         assert_eq!(grouped.opened_objects, full.opened_objects);
         _ = tx.commit().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_heads_outside_the_sample_read_only_the_requested_histories() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "wide-alerts").await?;
+    let meta = PondUserMetadata::new(vec!["wide-alerts".into()]);
+    let tx = ship.begin_write(&meta).await?;
+    let alerts = tx.root().await?.create_dir_path("/alerts").await?;
+    let mut wells = Vec::new();
+    let initial = Decision {
+        producer_seq: 10,
+        timestamp: 2000,
+        active: false,
+    }
+    .batch();
+    // At least six nodes must be absent from a 64-file sample, independent
+    // of the order in which Delta presents the active files.
+    for index in 0..70 {
+        let name = format!("well-{index}.series");
+        _ = alerts
+            .write_series_from_batch(&name, &initial, None)
+            .await?;
+        wells.push(alerts.get_node_path(&name).await?.id());
+    }
+    _ = tx.commit().await?;
+    let tx = ship.begin_write(&meta).await?;
+    let state = tx.state()?;
+    for (index, &id) in wells.iter().enumerate() {
+        let alarm = Decision {
+            producer_seq: 20,
+            timestamp: CUTOFF - index as i64,
+            active: true,
+        };
+        let bytes = generate_parquet_from_batch(alarm.batch())?;
+        _ = state
+            .store_file_series_from_parquet(id, &bytes, None)
+            .await?;
+    }
+    _ = tx.commit().await?;
+    let tx = ship.begin_write(&meta).await?;
+    let root = tx.root().await?;
+    root.write_file_path_from_slice("/alerts/unrelated", b"same partition")
+        .await?;
+    root.write_file_path_from_slice("/unrelated", b"other partition")
+        .await?;
+    _ = tx.commit().await?;
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    let floors = sample_floors(&tx, wells[0]).await?;
+    let (indices, files): (Vec<_>, Vec<_>) = wells
+        .into_iter()
+        .enumerate()
+        .filter(|(_, id)| !floors.contains_key(&id.node_id().to_string()))
+        .take(CHECKS.len())
+        .unzip();
+    assert_eq!(files.len(), CHECKS.len());
+    let cold = cold_heads(&tx, &files, &metrics, 2).await?;
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_read(&meta).await?;
+    check_latest_provider(&tx, files[0], cold[0].1, &metrics, 2).await?;
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_read(&meta).await?;
+    let root = tx.root().await?;
+    let name = format!("/alerts/well-{}.series", indices[0]);
+    // Resolve the directory entries before metering the series itself.
+    assert_eq!(root.get_node_path(&name).await?.id(), files[0]);
+    metrics.reset();
+    let batch = root.read_table_as_batch(&name).await?;
+    assert_eq!(one_row::<Decision>(&batch)?, cold[0].1);
+    let raw = metrics.snapshot();
+    assert_eq!(
+        files_read(&raw, files[0].node_id()),
+        raw.opened_objects.len(),
+        "{raw:?}"
+    );
+    assert!((1..=2).contains(&raw.opened_objects.len()), "{raw:?}");
+    _ = tx.commit().await?;
+
+    let tx = ship.begin_read(&meta).await?;
+    for (&id, (version, decision)) in files.iter().zip(cold) {
+        let (reference, rows) = Heads::replay(&tx, id).await?;
+        assert_eq!((version, decision), (rows, reference.decision));
+        assert!(decision.active);
+        assert!(!reference.observation.active);
+    }
+    _ = tx.commit().await?;
     Ok(())
 }
