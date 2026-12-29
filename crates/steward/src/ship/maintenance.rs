@@ -143,7 +143,15 @@ impl Ship {
         // so it is replicated (Begin/DataCommitted(Compact)).  The
         // checkpoint/vacuum that follow are best-effort and unrecorded.
         let compact_outcome = if compact {
-            Some(self.compact().await?)
+            let result = self.compact().await;
+            maintenance::record_compaction(
+                "data",
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|outcome| (outcome.files_added, outcome.files_removed)),
+            );
+            Some(result?)
         } else {
             None
         };

@@ -217,6 +217,34 @@ utilities::sprintr::attributes! {
     expired_logs: u64 = "watertown.maintenance.logs_cleaned";
     /// Stale data files removed by vacuum
     stale_files: u64 = "watertown.maintenance.files_vacuumed";
+    /// Result of the requested compaction, separate from checkpoint and vacuum
+    compaction: str = "watertown.maintenance.compaction";
+    /// Files added by a completed compaction
+    compact_added: u64 = "watertown.maintenance.compact_files_added";
+    /// Files removed by a completed compaction
+    compact_removed: u64 = "watertown.maintenance.compact_files_removed";
+}
+
+pub(crate) fn record_compaction(table: &str, counts: Option<(u64, u64)>) {
+    if let Some((added, removed)) = counts {
+        utilities::pond_trace_event!(
+            "compact {}: {} (+{} / -{} files)",
+            maintained_table = table,
+            compaction = if added == 0 && removed == 0 {
+                "unchanged"
+            } else {
+                "rewritten"
+            },
+            compact_added = added,
+            compact_removed = removed
+        );
+    } else {
+        utilities::pond_trace_event!(
+            "compact {}: {}",
+            maintained_table = table,
+            compaction = "failed"
+        );
+    }
 }
 
 fn committed_version(table: &DeltaTable, table_name: &str) -> Result<u64, crate::StewardError> {
@@ -460,6 +488,10 @@ pub async fn maintain_table(
                 result.compacted = true;
                 result.compact_files_added = metrics.num_files_added;
                 result.compact_files_removed = metrics.num_files_removed;
+                record_compaction(
+                    table_name,
+                    Some((metrics.num_files_added, metrics.num_files_removed)),
+                );
                 table = new_table;
                 phase.finish(format_args!(
                     "files_added={} files_removed={}",
@@ -467,6 +499,7 @@ pub async fn maintain_table(
                 ));
             }
             Err(e) => {
+                record_compaction(table_name, None);
                 if force {
                     return Err(crate::StewardError::DeltaLake(format!(
                         "compact {table_name}: {e}"
