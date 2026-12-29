@@ -217,8 +217,9 @@ async fn execute(
             registry.finish().map_err(tinyfs::Error::Other)?;
             check_generated_html(&output_path, &root_base_url, quick)?;
             if config.strict {
-                documentation::validate_output(&output_path, &root_base_url)
-                    .map_err(tinyfs::Error::Other)?;
+                documentation::checked(|| {
+                    documentation::validate_output(&output_path, &root_base_url)
+                })?;
             }
             Ok(())
         }
@@ -404,21 +405,25 @@ async fn build_site_from_root(
     if let Some(documentation) = &config.documentation {
         let mut requested = BTreeMap::new();
         for (page, text) in &file_cache {
-            for (path, region) in documentation::source_requests(text, documentation)
-                .map_err(|e| tinyfs::Error::Other(format!("{page}: {e}")))?
-            {
+            for (path, region) in documentation::checked(|| {
+                documentation::source_requests(text, documentation)
+                    .map_err(|e| format!("{page}: {e}"))
+            })? {
                 requested
                     .entry(path)
                     .or_insert_with(|| (page.clone(), region));
             }
         }
         for (path, (page, region)) in requested {
-            let data = root.read_file_path_to_vec(&path).await.map_err(|e| {
-                documentation::rejected("include_read", &page, &path);
-                tinyfs::Error::Other(format!(
-                    "{page}: cannot include source '{path}' region '{}': {e}",
-                    region.as_deref().unwrap_or("<complete file>")
-                ))
+            let data = root.read_file_path_to_vec(&path).await;
+            let data = documentation::checked(|| {
+                data.map_err(|e| {
+                    documentation::rejected("include_read", &page, &path);
+                    format!(
+                        "{page}: cannot include source '{path}' region '{}': {e}",
+                        region.as_deref().unwrap_or("<complete file>")
+                    )
+                })
             })?;
             let text = String::from_utf8(data)
                 .map_other_context(format!("{page}: non-UTF8 source '{path}'"))?;
@@ -476,18 +481,19 @@ async fn build_site_from_root(
     };
 
     let matrix = crate::matrix::load(config.matrix.as_ref(), root, provider_ctx).await?;
-    generate_site(
-        config,
-        &exports,
-        &content,
-        &read_pond_file,
-        output_dir,
-        root_base_url,
-        pond_statuses,
-        &generated_at,
-        matrix,
-    )
-    .map_other()?;
+    documentation::checked(|| {
+        generate_site(
+            config,
+            &exports,
+            &content,
+            &read_pond_file,
+            output_dir,
+            root_base_url,
+            pond_statuses,
+            &generated_at,
+            matrix,
+        )
+    })?;
 
     // Copy static assets to output, preserving directory structure
     copy_static_assets(&static_assets, output_dir)?;
@@ -2892,6 +2898,7 @@ fn render_partial(
                 Ok(expanded) => Ok(Some(render_markdown(&expanded))),
                 Err(e) if config.strict => Err(GenerateError(format!("partial '{path}': {e}"))),
                 Err(e) => {
+                    documentation::tolerated();
                     warn!("Shortcode error in partial '{path}': {e}");
                     Ok(Some(render_markdown(&md)))
                 }

@@ -11,6 +11,8 @@ use async_trait::async_trait;
 use log::debug;
 use tinyfs::EntryType;
 
+pub mod failure;
+
 /// Context needed to create and operate on a Ship
 ///
 /// This captures the pond location and command metadata together,
@@ -88,9 +90,9 @@ impl ShipContext {
     /// Create a Ship for an existing pond (read-only operations)
     pub async fn open_pond(&self) -> Result<steward::Steward> {
         let pond_path = self.resolve_pond_path()?;
-        steward::Steward::open_pond(&pond_path)
-            .await
-            .map_err(|e| anyhow!("Failed to initialize ship: {}", e))
+        steward::Steward::open_pond(&pond_path).await.map_err(|e| {
+            failure::operation("open_pond", &e, format!("Failed to initialize ship: {e}"))
+        })
     }
 
     /// Initialize a new pond (for init command only)
@@ -263,7 +265,13 @@ where
     let mut tx = ship
         .begin_read(&steward::PondUserMetadata::new(args))
         .await
-        .map_err(|e| anyhow!("Failed to begin read transaction: {}", e))?;
+        .map_err(|e| {
+            failure::operation(
+                "begin_read",
+                &e,
+                format!("Failed to begin read transaction: {e}"),
+            )
+        })?;
 
     let result = match f(&mut tx).await {
         Ok(value) => value,
@@ -273,10 +281,13 @@ where
         }
     };
 
-    _ = tx
-        .commit()
-        .await
-        .map_err(|e| anyhow!("Failed to commit read transaction: {}", e))?;
+    _ = tx.commit().await.map_err(|e| {
+        failure::operation(
+            "commit_read",
+            &e,
+            format!("Failed to commit read transaction: {e}"),
+        )
+    })?;
 
     Ok(result)
 }
@@ -306,7 +317,13 @@ where
     let mut tx = ship
         .begin_write(&steward::PondUserMetadata::new(args))
         .await
-        .map_err(|e| anyhow!("Failed to begin write transaction: {}", e))?;
+        .map_err(|e| {
+            failure::operation(
+                "begin_write",
+                &e,
+                format!("Failed to begin write transaction: {e}"),
+            )
+        })?;
 
     let result = match f(&mut tx).await {
         Ok(value) => value,
@@ -316,10 +333,13 @@ where
         }
     };
 
-    _ = tx
-        .commit()
-        .await
-        .map_err(|e| anyhow!("Failed to commit write transaction: {}", e))?;
+    _ = tx.commit().await.map_err(|e| {
+        failure::operation(
+            "commit_write",
+            &e,
+            format!("Failed to commit write transaction: {e}"),
+        )
+    })?;
 
     Ok(result)
 }

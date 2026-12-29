@@ -153,9 +153,12 @@ spec:
   source: "host:///tmp/apply-test/content"
 YAML
 
-DUP_OUT=$(pond apply -f /tmp/apply-test/dup.yaml 2>&1 || true)
-echo "$DUP_OUT"
-check 'echo "$DUP_OUT" | grep -q "already exists"' "copy rejects existing destination"
+DUP_STATUS=0
+pond apply -f /tmp/apply-test/dup.yaml > /tmp/044-rejection.log 2>&1 || DUP_STATUS=$?
+cat /tmp/044-rejection.log
+check '[ "$DUP_STATUS" -ne 0 ]' "copy rejects existing destination"
+check_contains /tmp/044-rejection.log "copy identifies the overwrite requirement" \
+    "destination '/content' already exists; set overwrite: true to replace"
 
 # ==============================================================================
 # Step 7: Copy with overwrite=true should succeed

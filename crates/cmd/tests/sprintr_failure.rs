@@ -56,6 +56,56 @@ fn root_completion_distinguishes_usage_from_command_errors_and_successful_exits(
     }
 }
 
+#[test]
+fn refused_erase_reports_the_missing_confirmation_without_recording_credentials() {
+    use sprintr_prototype::{Argument, Message};
+
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("capture");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pond"));
+    _ = command
+        .env_remove("POND_SPRINTR_ROOT")
+        .env_remove("POND_SPRINTR_LOG")
+        .env_remove("POND_SPRINTR_DIR")
+        .env("POND_SPRINTR_WRITER", "legible")
+        .env("POND_SPRINTR_STACK_DEPTH", "0")
+        .args([
+            "emergency",
+            "erase-bucket",
+            "s3://example",
+            "--endpoint",
+            "http://localhost",
+            "--region",
+            "local",
+            "--access-key",
+            "placeholder",
+            "--secret-key",
+            "private-value",
+        ]);
+    let original = command.output().unwrap();
+    let recorded = command.env("POND_SPRINTR_DIR", &dest).output().unwrap();
+    assert_eq!(recorded.status.code(), Some(1));
+    assert_eq!(recorded.status, original.status);
+    assert!(
+        String::from_utf8(recorded.stderr)
+            .unwrap()
+            .contains("--dangerous")
+    );
+    let log = fs::read_to_string(dest.join("sprintr.jsonl")).unwrap();
+    assert!(!log.contains("private-value"));
+    let events: Vec<_> = serde_json::Deserializer::from_str(&log)
+        .into_iter::<Message>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let target = &events.last().unwrap().context["span.outcome.error"];
+    let key = target.entity.split_once("#/defs/").unwrap().1;
+    let failure = events.iter().find(|e| e.defs.contains_key(key)).unwrap();
+    assert_eq!(
+        failure.args,
+        ["erase_bucket", "confirmation_required"].map(|s| Argument::String(s.into()))
+    );
+}
+
 /// A missing host input rejects the request before launching a process,
 /// even on hosts without bubblewrap.
 #[test]
@@ -90,6 +140,10 @@ fn exec_rejection_reaches_the_run_outcome_through_the_registry() {
         .iter()
         .find_map(|e| e.context.get("watertown.run.outcome.error"))
         .unwrap();
+    assert_eq!(
+        events.last().unwrap().context["span.outcome.error"].entity,
+        report.entity
+    );
     let definition = |target: &str| {
         let key = target.split_once("#/defs/").unwrap().1;
         events

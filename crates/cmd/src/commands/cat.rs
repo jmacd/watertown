@@ -9,7 +9,7 @@ use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
 use std::io::{self, IsTerminal, Write};
 
-use crate::common::{ShipContext, TargetContext, classify_target};
+use crate::common::{ShipContext, TargetContext, classify_target, failure};
 use log::debug;
 
 /// Resolve "auto" format to "table" or "raw" based on context.
@@ -353,9 +353,13 @@ async fn cat_impl(
         let root = fs.root().await?;
         let file_path = parsed_url.path();
 
-        let metadata = inspect_input(&root, file_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get metadata for '{}': {}", path, e))?;
+        let metadata = inspect_input(&root, file_path).await.map_err(|e| {
+            failure::operation(
+                "inspect_input",
+                &e,
+                format!("Failed to get metadata for '{path}': {e}"),
+            )
+        })?;
 
         let is_queryable =
             metadata.entry_type.is_table_file() || metadata.entry_type.is_series_file();
@@ -365,9 +369,13 @@ async fn cat_impl(
         if !is_queryable {
             // Non-queryable file types (file:data) - use simple streaming
             if effective_display == "table" {
-                return Err(anyhow::anyhow!(
-                    "Table display mode only supports file:table and file:series types, but this file is {:?}",
-                    metadata.entry_type
+                return Err(failure::rejected(
+                    "display_table",
+                    "non_queryable_input",
+                    format!(
+                        "Table display mode only supports file:table and file:series types, but this file is {:?}",
+                        metadata.entry_type
+                    ),
                 ));
             }
             return utilities::pond_trace_await!(
@@ -395,7 +403,13 @@ async fn cat_impl(
         provider.create_provider_for_url(&url, &ctx),
         "resolve table provider"
     )
-    .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
+    .map_err(|e| {
+        failure::operation(
+            "resolve_table_provider",
+            &e,
+            format!("Failed to create table provider for URL '{url}': {e}"),
+        )
+    })?;
 
     let source = provider::TemporaryTable::register(&ctx, "source", unified_table_provider)?;
 
@@ -404,10 +418,10 @@ async fn cat_impl(
 
     let df =
         utilities::pond_trace_await!(ctx.sql(effective_sql_query), "plan SQL").map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to execute SQL query '{}': {}",
-                effective_sql_query,
-                e
+            failure::operation(
+                "plan_sql",
+                &e,
+                format!("Failed to execute SQL query '{effective_sql_query}': {e}"),
             )
         })?;
 
@@ -508,7 +522,13 @@ async fn explain_impl(
         provider.create_provider_for_url(&url, &ctx),
         "resolve table provider"
     )
-    .map_err(|e| anyhow::anyhow!("Failed to create table provider for URL '{}': {}", url, e))?;
+    .map_err(|e| {
+        failure::operation(
+            "resolve_table_provider",
+            &e,
+            format!("Failed to create table provider for URL '{url}': {e}"),
+        )
+    })?;
 
     let schema = unified_table_provider.schema();
     println!("\nSchema: {} fields", schema.fields().len());
@@ -522,8 +542,13 @@ async fn explain_impl(
     println!("\nSQL:    {}", effective_sql);
 
     // Show the logical plan
-    let df = utilities::pond_trace_await!(ctx.sql(effective_sql), "plan SQL")
-        .map_err(|e| anyhow::anyhow!("Failed to parse SQL query '{}': {}", effective_sql, e))?;
+    let df = utilities::pond_trace_await!(ctx.sql(effective_sql), "plan SQL").map_err(|e| {
+        failure::operation(
+            "plan_sql",
+            &e,
+            format!("Failed to parse SQL query '{effective_sql}': {e}"),
+        )
+    })?;
 
     let output_schema = df.schema();
     println!("\nOutput: {} fields", output_schema.fields().len());

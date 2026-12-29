@@ -11,7 +11,7 @@
 //! outcome plus the required operator follow-up.
 
 use crate::common::ShipContext;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 /// Rebuild the control table for the pond at `ship_context`.  When
 /// `force` is false and a control table already exists, the rebuild is
@@ -22,7 +22,13 @@ pub async fn rebuild_control_command(ship_context: &ShipContext, force: bool) ->
 
     let report = steward::rebuild_control_table(&pond_path, force)
         .await
-        .map_err(|e| anyhow!("rebuild-control failed: {}", e))?;
+        .map_err(|e| {
+            crate::common::failure::operation(
+                "rebuild_control",
+                &e,
+                format!("rebuild-control failed: {e}"),
+            )
+        })?;
 
     log::info!("[OK] rebuilt control table for pond {}", report.pond_id);
     log::info!(

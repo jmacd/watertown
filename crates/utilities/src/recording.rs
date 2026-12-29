@@ -136,6 +136,38 @@ pub fn active() -> bool {
     failure().is_none() && sprintr_prototype::Context::has_current_span()
 }
 
+/// A CLI diagnostic can contain arbitrary input. Keep its display and source
+/// separate from the typed facts a recorder can safely publish.
+#[derive(Debug)]
+pub struct Diagnostic {
+    original: Box<dyn std::error::Error + Send + Sync>,
+    pub reason: sprintr_prototype::Reason,
+}
+
+impl Diagnostic {
+    pub fn new(
+        original: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+        reason: sprintr_prototype::Reason,
+    ) -> Self {
+        Self {
+            original: original.into(),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.original.fmt(f)
+    }
+}
+
+impl std::error::Error for Diagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.original.source()
+    }
+}
+
 /// Only for recorder operations. Application results must pass through unchanged.
 pub fn best_effort<T>(observation: Result<T, impl std::fmt::Display>) -> Option<T> {
     match observation {

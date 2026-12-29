@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::common::failure::{ABORTED, diagnostic};
 use sprintr_prototype::{Instrument, attributes, info, span};
 use utilities::recording::{active, span_role};
 
@@ -20,17 +21,11 @@ attributes! {
     pub(super) elapsed_us: u64 = "watertown.run.elapsed_us";
 }
 
-tokio::task_local! {
-    // Steward returns a text-only abort error. Retain the cause for the
-    // enclosing report without changing the error returned to the CLI.
-    static ABORTED: std::cell::OnceCell<anyhow::Result<()>>;
-}
-
 pub(super) fn aborted(cause: anyhow::Error) {
     if active() {
-        match ABORTED.try_with(|slot| slot.set(Err(cause))) {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => utilities::recording::incomplete("duplicate run abort"),
+        match ABORTED.try_with(|slot| slot.replace(Some(Err(cause)))) {
+            Ok(None) => {}
+            Ok(Some(_)) => utilities::recording::incomplete("duplicate run abort"),
             Err(error) => utilities::recording::incomplete(error),
         }
     }
@@ -44,17 +39,24 @@ pub(crate) async fn observe(work: impl Future<Output = anyhow::Result<()>>) -> a
     let Some(role) = span_role(&run, &invocation) else {
         return work.await;
     };
-    ABORTED
-        .scope(std::cell::OnceCell::new(), async {
-            let result = work.await;
-            ABORTED.with(|slot| {
-                let result = slot.get().unwrap_or(&result);
-                utilities::pond_trace_event!("run finished: {}", outcome = result);
-            });
-            result
-        })
-        .instrument(run.with_binding(role))
-        .await
+    let observed = async {
+        let result = work.await;
+        ABORTED.with(|slot| {
+            let original = slot.borrow();
+            let report = original.as_ref().unwrap_or(&result);
+            let diagnostic = diagnostic(report);
+            let report = diagnostic.as_ref().unwrap_or(report);
+            utilities::pond_trace_event!("run finished: {}", outcome = report);
+        });
+        result
+    }
+    .instrument(run.with_binding(role));
+    let scoped = if ABORTED.try_with(|_| ()).is_ok() {
+        futures::future::Either::Left(observed)
+    } else {
+        futures::future::Either::Right(ABORTED.scope(Default::default(), observed))
+    };
+    scoped.await
 }
 
 pub(super) fn registered_name(name: &str) -> &'static str {
@@ -77,15 +79,16 @@ mod tests {
         let mut logger = Logger::new(Vec::new());
         logger.start().unwrap();
         let (failure, result) = logger.with_default(|| {
-            let _root = span!("pond").enter();
             let failure = reason!(
                 "cannot read {}",
                 utilities::recording::file_path = "/config"
             );
-            let result = futures::executor::block_on(observe(async {
-                aborted(failure.clone().into());
-                Err(steward::StewardError::Aborted(failure.to_string()).into())
-            }));
+            let result = crate::common::failure::command(span!("pond"), || {
+                futures::executor::block_on(observe(async {
+                    aborted(failure.clone().into());
+                    Err(steward::StewardError::Aborted(failure.to_string()).into())
+                }))
+            });
             (failure, result)
         });
         assert!(matches!(
@@ -103,5 +106,9 @@ mod tests {
             .unwrap();
         assert_eq!(report.args, [Argument::String("err".into())]);
         assert_eq!(report.context["watertown.run.outcome.error"].entity, target);
+        assert_eq!(
+            events.last().unwrap().context["span.outcome.error"].entity,
+            target
+        );
     }
 }

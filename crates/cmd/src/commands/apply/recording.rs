@@ -106,11 +106,6 @@ fn record(
     let target = redact_credentials(target);
     if let Some(name) = name {
         let registered = provider::FactoryRegistry::get_factory(name);
-        let step = if step == "raw_config" && registered.is_none() {
-            "factory_lookup"
-        } else {
-            step
-        };
         info!(
             "apply {}[{}]: {} {} ({}) {} {}",
             source = file.as_ref(),

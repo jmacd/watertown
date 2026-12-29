@@ -29,10 +29,10 @@ pub async fn mknod_command(
     // is invisible after expansion.  Check it before anything is written: a
     // literal caught on first use would already be in replicated history.
     FactoryRegistry::validate_raw_config(factory_type, config_content.as_bytes()).map_err(|e| {
-        anyhow!(
-            "Invalid configuration for factory '{}': {}",
-            factory_type,
-            e
+        crate::common::failure::rejected(
+            "mknod",
+            crate::common::failure::raw_config_step(factory_type),
+            format!("Invalid configuration for factory '{factory_type}': {e}"),
         )
     })?;
 
@@ -56,10 +56,10 @@ pub async fn mknod_command(
     // Validate the factory and configuration early
     let _validated_config = FactoryRegistry::validate_config(factory_type, expanded_bytes)
         .map_err(|e| {
-            anyhow!(
-                "Invalid configuration for factory '{}': {}",
-                factory_type,
-                e
+            crate::common::failure::rejected(
+                "mknod",
+                "factory_config",
+                format!("Invalid configuration for factory '{factory_type}': {e}"),
             )
         })?;
 
@@ -86,7 +86,13 @@ pub async fn mknod_command(
             overwrite,
         )
         .await
-        .map_err(|e| anyhow!("mknod operation failed: {}", e))
+        .map_err(|e| {
+            crate::common::failure::operation(
+                "mknod",
+                e.as_ref(),
+                format!("mknod operation failed: {e}"),
+            )
+        })
     })
     .await?;
 
@@ -155,7 +161,11 @@ async fn mknod_impl(
                         path
                     )
                 }
-                e => anyhow!("Failed to create dynamic node: {}", e),
+                e => crate::common::failure::operation(
+                    "create_dynamic_node",
+                    &e,
+                    format!("Failed to create dynamic node: {e}"),
+                ),
             })?
     };
 

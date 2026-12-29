@@ -50,12 +50,16 @@ pub async fn restore_command(
 
     // Restore bootstraps a fresh replica; it must not clobber an existing pond.
     if data_path.exists() || control_path.exists() || tlog_path.exists() {
-        return Err(anyhow!(
-            "refusing to restore over an existing pond at {}: `pond restore` bootstraps a \
+        return Err(crate::common::failure::rejected(
+            "restore",
+            "existing_pond",
+            format!(
+                "refusing to restore over an existing pond at {}: `pond restore` bootstraps a \
              fresh replica. Remove the directory (or choose an empty target) and retry, or \
              use `pond pull {}` to update an already-restored pond.",
-            pond_path.display(),
-            name
+                pond_path.display(),
+                name
+            ),
         ));
     }
 
@@ -83,12 +87,14 @@ pub async fn restore_command(
     let remote = sync_store::ContentRemote::open_at_url(url, storage_options)
         .await
         .map_err(|e| {
-            anyhow!(
-                "open remote `{}` at {}: {}. Restore requires an existing published pond; \
+            crate::common::failure::rejected(
+                "restore",
+                "open_remote",
+                format!(
+                    "open remote `{}` at {}: {}. Restore requires an existing published pond; \
                  check the URL and credentials.",
-                name,
-                url,
-                e
+                    name, url, e
+                ),
             )
         })?;
     let source_pond_id = remote.pond_id();
@@ -129,11 +135,19 @@ pub async fn restore_command(
                 })
                 .collect::<Vec<_>>();
             if cleanup_errors.is_empty() {
-                Err(anyhow!("restore from {url} failed: {e}"))
+                Err(crate::common::failure::operation(
+                    "restore",
+                    e.as_ref(),
+                    format!("restore from {url} failed: {e}"),
+                ))
             } else {
-                Err(anyhow!(
-                    "restore from {url} failed: {e}; cleanup also failed: {}",
-                    cleanup_errors.join("; ")
+                Err(crate::common::failure::rejected(
+                    "restore",
+                    "cleanup_failed",
+                    format!(
+                        "restore from {url} failed: {e}; cleanup also failed: {}",
+                        cleanup_errors.join("; ")
+                    ),
                 ))
             }
         }

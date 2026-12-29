@@ -53,6 +53,10 @@ mod trace {
         pub(super) decision: str = "watertown.materialize.decision";
         /// Evidence used to choose the source plan
         pub(super) reason: str = "watertown.materialize.reason";
+        /// How the existing target watermark is obtained
+        pub(super) watermark_plan: str = "watertown.materialize.watermark_plan";
+        /// Why the target needs a watermark scan
+        pub(super) watermark_reason: str = "watertown.materialize.watermark_reason";
         /// Prior source leaves lost or changed
         pub(super) removed: u64 = "watertown.materialize.removed_leaves";
         /// Result of publishing progress and any new output
@@ -61,6 +65,8 @@ mod trace {
         pub(super) rows: u64 = "watertown.materialize.rows_written";
     }
     utilities::sprintr::instruments! {
+        /// First microsecond considered by the target tail scan
+        pub(super) target_from: gauge<i64> = "watertown.materialize.target_from", unit = "us";
         /// Lower bound of the historical prefix check, in Unix microseconds
         pub(super) verify_from: gauge<i64> = "watertown.materialize.verify_from", unit = "us";
         /// Target watermark projected to Unix microseconds for progress reporting
@@ -208,6 +214,35 @@ enum TargetWatermark {
     BoundedNanosecond { lower: ScalarValue, lower_us: i64 },
     /// A legacy version has no usable bound; retain the full-scan fallback.
     FullScan { reason: String },
+}
+
+impl TargetWatermark {
+    fn record(&self, target: &str) {
+        match self {
+            Self::Empty | Self::Exact(_) => utilities::pond_trace_event!(
+                "watermark for {}: {}",
+                trace::target = target,
+                trace::watermark_plan = if matches!(self, Self::Empty) {
+                    "empty"
+                } else {
+                    "metadata"
+                }
+            ),
+            Self::BoundedNanosecond { lower_us, .. } => utilities::pond_trace_event!(
+                "watermark for {}: {} from {} us ({})",
+                trace::target = target,
+                trace::watermark_plan = "tail",
+                trace::target_from = *lower_us,
+                trace::watermark_reason = "nanosecond_precision"
+            ),
+            Self::FullScan { reason } => utilities::pond_trace_event!(
+                "watermark for {}: {} ({})",
+                trace::target = target,
+                trace::watermark_plan = "full_scan",
+                trace::watermark_reason = reason.as_str()
+            ),
+        }
+    }
 }
 
 fn target_watermark_from_metadata(
@@ -393,6 +428,7 @@ async fn read_watermark(
     source_time_type: &DataType,
 ) -> Result<Option<ScalarValue>, tinyfs::Error> {
     let plan = target_watermark_from_metadata(versions, &config.time_column, source_time_type)?;
+    plan.record(&config.target);
     match plan {
         TargetWatermark::Empty => return Ok(None),
         TargetWatermark::Exact(watermark) => {
@@ -1120,6 +1156,43 @@ mod tests {
             }),
             occurrence: 0,
         }
+    }
+
+    #[test]
+    fn recording_distinguishes_watermark_metadata_tail_and_legacy_scan() {
+        use utilities::sprintr::{Argument, Logger, Message, span};
+        let mut versions = [target_version(1, "123", "timestamp")];
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("materialize").enter();
+            for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+                target_watermark_from_metadata(
+                    &versions,
+                    "timestamp",
+                    &DataType::Timestamp(unit, None),
+                )
+                .unwrap()
+                .record("/out");
+            }
+            versions[0].extended_metadata = None;
+            target_watermark_from_metadata(&versions, "timestamp", &DataType::Int64)
+                .unwrap()
+                .record("/out");
+        });
+        let choices: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .map(|e| e.unwrap().args)
+            .filter(|args| args.first() == Some(&Argument::String("/out".into())))
+            .collect();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0][1], Argument::String("metadata".into()));
+        assert_eq!(choices[1][1], Argument::String("tail".into()));
+        assert_eq!(choices[2][1], Argument::String("full_scan".into()));
+        assert_eq!(
+            choices[2][2],
+            Argument::String("version 1 has no extended metadata".into())
+        );
     }
 
     #[test]
