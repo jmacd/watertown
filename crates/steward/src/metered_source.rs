@@ -21,9 +21,12 @@
 //! while it drains.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use tokio::io::{AsyncRead, ReadBuf};
 use uuid::Uuid;
 
 use crate::StewardError;
@@ -33,15 +36,18 @@ use crate::storage_meter::MeterGuard;
 use sync_store::PublicationState;
 use sync_store::content::{ObjectHash, PackDescriptor, PublicationRecord};
 
+utilities::sprintr::attributes! {
+    /// Content address requested through the metered source
+    address: str = "watertown.pull.object";
+    /// Kind of immutable data requested
+    object_kind: str = "watertown.pull.kind";
+    /// Bytes returned to the caller, independent of physical storage traffic
+    bytes_returned: u64 = "watertown.pull.bytes_returned";
+    /// Whether the reader observed EOF, a read error, or neither before drop
+    stream_outcome: str = "watertown.pull.stream_outcome";
+}
+
 fn record_read(hash: ObjectHash, kind: &str, bytes: Option<&[u8]>) {
-    utilities::sprintr::attributes! {
-        /// Content address requested through the metered source
-        address: str = "watertown.pull.object";
-        /// Kind of immutable data requested
-        object_kind: str = "watertown.pull.kind";
-        /// Bytes returned to the caller, independent of physical storage traffic
-        bytes_returned: u64 = "watertown.pull.bytes_returned";
-    }
     if let Some(bytes) = bytes {
         utilities::pond_trace_event!(
             "read {} {}: {} bytes",
@@ -51,6 +57,63 @@ fn record_read(hash: ObjectHash, kind: &str, bytes: Option<&[u8]>) {
         );
     } else {
         utilities::pond_trace_event!("opened {} {}", object_kind = kind, address = hash.to_hex());
+    }
+}
+
+struct ObservedBlob {
+    inner: BlobReader,
+    hash: ObjectHash,
+    bytes: u64,
+    outcome: &'static str,
+}
+
+impl ObservedBlob {
+    fn wrap(hash: ObjectHash, inner: BlobReader) -> BlobReader {
+        if !utilities::recording::active() {
+            return inner;
+        }
+        record_read(hash, "blob_stream", None);
+        Box::new(Self {
+            inner,
+            hash,
+            bytes: 0,
+            outcome: "dropped",
+        })
+    }
+}
+
+impl AsyncRead for ObservedBlob {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.remaining();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &result {
+            Poll::Ready(Ok(())) if before > 0 => {
+                let read = before - buf.remaining();
+                self.bytes += read as u64;
+                if read == 0 && self.outcome != "error" {
+                    self.outcome = "eof";
+                }
+            }
+            Poll::Ready(Err(_)) => self.outcome = "error",
+            _ => {}
+        }
+        result
+    }
+}
+
+impl Drop for ObservedBlob {
+    fn drop(&mut self) {
+        utilities::pond_trace_event!(
+            "read {} {}: {} bytes ({})",
+            object_kind = "blob_stream",
+            address = self.hash.to_hex(),
+            bytes_returned = self.bytes,
+            stream_outcome = self.outcome
+        );
     }
 }
 
@@ -179,10 +242,7 @@ impl ContentSource for MeteredSource {
 
     async fn get_blob_reader(&self, hash: ObjectHash) -> Result<Option<BlobReader>, StewardError> {
         let reader = self.charged(self.inner.get_blob_reader(hash).await)?;
-        if reader.is_some() {
-            record_read(hash, "blob_stream", None);
-        }
-        Ok(reader)
+        Ok(reader.map(|reader| ObservedBlob::wrap(hash, reader)))
     }
 
     async fn get_series_pack(
@@ -219,5 +279,48 @@ impl ContentSource for MeteredSource {
             record_read(pack_hash, "pack_index", Some(data));
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use utilities::sprintr::{Argument, Logger, Message, span};
+
+    #[test]
+    fn blob_bytes_distinguish_partial_consumption_and_eof() {
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("pull").enter();
+            futures::executor::block_on(async {
+                let open =
+                    || ObservedBlob::wrap(ObjectHash::of_bytes(b"hello"), Box::new(&b"hello"[..]));
+                let mut prefix = open();
+                let mut buf = [0; 2];
+                _ = prefix.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"he");
+                assert_eq!(prefix.read(&mut []).await.unwrap(), 0);
+                drop(prefix);
+                let mut full = open();
+                let mut data = Vec::new();
+                _ = full.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, b"hello");
+            });
+        });
+        let closed: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .map(|e| e.unwrap().args)
+            .filter(|args| args.len() == 4 && args[0] == Argument::String("blob_stream".into()))
+            .map(|args| (args[2].clone(), args[3].clone()))
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                (Argument::Unsigned(2), Argument::String("dropped".into())),
+                (Argument::Unsigned(5), Argument::String("eof".into())),
+            ]
+        );
     }
 }
