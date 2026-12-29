@@ -15,7 +15,7 @@
 //! [`steward`] crate so the post-commit auto-push dispatcher can use them
 //! too.  See [`steward::remote_config`] for the YAML schema.
 
-use crate::common::ShipContext;
+use crate::common::{ShipContext, failure};
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -29,6 +29,53 @@ use tokio::io::AsyncWriteExt;
 // Re-export the types that moved to steward so existing callers using
 // `commands::remote::{RemoteAttachment, RemoteMode}` keep working.
 pub use steward::{RemoteAttachment, RemoteMode};
+
+/// Report every rejected remote, even when the command must return a single
+/// aggregate error after trying the other attachments.
+#[derive(Default)]
+pub(super) struct RemoteFailures {
+    messages: Vec<String>,
+    first: Option<utilities::sprintr::Reason>,
+}
+
+impl RemoteFailures {
+    pub(super) fn record(&mut self, operation: &'static str, name: &str, error: anyhow::Error) {
+        utilities::sprintr::attributes! {
+            /// Action attempted on this attachment
+            action: str = "watertown.replication.action";
+            /// Failure of one attachment before aggregation
+            failure: result = "watertown.replication.failure";
+        }
+        if utilities::recording::active() {
+            let cause = failure::describe(operation, error.as_ref());
+            let reason = utilities::sprintr::reason!(
+                "{} failed for {}",
+                action = operation,
+                utilities::recording::remote_name = name,
+                cause = cause
+            );
+            let result = Err::<(), _>(reason.clone());
+            utilities::pond_trace_event!("remote failure: {}", failure = result);
+            _ = self.first.get_or_insert(reason);
+        }
+        self.messages.push(format!("{name}: {error}"));
+    }
+
+    pub(super) fn finish(self, operation: &'static str) -> Result<()> {
+        if self.messages.is_empty() {
+            return Ok(());
+        }
+        let message = if operation == "verify" {
+            "one or more verifications failed".to_owned()
+        } else {
+            format!("{operation} failed -- {}", self.messages.join("; "))
+        };
+        match self.first {
+            Some(first) => Err(utilities::recording::Diagnostic::new(message, first).into()),
+            None => Err(anyhow::Error::msg(message)),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct AttachmentProbeMeter;
@@ -248,14 +295,17 @@ pub async fn attach_remote(
     if !attachment.secret_access_key.is_empty()
         && !utilities::env_substitution::has_env_refs(&attachment.secret_access_key)
     {
-        return Err(anyhow!(
-            "secret_access_key must be an environment reference such as \
+        return Err(failure::rejected(
+            "attach_remote",
+            "literal_secret",
+            format!(
+                "secret_access_key must be an environment reference such as \
              ${{env:AWS_SECRET_ACCESS_KEY}}, not a literal secret: the remote config \
              at {}/{} is replicated to every backup, so a literal secret would be \
              exposed on all replicas. Set the secret in the environment and pass \
              `--secret-access-key '${{env:AWS_SECRET_ACCESS_KEY}}'`.",
-            SYS_REMOTES_DIR,
-            name
+                SYS_REMOTES_DIR, name
+            ),
         ));
     }
 
@@ -398,13 +448,15 @@ pub async fn attach_remote(
             }
         };
         if remote_store_id == local_pond_id {
-            return Err(anyhow!(
-                "remote `{}` at {} has store_id {} which matches this pond's pond_id; \
+            return Err(failure::rejected(
+                "attach_import",
+                "same_pond",
+                format!(
+                    "remote `{}` at {} has store_id {} which matches this pond's pond_id; \
                  mount path is reserved for cross-pond imports (foreign store_id must \
                  differ). Use `/` to attach this remote as a mirror restart.",
-                name,
-                attachment.url,
-                remote_store_id
+                    name, attachment.url, remote_store_id
+                ),
             ));
         }
         validate_no_foreign_store_id_collision(&mut ship, name, remote_store_id, overwrite).await?;
@@ -424,15 +476,19 @@ pub async fn attach_remote(
         {
             Ok(remote) => {
                 if remote.pond_id() != local_pond_id {
-                    return Err(anyhow!(
-                        "remote `{}` at {} has pond_id {} which does not match this pond's \
+                    return Err(failure::rejected(
+                        "attach_mirror",
+                        "pond_id_mismatch",
+                        format!(
+                            "remote `{}` at {} has pond_id {} which does not match this pond's \
                          pond_id {}; mirror/backup requires the same pond. Use a non-root mount \
                          path like `/imports/{}` for a cross-pond import.",
-                        name,
-                        attachment.url,
-                        remote.pond_id(),
-                        local_pond_id,
-                        name
+                            name,
+                            attachment.url,
+                            remote.pond_id(),
+                            local_pond_id,
+                            name
+                        ),
                     ));
                 }
                 log::info!(
@@ -476,11 +532,13 @@ pub async fn attach_remote(
                 );
             }
             Err(error) => {
-                return Err(anyhow!(
-                    "failed to inspect remote `{}` at {}: {}",
-                    name,
-                    attachment.url,
-                    error
+                return Err(failure::rejected(
+                    "attach_remote",
+                    "probe_failed",
+                    format!(
+                        "failed to inspect remote `{}` at {}: {}",
+                        name, attachment.url, error
+                    ),
                 ));
             }
         }
@@ -1210,7 +1268,11 @@ pub async fn load_remote_attachment(
                 .commit()
                 .await
                 .map_err(|e| anyhow!("failed to commit read tx: {}", e))?;
-            return Err(anyhow!("no remote named `{}` ({})", name, config_path));
+            return Err(failure::rejected(
+                "load_attachment",
+                "not_found",
+                format!("no remote named `{name}` ({config_path})"),
+            ));
         }
         root.read_file_path_to_vec(&config_path)
             .await
@@ -1292,6 +1354,48 @@ pub async fn remote_mode_for(ship: &steward::Steward, name: &str) -> Result<Remo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_failures_keep_each_report_and_the_aggregate_cli_message() {
+        use utilities::sprintr::{Logger, Message, span};
+
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        let error = logger
+            .with_default(|| {
+                failure::command(span!("pond"), || {
+                    let mut failures = RemoteFailures::default();
+                    for name in ["west", "east"] {
+                        let error = failure::rejected(
+                            "load_attachment",
+                            "not_found",
+                            format!("missing {name}"),
+                        );
+                        failures.record("push", name, error);
+                    }
+                    failures.finish("push")
+                })
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "push failed -- west: missing west; east: missing east"
+        );
+        let events: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|e| e.context.get("watertown.replication.failure.error"))
+            .collect();
+        assert_eq!(reports.len(), 2);
+        assert_ne!(reports[0].entity, reports[1].entity);
+        assert_eq!(
+            events.last().unwrap().context["span.outcome.error"].entity,
+            reports[0].entity
+        );
+    }
 
     #[test]
     fn test_validate_name_accepts_simple() {

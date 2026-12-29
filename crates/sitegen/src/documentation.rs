@@ -10,9 +10,37 @@ use crate::routes::{ContentContext, PageJob};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html::push_html};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use utilities::recording::{Diagnostic, active, redact_credentials};
+use utilities::sprintr::{Reason, reason};
 
-/// Keep the failing relationship even when the renderer returns a string diagnostic.
+tokio::task_local! {
+    static REJECTION: std::cell::Cell<Option<Reason>>;
+}
+
+/// Shortcodes and the renderer return strings. Scope the typed rejection to
+/// one synchronous validation pass, preserving the original CLI diagnostic.
+pub(crate) fn checked<T, E: std::fmt::Display>(
+    check: impl FnOnce() -> Result<T, E>,
+) -> Result<T, provider::registry::FactoryError> {
+    REJECTION.sync_scope(Default::default(), || {
+        check().map_err(|error| {
+            let original = tinyfs::Error::Other(error.to_string());
+            match REJECTION.with(std::cell::Cell::take) {
+                Some(reason) => Diagnostic::new(original, reason).into(),
+                None => original.into(),
+            }
+        })
+    })
+}
+
+pub(crate) fn tolerated() {
+    _ = REJECTION.try_with(std::cell::Cell::take);
+}
+
 pub(crate) fn rejected(check: &str, source: &str, target: &str) {
+    if !active() {
+        return;
+    }
     utilities::sprintr::attributes! {
         /// Documentation validation that rejected the input
         validation: str = "watertown.sitegen.check";
@@ -21,12 +49,22 @@ pub(crate) fn rejected(check: &str, source: &str, target: &str) {
         /// Referenced path, region or link
         reference: str = "watertown.sitegen.target";
     }
+    let source = redact_credentials(source);
+    let target = redact_credentials(target);
     utilities::pond_trace_event!(
         "sitegen rejected {}: {} -> {}",
         validation = check,
-        origin = utilities::recording::redact_credentials(source).as_ref(),
-        reference = utilities::recording::redact_credentials(target).as_ref()
+        origin = source.as_ref(),
+        reference = target.as_ref()
     );
+    _ = REJECTION.try_with(|slot| {
+        slot.set(Some(reason!(
+            "sitegen rejected {}: {} -> {}",
+            validation = check,
+            origin = source.as_ref(),
+            reference = target.as_ref()
+        )))
+    });
 }
 
 fn options() -> Options {
@@ -797,6 +835,32 @@ pub(crate) fn validate_output(output: &Path, base: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_keeps_the_cli_message_and_only_reports_the_masked_relationship() {
+        use utilities::sprintr::{Logger, span};
+
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        let original = "missing.md?token=private-value";
+        logger.with_default(|| {
+            let _root = span!("sitegen").enter();
+            let failure =
+                checked(|| PageIndex::default().link("/guide.md", original, "/")).unwrap_err();
+            assert!(failure.to_string().contains(original));
+            let failure = failure.downcast::<Diagnostic>().unwrap();
+            assert!(failure.reason.to_string().contains("unpublished_source"));
+            assert!(!failure.reason.to_string().contains("private-value"));
+            let other = checked(|| {
+                rejected("include_region", "/example", "intro");
+                tolerated();
+                Err::<(), _>("write failed")
+            })
+            .unwrap_err();
+            assert_eq!(other.to_string(), "Other: write failed");
+            assert!(!other.is::<Diagnostic>());
+        });
+    }
 
     fn config() -> DocumentationConfig {
         DocumentationConfig {

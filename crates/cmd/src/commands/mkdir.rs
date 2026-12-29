@@ -93,7 +93,13 @@ pub async fn mkdir_command(
         Ok(())
     })
     .await
-    .map_err(|e| anyhow::anyhow!("Failed to create directory: {}", e))?;
+    .map_err(|e| {
+        crate::common::failure::operation(
+            "create_directory",
+            &e,
+            format!("Failed to create directory: {e}"),
+        )
+    })?;
 
     log::debug!("Directory created successfully {path_display}");
     Ok(())

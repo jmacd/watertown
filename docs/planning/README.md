@@ -205,7 +205,9 @@ November's work made it cheaper to find series that needed packing. December's m
 
 **[0110 progress and next steps](0110-semantic-instrumentation/README.md#progress-and-next-steps) · 2026-12-28 UTC.** The [Watertown producer](https://github.com/jmacd/watertown/pull/245) shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245). Next, verify the installed builds and compare two supervised reads on `water-staging`.
 
-[Diagnostic coverage](0110-semantic-instrumentation/README.md#diagnostic-coverage) · Steward records showed that creating a factory ingested the file before the first manual run. The development branch gives service and suite recordings the same detail. Logfile ingestion records selected byte ranges, deferred lines and rotation. Other observations explain command outcomes, factory failures, rollups, exports, materialization, maintenance and replication. Comparison against new suite captures is pending.
+[Diagnostic coverage](0110-semantic-instrumentation/README.md#diagnostic-coverage) · Steward records showed that creating a factory ingested the file before the first manual run. Service and suite recordings now share the same detail. Logfile ingestion records selected byte ranges, deferred lines and rotation. Other observations explain command outcomes, factory failures, rollups, exports, materialization, maintenance and replication.
+
+**2026-12-29 UTC · [Following command failures](0110-semantic-instrumentation/README.md#following-command-failures).** Across the same 77 failed commands, opaque root causes fell from 74 to one. All 17 failed factory runs linked the same exception from the command and run. The remaining `apply` copy refusal has a follow-up awaiting fresh recordings.
 
 For [`pond cat` lookups](https://github.com/jmacd/watertown/issues/253), the revision and payload scans now share a request reference. This lets a reader distinguish the two steps of one lookup from a second request for the same node in the same snapshot.
 

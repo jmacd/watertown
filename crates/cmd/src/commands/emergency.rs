@@ -24,16 +24,24 @@ pub async fn erase_bucket(
     dangerous: bool,
 ) -> Result<()> {
     if !dangerous {
-        return Err(anyhow!(
-            "erase-bucket is a destructive operation.\n\
+        return Err(crate::common::failure::rejected(
+            "erase_bucket",
+            "confirmation_required",
+            format!(
+                "erase-bucket is a destructive operation.\n\
             Add --dangerous to confirm you want to delete all objects in '{}'.",
-            url
+                url
+            ),
         ));
     }
 
-    let bucket = url
-        .strip_prefix("s3://")
-        .ok_or_else(|| anyhow!("URL must start with s3://, got '{}'", url))?;
+    let bucket = url.strip_prefix("s3://").ok_or_else(|| {
+        crate::common::failure::rejected(
+            "erase_bucket",
+            "invalid_scheme",
+            format!("URL must start with s3://, got '{url}'"),
+        )
+    })?;
 
     log::warn!("ERASING all objects in bucket '{}'", bucket);
 

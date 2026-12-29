@@ -166,9 +166,20 @@ pub async fn tlog_verify_command(ship_context: &ShipContext) -> Result<()> {
         println!("Transparency log OK: {n} leaf/leaves, all checks passed.");
         Ok(())
     } else {
-        Err(anyhow!(
-            "transparency log verification failed: {failures} check(s) did not pass"
-        ))
+        utilities::sprintr::attributes! {
+            /// Number of failed checks of the published log
+            failed_checks: u64 = "watertown.tlog.failed_checks";
+            /// Leaves with verified inclusion
+            verified_leaves: u64 = "watertown.tlog.verified_leaves";
+            /// Published checkpoints with verified consistency
+            verified_checkpoints: u64 = "watertown.tlog.verified_checkpoints";
+        }
+        Err(utilities::sprintr::reason!(
+            "transparency log verification failed: {} check(s) did not pass",
+            failed_checks = failures as u64;
+            verified_leaves = included as u64, verified_checkpoints = consistent as u64
+        )
+        .into())
     }
 }
 

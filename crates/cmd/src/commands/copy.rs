@@ -541,7 +541,7 @@ async fn copy_in(ship_context: &ShipContext, sources: &[String], dest: &str) -> 
                 }
             }
         }
-    ).await.map_err(|e| anyhow!("Copy operation failed: {}", e))?;
+    ).await.map_err(|e| crate::common::failure::operation("copy_to_pond", &e, format!("Copy operation failed: {e}")))?;
 
     // Commit host transaction (no-op for hostmount)
     let _ = host_tx

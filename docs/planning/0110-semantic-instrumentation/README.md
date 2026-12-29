@@ -6,11 +6,12 @@
 shipped in [v0.326.245](https://github.com/jmacd/watertown/releases/tag/v0.326.245).
 Installing the image alone leaves capture off. [Testsuite recordings](#testsuite-recordings)
 and [Steward transaction decisions](https://github.com/jmacd/watertown/pull/265)
-now support investigations from closed recordings. On the development
-branch, service and suite recordings share [one level of diagnostic
-detail](#diagnostic-coverage), including `apply` validation, `exec` output
-decisions, logfile byte ranges and `pond cat` from input lookup to result
-counts. Comparison against new CI captures is pending.
+now support investigations from closed recordings. [jmacd/watertown#266](https://github.com/jmacd/watertown/pull/266)
+merged [one level of diagnostic detail](#diagnostic-coverage) for service
+and suite recordings. In the [failure-chain comparison](#following-command-failures),
+opaque root causes fell from 74 to one across the same 77 failed commands.
+All 17 failed factory runs linked the same exception from the run and
+the command.
 
 ## Progress and next steps
 
@@ -735,6 +736,61 @@ to check the following questions.
   compare local acknowledgements, remote tips and graft pins. Distinguish
   an object already present from one newly created. A blob stream opening
   establishes neither the bytes consumed nor the physical network cost.
+
+### Following command failures
+
+**2026-12-29 UTC.** The [baseline run](https://github.com/jmacd/watertown/actions/runs/52410833897)
+at `a786d417` has the same source tree as the merge `ebb9d271`. Across
+the container, Compose and browser captures, all 2,457 root outcomes
+agreed with their manifests. Count invocations, including repeated
+Compose cases, rather than independent tests. The 77 failures include
+deliberately rejected commands. Follow `span.outcome.error` and then
+`exception.cause` to the last exception: 74 ended in `opaque Rust error`.
+The other three classified CLI usage errors.
+
+In the 17 failed `pond run` recordings, starting instead at
+`watertown.run.outcome.error` recovered nine specific causes. The other
+eight were Sitegen checks in 213: the rejection event had the source
+and target, but the error returned through the renderer had only text.
+The [command report](https://github.com/jmacd/watertown/commit/44257e2934505546148223701d002e899cd15a41)
+retains the original cause across a Steward abort, and [Sitegen](https://github.com/jmacd/watertown/commit/e7aea7cd9f2e2bddf81e178038d1e8e59af2d285)
+carries the masked relationship to the factory report. Compare the
+exception references, not just the two rendered messages.
+
+The [branch run](https://github.com/jmacd/watertown/actions/runs/52442910999)
+at `84e2408d` recorded 2,459 commands: 2,047 container, 357 Compose and
+55 browser. All root outcomes agreed with their manifests. Grouping by
+job, fixture, command and outcome found the same failures, plus one
+additional successful invocation each in 710 and 715.
+
+| Evidence | Baseline | Branch |
+|---|---:|---:|
+| Opaque terminal cause from `span.outcome.error` | 74/77 | 1/77 |
+| Opaque terminal cause from `watertown.run.outcome.error` | 8/17 | 0/17 |
+| Run and root refer to the same exception | 8/17 | 17/17 |
+
+Each of the eight failures in 213 reached a typed check with its source
+and target. The remaining opaque root was the rejected directory copy in
+044, execution `4a44ae8fd91343f8be5c564edf6bd59b`. The resource event
+identified the failing transaction step. [The follow-up](https://github.com/jmacd/watertown/commit/ea190da9fa7a88224415a04723dba826675fb9b5)
+preserves `apply_copy` / `overwrite_required` when adding the source
+filename. Verify that in the next capture. A named operation can still
+leave the underlying cause open: the four copy failures reported
+`filesystem`, and 713 and 735 identified only rebuild and pull.
+
+The same branch run recorded five individual remote failures, eight blob
+readers reaching EOF after delivering 5,114,692 bytes in total, and six
+compactions that rewrote files. The 19 materialization watermark plans
+comprised seven empty targets and twelve nanosecond tail reads. These
+counts describe the captured invocations, including repeated Compose
+cases; reader bytes measure logical delivery rather than network cost.
+
+Two other baseline questions now have direct evidence. In 732 the first
+hourly read reused 60 and 600 seconds and rebuilt 3,600 seconds; the
+repeat reused all three. In both queries in 100, input inspection and
+provider resolution selected the same node, transaction, snapshot,
+version and timestamp under different request IDs. [Safe reuse](https://github.com/jmacd/watertown/issues/253)
+remains a separate change.
 
 ### Which command did the work?
 

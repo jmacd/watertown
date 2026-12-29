@@ -90,10 +90,15 @@ overwriting anything. If publication fails, the diagnostic names the
 hidden staging directory that still holds the recording. Never retry
 a mutation just to recover its log.
 
-The root `pond` span records the command's `span.outcome`. For `pond run`,
-filter `watertown.run.outcome` by `ok` or `err`. Follow
-`watertown.run.outcome.error` to the failure and `exception.cause` to its
-source. These diagnostics can include file paths and factory names.
+The root `pond` span records the command's `span.outcome`. On `err`, follow
+`span.outcome.error` and then `exception.cause`. Look for
+`watertown.command.operation` and `watertown.command.failure` on command
+rejections, or `watertown.command.usage_error` for a rejected invocation.
+For `pond run`, `watertown.run.outcome.error` and the root can refer to the
+same factory failure, even after a transaction abort. Count that occurrence
+once. A rejected Sitegen link carries its check, source and target.
+An operation alone identifies where a failure surfaced; an unknown foreign
+cause can still be opaque.
 
 For a Steward transaction, follow `watertown.transaction` back to the
 begin record with its pond ID, transaction ID and snapshot or proposed
@@ -122,9 +127,11 @@ For repeated work, start with the decision and check the resulting work:
 | Why did ingestion stop at this byte? | `watertown.ingest.decision` gives the selected range and `watertown.ingest.deferred_bytes`. Match the range to `watertown.ingest.versions_staged`, then check the transaction outcome. |
 | Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |
 | Why did an export scan earlier rows? | Compare `watertown.export.changed_since` with `watertown.export.rewrite_from` in Unix seconds. |
-| Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` |
+| Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` describe source work. `watertown.materialize.watermark_plan` describes the separate target read: empty, metadata, tail or full scan. |
 | Which series did maintenance select? | `watertown.pack.decision` and `watertown.pack.reason` by `watertown.file.id`; a published pack has `watertown.pack.index`. |
-| What did replication transfer? | Follow `watertown.replication.remote` to the operation. Match `watertown.push.object` to `watertown.pull.object` by content address; `watertown.push.effect` distinguishes created and existing payloads. |
+| Did compaction change any files? | Read `watertown.maintenance.compaction` by table with `watertown.maintenance.compact_files_added` and `watertown.maintenance.compact_files_removed`. |
+| What did replication transfer? | Match `watertown.push.object` to `watertown.pull.object` by content address. `watertown.push.effect` distinguishes created and existing payloads. For blobs, `watertown.pull.stream_outcome` distinguishes EOF, read error and early drop. `watertown.pull.bytes_returned` measures bytes delivered to the reader, independent of network traffic. |
+| Which remote failed? | Follow each `watertown.replication.failure.error` to its attachment and cause. The command links the first failure when several remotes fail. |
 
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
