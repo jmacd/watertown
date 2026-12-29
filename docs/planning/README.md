@@ -269,9 +269,9 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
-**[0112: Explicit latest-version reads](0112-ordered-appends/README.md#explicit-latest-version-reads) · 2026-12-29 UTC.** For `LatestVersion` the table provider can skip older metadata when TLogFS finds a live, nonempty candidate in a proven suffix. All-versions queries retain their existing schema and event-time behavior.
+**[0112: Explicit latest-version reads](0112-ordered-appends/README.md#explicit-latest-version-reads) · 2026-12-29 UTC.** The table provider opened one pressure file for `LatestVersion` at 10, 100 and 1,000 prior versions. All-versions queries retain their existing schema and event-time behavior.
 
-**[0112: Cold discovery from six file IDs](0112-ordered-appends/README.md#cold-discovery-from-six-file-ids) · 2026-12-29 UTC.** The follow-up to [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267) samples Delta file statistics once for all six series. It checks whether discovery can open just the six files supplying the decisions. A separate check withholds the old well alarm's version hint.
+**[0112: Cold discovery from six file IDs](0112-ordered-appends/README.md#cold-discovery-from-six-file-ids) · 2026-12-29 UTC.** The follow-up to [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267) sampled Delta file statistics once for all six series. Discovery opened the same six files that supplied the decisions. A separate check found the old well alarm without its version hint.
 
 **[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Saved answers needed one new pressure file at 10, 100 and 1,000 prior versions. Grouped discovery opened the same 8, 10 and 12 series files as full replay. A late decision changed the alarm while an earlier append still had the greatest timestamp.
 

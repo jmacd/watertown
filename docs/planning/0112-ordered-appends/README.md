@@ -9,16 +9,16 @@ also answer "which observation has the greatest timestamp?"
 ## Starting point and outcome
 
 **2026-12-29 UTC · [Explicit latest-version reads](#explicit-latest-version-reads).**
-The table provider can now ask TLogFS for a shorter list of candidates
-when the caller selects `LatestVersion`. This selects one physical
-version, which can contain many rows. An all-versions query for the
-greatest observation time still needs its own evidence.
+The provider opened one pressure file at all three history sizes for
+`LatestVersion`. This selects one physical version, which can contain
+many rows. An all-versions query for the greatest observation time
+still needs its own evidence.
 
 **2026-12-29 UTC · [Cold discovery from six file IDs](#cold-discovery-from-six-file-ids).**
 After [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267)
-established the cost of saved answers, the next experiment starts
-without them. Can a single sample of Delta file statistics keep the
-grouped query from opening older pressure files?
+established the cost of saved answers, a grouped query starting with
+just file IDs used Delta statistics to open six files instead of
+8, 10 and 12. The same six files supplied the decisions.
 
 **2026-12-28 UTC · [Six decisions and their observation times](#six-decisions-and-their-observation-times).**
 Both test producers [matched full replay at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652).
@@ -836,11 +836,14 @@ in the query without a version restriction. Before the late append, the
 fixture withholds the well's hint and checks that the pressure query
 finds the end of a multi-version file rather than returning its minimum.
 
-The target at 10, 100 and 1,000 prior pressure versions is **six distinct
-files for discovery**, the same six used to fetch the decisions. Compare
-the positions with the unrestricted grouped query and the decoded rows
-with full replay. This counts files after snapshot loading, not the work
-Delta does to plan a scan. A less useful sample can require more reads.
+[CI at `9ca3598f`](https://github.com/jmacd/watertown/actions/runs/52451055672/job/162257038259)
+confirmed **six distinct files for discovery** at 10, 100 and 1,000 prior
+pressure versions. Sampling the pinned snapshot issued zero data GETs.
+Discovery and payload reads opened the same six files. The positions
+matched unrestricted grouping and the decisions matched full replay,
+including the original well alarm. This counts files after snapshot
+loading, not the work Delta does to plan a scan. A less useful sample
+can require more reads.
 The result answers the producer-order question only for this fixture's
 one nonempty decision per unique version. The grouped query lives in
 the fixture.
@@ -862,10 +865,11 @@ at or above the minimum proves that no omitted version can win. With no
 useful minimum or no such payload, use the full listing. A failed read
 or a snapshot that contradicts its own statistics returns an error.
 
-The [pressure comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
-uses a fresh transaction at each history size. Its target is one pressure
-file for provider construction and execution together. The late alarm at
-500 must win this read even though the greatest timestamp is 2,000.
+[In the same CI run](https://github.com/jmacd/watertown/actions/runs/52451055672/job/162257038259),
+the [pressure comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+opened one pressure file for provider construction and execution together
+in a fresh transaction at each history size. The late alarm at 500 won
+this read even though the greatest timestamp was 2,000.
 The [metadata cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
 cover an empty occurrence sharing a version with a payload, a missing
 legacy size, a pending append, a covering merge and an invalid size.
