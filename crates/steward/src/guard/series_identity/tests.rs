@@ -434,6 +434,18 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;
+        metrics.reset();
+        let batch = tx
+            .root()
+            .await?
+            .read_table_as_batch("/alerts/pressure.series")
+            .await?;
+        assert_eq!(one_row::<Decision>(&batch)?, late);
+        let raw = metrics.snapshot();
+        assert_eq!(files_read(&raw, active.node_id()), 1, "{raw:?}");
+        _ = tx.commit().await?;
+
+        let tx = ship.begin_read(&meta).await?;
         let mut changed = changes(&tx, &saved, &metrics).await?;
         assert_eq!(changed.len(), 1);
         let (index, current) = changed.pop().expect("one change");

@@ -3044,6 +3044,66 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
 }
 
 #[tokio::test]
+async fn raw_table_read_skips_empty_tips_and_fetches_only_the_winning_revision()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let winner = OplogEntry::new_small_file(id, 100, 3, b"winner".to_vec(), 2);
+    let earlier = OplogEntry::new_small_file(id, 90, 3, b"earlier".to_vec(), 2);
+    commit_rows(&mut persistence, vec![earlier, winner]).await;
+    let empty = OplogEntry::new_small_file(id, 200, 4, Vec::new(), 2);
+    let mut unknown = row(id, 5);
+    unknown.size = None;
+    commit_rows(&mut persistence, vec![empty, unknown]).await;
+
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let mut bytes = Vec::new();
+    _ = state
+        .async_file_reader(id)
+        .await?
+        .read_to_end(&mut bytes)
+        .await?;
+    assert_eq!(bytes, b"winner");
+    {
+        let scans = scans.lock().expect("scans");
+        assert_eq!(scans.len(), 2, "{scans:?}");
+        assert!(!scans[0].columns.iter().any(|c| c == "content"));
+        assert!(
+            scans[0].filters.contains("version >= Int64(3)"),
+            "{scans:?}"
+        );
+        assert!(scans[1].filters.contains("version = Int64(3)"), "{scans:?}");
+    }
+
+    // Imported pending rows can tie or precede a committed version.
+    let tie = OplogEntry::new_small_file(id, 100, 3, b"tie".to_vec(), 2);
+    let foreign = row(id.with_pond_id(uuid7::uuid7()), 9);
+    state
+        .inner
+        .lock()
+        .await
+        .records
+        .extend([row(id, 2), tie, foreign]);
+    bytes.clear();
+    _ = state
+        .async_file_reader(id)
+        .await?
+        .read_to_end(&mut bytes)
+        .await?;
+    assert_eq!(bytes, b"winner");
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_table_candidates_keep_occurrences_and_closed_pending_writes()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_dir, mut persistence, file) = fixture().await;
@@ -3098,6 +3158,24 @@ async fn latest_table_candidates_keep_occurrences_and_closed_pending_writes()
         state.read_file_version(id, pending.record_name()).await?,
         bytes
     );
+    let scans = record_scans(&state).await;
+    let mut raw = Vec::new();
+    _ = tokio::io::AsyncReadExt::read_to_end(&mut state.async_file_reader(id).await?, &mut raw)
+        .await?;
+    assert_eq!(raw, bytes);
+    assert!(scans.lock().expect("scans").is_empty());
+    state
+        .inner
+        .lock()
+        .await
+        .records
+        .last_mut()
+        .expect("pending")
+        .blake3 = Some("wrong".into());
+    assert!(matches!(
+        state.async_file_reader(id).await,
+        Err(TLogFSError::ContentIntegrityError { .. })
+    ));
     Ok(())
 }
 

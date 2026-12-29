@@ -51,6 +51,13 @@ use url::Url;
 /// Maximum number of cached Delta Add actions sampled before an exact lookup.
 const MAX_HINT_FILES: usize = 64;
 
+#[derive(Clone, Copy)]
+enum LatestLookup {
+    Node,
+    Directory,
+    TableContent,
+}
+
 pub struct OpLogPersistence {
     pub(crate) path: PathBuf,
     pub(crate) table: DeltaTable,
@@ -2530,26 +2537,24 @@ impl InnerState {
         id: FileID,
         bounds: tinyfs::SeriesReadBounds,
     ) -> Result<Pin<Box<dyn tinyfs::AsyncReadSeek>>, TLogFSError> {
-        let records = self.query_records(id).await?;
-
-        // Check if this is a FilePhysicalSeries - concatenate all versions oldest-to-newest
-        if let Some(first_record) = records.first()
-            && first_record.file_type == EntryType::FilePhysicalSeries
-        {
-            return self.async_file_reader_series(&records, bounds).await;
+        let record = if id.entry_type() == EntryType::TablePhysicalSeries {
+            self.latest_table_content(id).await?
+        } else {
+            let records = self.query_records(id).await?;
+            if let Some(first_record) = records.first()
+                && first_record.file_type == EntryType::FilePhysicalSeries
+            {
+                return self.async_file_reader_series(&records, bounds).await;
+            }
+            records.into_iter().find(|r| r.size.unwrap_or(0) > 0)
         }
-
-        // Find the latest record with actual content (skip empty temporal override versions)
-        let record = records
-            .iter()
-            .find(|r| r.size.unwrap_or(0) > 0) // Skip 0-byte versions
-            .ok_or_else(|| {
-                TLogFSError::ArrowMessage(format!("No non-empty versions found for file {id}"))
-            })?;
+        .ok_or_else(|| {
+            TLogFSError::ArrowMessage(format!("No non-empty versions found for file {id}"))
+        })?;
 
         if record.is_large_file() {
             // Large file: stream from the verified parquet blob
-            let reader = self.open_large_file_reader(record).await?;
+            let reader = self.open_large_file_reader(&record).await?;
             debug!("Created streaming verified reader for large file");
             Ok(Box::pin(reader))
         } else {
@@ -3284,28 +3289,11 @@ impl InnerState {
 
     /// Query the latest logical version, with pending writes taking precedence.
     async fn query_latest_record(&mut self, id: FileID) -> Result<OplogEntry, TLogFSError> {
-        let pond_id_str = id.pond_id().to_string();
-
-        // Step 1: Check pending records in memory FIRST
-        // A transaction may import more than one foreign pond, whose reserved
-        // root/index ids intentionally collide. Pending rows are stamped from
-        // their FileID at construction, so pond identity is part of the key.
-        let pending_record = self
-            .records
-            .iter()
-            .filter(|r| {
-                // @@@ Linear!
-                r.part_id == id.part_id() && r.node_id == id.node_id() && r.pond_id == pond_id_str
-            })
-            .max_by_key(|r| r.version)
-            .cloned();
-
-        // If a record is found pending, it must be later than persistence storage.
-        if let Some(pending) = pending_record {
-            return Ok(pending);
+        if let Some(pending) = self.pending_node_records(id).max_by_key(|r| r.version) {
+            return Ok(pending.clone());
         }
 
-        self.query_latest_committed_record(id, false)
+        self.query_latest_committed_record(id, LatestLookup::Node)
             .await?
             .ok_or_else(|| TLogFSError::PartitionNotFound {
                 part_id: id.part_id().to_string(),
@@ -3322,22 +3310,15 @@ impl InnerState {
         &mut self,
         id: FileID,
     ) -> Result<Option<OplogEntry>, TLogFSError> {
-        let pond_id_str = id.pond_id().to_string();
-
-        // Step 1: Check pending records in memory FIRST
-        // During flush_directory_operations, newly created directory snapshots are in self.records
         let pending_record = self
-            .records
-            .iter()
-            .filter(|r| {
-                r.part_id == id.part_id() && r.node_id == id.node_id() && r.pond_id == pond_id_str
-            })
+            .pending_node_records(id)
             .max_by_key(|r| r.version)
             .cloned();
 
-        let committed_record = self.query_latest_committed_record(id, true).await?;
+        let committed_record = self
+            .query_latest_committed_record(id, LatestLookup::Directory)
+            .await?;
 
-        // Step 3: Return the latest between committed and pending (pending wins if both exist)
         match (committed_record, pending_record) {
             (Some(c), Some(p)) => Ok(Some(if p.version > c.version { p } else { c })),
             (Some(c), None) => Ok(Some(c)),
@@ -3346,13 +3327,41 @@ impl InnerState {
         }
     }
 
+    // Raw Parquet reads return the first nonempty record in query_records
+    // order, including committed precedence on an exact version/mtime tie.
+    async fn latest_table_content(&self, id: FileID) -> Result<Option<OplogEntry>, TLogFSError> {
+        let key = |r: &OplogEntry| (r.version, r.timestamp);
+        let pending = self
+            .pending_node_records(id)
+            .filter(|r| r.size.is_some_and(|size| size > 0))
+            .min_by_key(|r| std::cmp::Reverse(key(r)));
+        if let Some(row) = pending
+            && self
+                .versions
+                .get(&id)
+                .and_then(|v| v.committed)
+                .is_some_and(|max| row.version > max)
+        {
+            return Ok(Some(row.clone()));
+        }
+        let committed = self
+            .query_latest_committed_record(id, LatestLookup::TableContent)
+            .await?;
+        if let Some(row) = pending
+            && committed.as_ref().is_none_or(|prior| key(row) > key(prior))
+        {
+            return Ok(Some(row.clone()));
+        }
+        Ok(committed)
+    }
+
     async fn query_latest_committed_record(
         &self,
         id: FileID,
-        directory_only: bool,
+        lookup: LatestLookup,
     ) -> Result<Option<OplogEntry>, TLogFSError> {
         utilities::sprintr::attributes! {
-            /// Kind of latest-record request, including the directory-only predicate
+            /// Kind of latest-record request and its eligibility predicate
             lookup_kind: str = "watertown.oplog.lookup";
             /// Transaction attempt that owns the Delta table snapshot
             transaction: str = "watertown.oplog.transaction_id";
@@ -3360,12 +3369,16 @@ impl InnerState {
             snapshot: str = "watertown.oplog.snapshot";
         }
         utilities::recording::trace_work(
-            self.select_latest_record(id, directory_only),
+            self.select_latest_record(id, lookup),
             &utilities::recording::requested_by,
             || {
                 utilities::sprintr::span!(
                     "latest {} for {} in transaction {} at Delta snapshot {}",
-                    lookup_kind = if directory_only { "directory" } else { "node" },
+                    lookup_kind = match lookup {
+                        LatestLookup::Node => "node",
+                        LatestLookup::Directory => "directory",
+                        LatestLookup::TableContent => "table content",
+                    },
                     utilities::recording::file = id.to_string(),
                     transaction = self.txn_id.to_string(),
                     snapshot = self
@@ -3381,7 +3394,7 @@ impl InnerState {
     async fn select_latest_record(
         &self,
         id: FileID,
-        directory_only: bool,
+        lookup: LatestLookup,
     ) -> Result<Option<OplogEntry>, TLogFSError> {
         utilities::sprintr::attributes! {
             /// SQL step within a latest-record request
@@ -3403,12 +3416,23 @@ impl InnerState {
             id.part_id(),
             id.node_id()
         );
-        if directory_only {
-            predicate.push_str(&format!(
-                " AND file_type IN ('{}', '{}')",
-                EntryType::DirectoryPhysical,
-                EntryType::DirectoryDynamic
-            ));
+        let floor = match lookup {
+            LatestLookup::Node => None,
+            LatestLookup::Directory => {
+                predicate.push_str(&format!(
+                    " AND file_type IN ('{}', '{}')",
+                    EntryType::DirectoryPhysical,
+                    EntryType::DirectoryDynamic
+                ));
+                None
+            }
+            LatestLookup::TableContent => {
+                predicate.push_str(" AND size > 0");
+                metadata::table_content_floor(&self.table, id)?
+            }
+        };
+        if let Some(version) = floor {
+            predicate.push_str(&format!(" AND version >= {version}"));
         }
         // A LIMIT on SELECT * can still scan payload columns while finding
         // the winning row. Resolve its identity first within this snapshot.
@@ -3422,6 +3446,11 @@ impl InnerState {
             phase = "revision"
         )?;
         let Some(revision) = revisions.into_iter().next() else {
+            if let Some(version) = floor {
+                return Err(TLogFSError::Internal(format!(
+                    "Delta statistics require content at version >= {version} for {id}, but the snapshot returned none"
+                )));
+            }
             return Ok(None);
         };
         let sql = format!(
@@ -3436,7 +3465,13 @@ impl InnerState {
             utilities::recording::file_version = revision.version as u64,
             revision_time = revision.timestamp
         )?;
-        Ok(records.into_iter().next())
+        let record = records.into_iter().next().ok_or_else(|| {
+            TLogFSError::Internal(format!(
+                "Selected revision ({}, {}) for {id} disappeared from the snapshot",
+                revision.version, revision.timestamp
+            ))
+        })?;
+        Ok(Some(record))
     }
 
     /// Query committed records for one exact node using Delta predicates.
@@ -3488,8 +3523,6 @@ impl InnerState {
         trace.param("caller", &caller);
         trace.param("id", id);
 
-        let pond_id_str = id.pond_id().to_string();
-
         // Step 1: Get committed records, scoped by pond_id
         let query_start = std::time::Instant::now();
 
@@ -3500,17 +3533,7 @@ impl InnerState {
 
         // Step 2: Get pending records from memory (node-scoped)
         let pending_start = std::time::Instant::now();
-        let records = {
-            self.records
-                .iter()
-                .filter(|record| {
-                    record.part_id == id.part_id()
-                        && record.node_id == id.node_id()
-                        && record.pond_id == pond_id_str
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let records = self.pending_node_records(id).cloned().collect::<Vec<_>>();
         trace.metric("memory_scan_us", pending_start.elapsed().as_micros() as u64);
         trace.metric("pending_count", records.len() as u64);
 
@@ -3736,18 +3759,23 @@ impl InnerState {
         node_factory::create_symlink_node(id, target, state)
     }
 
-    fn pending_records_with_number(
-        &self,
-        id: FileID,
-        version: u64,
-    ) -> impl Iterator<Item = &OplogEntry> {
+    // Imported ponds can share reserved node and partition IDs.
+    fn pending_node_records(&self, id: FileID) -> impl Iterator<Item = &OplogEntry> {
         let pond_id = id.pond_id().to_string();
         self.records.iter().filter(move |record| {
             record.part_id == id.part_id()
                 && record.node_id == id.node_id()
                 && record.pond_id == pond_id
-                && record.version == version as i64
         })
+    }
+
+    fn pending_records_with_number(
+        &self,
+        id: FileID,
+        version: u64,
+    ) -> impl Iterator<Item = &OplogEntry> {
+        self.pending_node_records(id)
+            .filter(move |record| record.version == version as i64)
     }
 
     /// Every record of a file, committed or pending in this transaction,

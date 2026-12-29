@@ -26,9 +26,39 @@ pub fn latest_version_floor(
     partition: &str,
     node: &str,
 ) -> Result<Option<i64>, TLogFSError> {
+    version_floor_where(table, pond, partition, node, |_| true)
+}
+
+/// A raw table read skips rows without a positive stored size. The minimum
+/// version is useful only if this file proves a row satisfies that predicate.
+pub(super) fn table_content_floor(
+    table: &deltalake::DeltaTable,
+    id: FileID,
+) -> Result<Option<i64>, TLogFSError> {
+    version_floor_where(
+        table,
+        &id.pond_id().to_string(),
+        &id.part_id().to_string(),
+        &id.node_id().to_string(),
+        |stats| {
+            stats["nullCount"]["size"] == 0
+                && stats["minValues"]["size"]
+                    .as_i64()
+                    .is_some_and(|size| size > 0)
+        },
+    )
+}
+
+fn version_floor_where(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    node: &str,
+    eligible: impl Fn(&serde_json::Value) -> bool,
+) -> Result<Option<i64>, TLogFSError> {
     let mut floor = None;
-    visit_partition_files(table, pond, partition, |candidate, version, _| {
-        if candidate == node {
+    visit_partition_files(table, pond, partition, |candidate, version, stats| {
+        if candidate == node && eligible(stats) {
             floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
         }
     })?;
@@ -712,17 +742,7 @@ impl InnerState {
         id: FileID,
         mut records: Vec<VersionMetadata>,
     ) -> TinyFSResult<Vec<FileVersionInfo>> {
-        let pond_id = id.pond_id().to_string();
-        records.extend(
-            self.records
-                .iter()
-                .filter(|record| {
-                    record.part_id == id.part_id()
-                        && record.node_id == id.node_id()
-                        && record.pond_id == pond_id
-                })
-                .map(VersionMetadata::from),
-        );
+        records.extend(self.pending_node_records(id).map(VersionMetadata::from));
 
         let record_count = records.len();
         debug!("list_file_versions found {record_count} records for node {id}");

@@ -261,6 +261,7 @@ async fn late_pending_pressure_changes_one_decision_in_the_same_commit() -> anyh
     metrics.reset();
     assert_eq!(tx.commit().await?, None);
     let resumed = metrics.snapshot();
+    assert_eq!(files_read(&resumed, input.node_id()), 1, "{resumed:?}");
     assert_eq!(
         files_read(&resumed, saved[0].id.node_id()),
         1,
