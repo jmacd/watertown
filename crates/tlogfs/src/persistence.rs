@@ -9,7 +9,7 @@ mod startup;
 
 pub use collapse::{COLLAPSE_FANOUT, CollapseStats, CollapsibleSeries};
 pub use commit::ExternalAddAction;
-pub use metadata::latest_version_floor;
+pub use metadata::{latest_version_floor, latest_version_floors};
 
 use self::metadata::{VersionMetadata, file_version_info_from_metadata};
 use self::startup::{Identity, Startup};

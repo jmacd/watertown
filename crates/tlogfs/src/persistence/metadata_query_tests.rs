@@ -434,6 +434,11 @@ async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Re
     commit_rows(&mut persistence, vec![row(id, 11)]).await;
     assert_eq!(floor(&prior)?, Some(3));
     assert_eq!(floor(persistence.table())?, Some(11));
+    for (snapshot, expected) in [(&prior, 3), (persistence.table(), 11)] {
+        let floors = latest_version_floors(snapshot, &pond, &part)?;
+        assert_eq!(floors[&node], expected);
+        assert_eq!(floors[&sibling.node_id().to_string()], 90);
+    }
     Ok(())
 }
 

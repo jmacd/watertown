@@ -27,18 +27,37 @@ pub fn latest_version_floor(
     node: &str,
 ) -> Result<Option<i64>, TLogFSError> {
     let mut floor = None;
-    visit_node_files(table, pond, partition, node, |version, _| {
-        floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+    visit_partition_files(table, pond, partition, |candidate, version, _| {
+        if candidate == node {
+            floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+        }
     })?;
     Ok(floor)
 }
 
-fn visit_node_files(
+/// Sample the pinned snapshot once for a group of unfiltered MAX(version)
+/// lookups in one partition. A node absent from this map still needs a lookup
+/// without a version predicate. Never apply one node's floor to another.
+pub fn latest_version_floors(
     table: &deltalake::DeltaTable,
     pond: &str,
     partition: &str,
-    node: &str,
-    mut visit: impl FnMut(i64, &serde_json::Value),
+) -> Result<HashMap<String, i64>, TLogFSError> {
+    let mut floors = HashMap::new();
+    visit_partition_files(table, pond, partition, |node, version, _| {
+        _ = floors
+            .entry(node.to_owned())
+            .and_modify(|prior: &mut i64| *prior = (*prior).max(version))
+            .or_insert(version);
+    })?;
+    Ok(floors)
+}
+
+fn visit_partition_files(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    mut visit: impl FnMut(&str, i64, &serde_json::Value),
 ) -> Result<(), TLogFSError> {
     // Inspect only cached Add actions. Their order can affect pruning, never
     // the answer. Limit metadata work even for absent or rarely updated nodes.
@@ -60,8 +79,8 @@ fn visit_node_files(
                 file.path()
             ))
         })?;
-        if let Some(version) = single_node_floor(&stats, node) {
-            visit(version, &stats);
+        if let Some((node, version)) = single_node_floor(&stats) {
+            visit(node, version, &stats);
         }
     }
     Ok(())
@@ -71,12 +90,15 @@ fn visit_node_files(
 /// different file can still hide these bytes, so verify the live rows below.
 fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i64>, TLogFSError> {
     let mut files = Vec::new();
-    visit_node_files(
+    let node = id.node_id().to_string();
+    visit_partition_files(
         table,
         &id.pond_id().to_string(),
         &id.part_id().to_string(),
-        &id.node_id().to_string(),
-        |version, stats| {
+        |candidate, version, stats| {
+            if candidate != node {
+                return;
+            }
             let nulls = &stats["nullCount"];
             if let Some(count) = stats["numRecords"].as_u64()
                 && nulls["collapsed_from"] == count
@@ -99,18 +121,18 @@ fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i
     Ok(None)
 }
 
-fn single_node_floor(stats: &serde_json::Value, node: &str) -> Option<i64> {
+fn single_node_floor(stats: &serde_json::Value) -> Option<(&str, i64)> {
     // A nonempty file containing only this node proves at least one row
     // reaches the minimum. A maximum can be a loose upper limit.
+    let node = stats["minValues"]["node_id"].as_str()?;
     if stats["numRecords"].as_u64()? == 0
         || stats["nullCount"]["node_id"].as_u64()? != 0
         || stats["nullCount"]["version"].as_u64()? != 0
-        || stats["minValues"]["node_id"].as_str()? != node
         || stats["maxValues"]["node_id"].as_str()? != node
     {
         return None;
     }
-    stats["minValues"]["version"].as_i64()
+    Some((node, stats["minValues"]["version"].as_i64()?))
 }
 
 #[derive(Deserialize)]
@@ -779,7 +801,7 @@ mod tests {
             "maxValues": {"node_id": "log", "version": 100},
             "nullCount": {"node_id": 0, "version": 0}
         });
-        assert_eq!(single_node_floor(&stats, "log"), Some(4));
+        assert_eq!(single_node_floor(&stats), Some(("log", 4)));
         for (path, value) in [
             ("/numRecords", json!(0)),
             ("/minValues/node_id", json!("index")),
@@ -790,7 +812,7 @@ mod tests {
         ] {
             let mut uncertain = stats.clone();
             *uncertain.pointer_mut(path).expect("fixture field") = value;
-            assert_eq!(single_node_floor(&uncertain, "log"), None, "{path}");
+            assert_eq!(single_node_floor(&uncertain), None, "{path}");
         }
     }
 }
