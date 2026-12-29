@@ -9,6 +9,11 @@ transitions and a record of the failed evaluation together.
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Saved decisions after commit and rollback](#committed-answers-across-a-rejected-write).**
+After a late pressure alarm committed, the hook read one new decision
+file on reopen. When a second hook rejected the alarm, all six original
+decisions remained reusable without replay.
+
 [0042](../0042-executable-factories/README.md) introduced executable factories
 and post-commit work. [0102](../0102-post-commit-monitoring/README.md) uses
 a fresh committed snapshot for read-only monitoring. The existing
@@ -84,12 +89,13 @@ The fixture saves all six decisions on disk and keeps the in-memory
 answers for comparison. The hook resolves each pressure file from its
 directory entry so that looking up the name need not open the series.
 
-The two cases start with the same reading of 40 and the same late 10:
+[Both cases passed at `23748682`](https://github.com/jmacd/watertown/actions/runs/52409619095/job/162118127620)
+on 2026-12-29 UTC. They started with the same reading of 40 and the same late 10.
 
-| Outcome | Required after reopen |
+| Outcome | Observed after reopen |
 |---|---|
-| Commit | The first tick reads one pressure decision file. The next checks the commit tip without opening the sample or any decision file. |
-| [Reject](https://github.com/jmacd/watertown/commit/487a75cba4f1e866d3e8351de8849372316f9ca8) | A second hook reads the pending alarm before failing. Both pressure histories must still have one row. The saved 40 and all six original decisions must remain usable without replay. |
+| Commit | The first tick read one pressure decision file. The next checked the commit tip without opening the sample or any decision file. |
+| [Reject](https://github.com/jmacd/watertown/commit/487a75cba4f1e866d3e8351de8849372316f9ca8) | A second hook read the pending alarm before failing. Both pressure histories still had one row. The saved 40 and all six original decisions remained usable without replay. |
 
 These checks use one prior decision per series. The [10 to 1,000 version
 comparison](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)

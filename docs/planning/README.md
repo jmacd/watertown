@@ -249,7 +249,9 @@ The [0108 transition experiment](0108-five-minute-water-monitoring/README.md#tra
 
 [065](0108-five-minute-water-monitoring/README.md#quiet-tick-cost) compares quiet writes with and without a hook. With three days of readings and 24 committed transitions, reading the ledger took 1.78 seconds of a 2.64-second hook in the debug image. The plain write also slowed down.
 
-The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-reading) confirmed that a pending reading superseded a saved answer and committed with its decision. A repeat tick left all six series unchanged. The [disk-backed comparison](0111-pre-commit-hooks/README.md#committed-answers-across-a-rejected-write) checks reuse after commit and after a second hook rejects the pending alarm.
+The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-reading) confirmed that a pending reading superseded a saved answer and committed with its decision. A repeat tick left all six series unchanged.
+
+**[Disk-backed decisions](0111-pre-commit-hooks/README.md#committed-answers-across-a-rejected-write) · 2026-12-29 UTC.** After commit the hook read one new pressure decision file. After a second hook rejected the pending alarm, all six original answers remained usable without replay.
 
 | No. | First record | Effort | Outcome |
 |---|---|---|---|

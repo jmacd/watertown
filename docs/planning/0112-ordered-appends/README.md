@@ -14,7 +14,8 @@ With six answers saved in memory, a late append required one pressure
 file at all three history sizes. Grouped discovery opened the same
 series files as replay. The second producer uses an
 [0111 hook](../0111-pre-commit-hooks/README.md#a-late-pressure-reading)
-to derive the decision from a pending sample.
+to derive the decision from a pending sample. The [disk-backed follow-up](../0111-pre-commit-hooks/README.md#committed-answers-across-a-rejected-write)
+confirmed reuse after both commit and rollback with one prior decision per series.
 
 **2026-12-28 UTC · [Quiet-tick milestone](#quiet-tick-milestone).**
 [jmacd/watertown#255](https://github.com/jmacd/watertown/pull/255)
@@ -411,7 +412,8 @@ identity inspection keeps the full lookup for comparison.
 The [startup cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
 require the first file to confirm both single-pond snapshots. They
 compare cached opens with standalone inspection as an empty scaffold
-gains a foreign partition and then a local one. CI results are pending.
+gains a foreign partition and then a local one.
+[Both cases passed at `23748682`](https://github.com/jmacd/watertown/actions/runs/52409619095/job/162118127620).
 
 ### Reserving the next version
 
@@ -694,7 +696,8 @@ checks the returned bytes and records the Delta scans and projections.
 Grouping reduces the rows returned to the caller. It can still examine
 every version. One scan can open many objects: [each changed node gets
 its own Parquet file](../../../crates/tlogfs/src/persistence/commit.rs).
-The physical read count remains to be measured.
+The [Steward comparison](#six-decisions-and-their-observation-times)
+measures physical reads with one growing series and five unchanged ones.
 
 `MAX(version)` answers this fixture's question because the writer owns
 the sequence, every append contributes one row and each version is
