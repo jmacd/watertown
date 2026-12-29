@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Reading a native table by path](#reading-a-native-table-by-path).**
+The pressure hook opens its input as a Parquet file. TLogFS now selects
+the latest nonempty revision before fetching its contents. The comparison
+measures this read separately from the explicit table provider.
+
 **2026-12-29 UTC · [Explicit latest-version reads](#explicit-latest-version-reads).**
 The provider opened one pressure file at all three history sizes for
 `LatestVersion`. This selects one physical version, which can contain
@@ -873,6 +878,31 @@ this read even though the greatest timestamp was 2,000.
 The [metadata cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
 cover an empty occurrence sharing a version with a payload, a missing
 legacy size, a pending append, a covering merge and an invalid size.
+
+### Reading a native table by path
+
+**2026-12-29 UTC · [TLogFS change](https://github.com/jmacd/watertown/commit/bbc5d9d89f14a40af9ee27cdaa40bd9decb8e908).**
+The [pressure hook](../../../crates/steward/src/guard/series_identity/tests/pre_commit.rs)
+uses `read_table_as_batch` for the sample. On a cache miss the
+[raw reader](../../../crates/tlogfs/src/persistence.rs) used to load every
+revision's contents and keep the first record with a positive stored
+size, ordered by decreasing version and then modification time.
+
+The reader now applies `size > 0` while locating the revision and again
+when fetching its payload. An empty override cannot establish a useful
+minimum. The [file statistics](../../../crates/tlogfs/src/persistence/metadata.rs)
+must show no missing sizes and a positive minimum size before the reader
+can skip older versions. Without that evidence it searches all eligible
+revisions. A closed pending append above the allocator's committed
+maximum can supply the bytes directly. Other pending rows compete with
+the committed result in the same order as before.
+
+The [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
+now opens `/alerts/pressure.series` by path in a fresh transaction.
+The target is one pressure file at each history size. The hook also
+counts its sample file separately from the decision file on reopen.
+Byte series still concatenate their live contents, and all-versions SQL
+still sees the complete table history.
 
 ### Conditions for reusing a lookup
 
