@@ -10,7 +10,7 @@ use sprintr_prototype::{Instrument, ProcessRecording, is_writing, span};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, RwLock};
 use std::{any::Any, fs, path::Path};
-use utilities::recording::{active, best_effort, failure, incomplete};
+use utilities::recording::{active, best_effort, failure, incomplete, redact_credentials};
 
 #[cfg(unix)]
 pub(super) mod spool;
@@ -42,7 +42,19 @@ impl log::Log for Outputs {
         if let Some(gate) = best_effort(self.capture.active.read())
             && *gate
         {
-            _ = best_effort(self.capture.bridge.record(r));
+            let message = r.args().to_string();
+            let message = redact_credentials(&message);
+            _ = best_effort(
+                self.capture.bridge.record(
+                    &log::Record::builder()
+                        .metadata(r.metadata().clone())
+                        .file(r.file())
+                        .module_path(r.module_path())
+                        .line(r.line())
+                        .args(format_args!("{message}"))
+                        .build(),
+                ),
+            );
         }
     }
     fn flush(&self) {
@@ -150,11 +162,28 @@ fn configure() -> Result<usize> {
     Ok(depth)
 }
 
-fn execute<T>(
+/// Clap prints the original diagnostic and exits after the recorder drains.
+/// Put the error category in the exception, never the rejected input.
+pub(super) fn cli_result(error: &clap::Error) -> Result<()> {
+    sprintr_prototype::attributes! {
+        /// Clap's classification of a rejected invocation
+        usage_error: str = "watertown.command.usage_error";
+    }
+    if error.exit_code() == 0 {
+        return Ok(());
+    }
+    Err(sprintr_prototype::reason!(
+        "CLI usage error: {}",
+        usage_error = format!("{:?}", error.kind())
+    )
+    .into())
+}
+
+fn execute(
     recorder: Result<ProcessRecording>,
     log_capture: Option<Arc<LogCapture>>,
-    work: impl FnOnce() -> T,
-) -> (T, Result<()>) {
+    work: impl FnOnce() -> Result<()>,
+) -> (Result<()>, Result<()>) {
     let recorder = match recorder {
         Ok(recorder) => recorder,
         Err(error) => return (work(), Err(error.context("start recording"))),
@@ -169,7 +198,7 @@ fn execute<T>(
         incomplete("pond span start was not accepted");
     }
     let command = root.in_scope(work);
-    root.end();
+    let command = root.finish(command);
     if let Some(logs) = log_capture
         && let Some(mut gate) = best_effort(logs.active.write())
     {

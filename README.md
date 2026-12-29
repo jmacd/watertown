@@ -65,7 +65,7 @@ contains the command's spans, rollup decisions and DataFusion tasks using its
 For a series of commands on Unix, set `POND_SPRINTR_ROOT` to an existing
 directory with mode `0700`. Each invocation writes a unique directory
 with `manifest.json` and `capture/`. This is how the [test runner](testsuite/README.md#inspect-sprintr-recordings)
-keeps recordings. The manifest includes the full command line. The caller
+keeps recordings. The manifest includes the command line. The caller
 manages retention. `POND_SPRINTR_DIR` takes precedence over this setting;
 both take precedence over automatic service recording.
 
@@ -90,11 +90,10 @@ overwriting anything. If publication fails, the diagnostic names the
 hidden staging directory that still holds the recording. Never retry
 a mutation just to recover its log.
 
-For `pond run`, filter `watertown.run.outcome` by `ok` or `err`. In a
-detailed recording, follow `watertown.run.outcome.error` to the failure
-and `exception.cause` to its source. These diagnostics can include file
-paths and factory names. Automatic service recordings keep only the
-status for this field.
+The root `pond` span records the command's `span.outcome`. For `pond run`,
+filter `watertown.run.outcome` by `ok` or `err`. Follow
+`watertown.run.outcome.error` to the failure and `exception.cause` to its
+source. These diagnostics can include file paths and factory names.
 
 For a Steward transaction, follow `watertown.transaction` back to the
 begin record with its pond ID, transaction ID and snapshot or proposed
@@ -111,6 +110,21 @@ without running factories. An automatic factory's child write links to
 the parent's begin record through `watertown.transaction.parent`; match
 `watertown.post_commit.execution_sequence` within that parent to see the
 factory result separately from the child's data result.
+
+For repeated work, start with the decision and check the resulting work:
+
+| Question | Sprintr fields |
+|---|---|
+| Which `apply` document failed? | Match `watertown.apply.source` and the zero-based `watertown.apply.document` across `watertown.apply.phase` and `watertown.apply.outcome`. A validated document can still belong to a rejected batch. |
+| Did `exec` write anything back? | `watertown.exec.decision` explains rejection, no change or staging. Each `watertown.exec.write` names an output and the bytes written. Check `watertown.transaction.outcome` for the commit. |
+| Did `pond cat` look up a node twice? | Group `watertown.oplog.phase` by `watertown.requested_by`. Compare the file, transaction and snapshot on distinct requests under `inspect cat input` and `resolve table provider`. |
+| How many query rows reached `pond cat`? | Read `watertown.cat.rows` and `watertown.cat.batches` on the final formatter event. `watertown.cat.outcome` distinguishes `complete` from `failed`; a failed count describes rows consumed before the error. |
+| Why did ingestion stop at this byte? | `watertown.ingest.decision` gives the selected range and `watertown.ingest.deferred_bytes`. Match the range to `watertown.ingest.versions_staged`, then check the transaction outcome. |
+| Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |
+| Why did an export scan earlier rows? | Compare `watertown.export.changed_since` with `watertown.export.rewrite_from` in Unix seconds. |
+| Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` |
+| Which series did maintenance select? | `watertown.pack.decision` and `watertown.pack.reason` by `watertown.file.id`; a published pack has `watertown.pack.index`. |
+| What did replication transfer? | Follow `watertown.replication.remote` to the operation. Match `watertown.push.object` to `watertown.pull.object` by content address; `watertown.push.effect` distinguishes created and existing payloads. |
 
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in
@@ -133,10 +147,11 @@ A failed command can still have a complete recording. Collect only
 manifests with `complete: true`. Skip hidden staging directories and
 directories containing `INCOMPLETE`. Treat all recordings as private.
 
-Automatic capture uses threaded Parquet without native stacks or imported
-`log` messages. It omits argv, provider URLs, column descriptions, filter
-text, file paths and I/O error details. Explicit `POND_SPRINTR_DIR` takes
-precedence and keeps the full diagnostic settings described below.
+Automatic and `POND_SPRINTR_ROOT` captures use the same threaded Parquet
+recorder without native stacks or imported `log` messages. Both include
+argv, provider URLs, column descriptions, filters, paths and failure causes.
+Explicit `POND_SPRINTR_DIR` takes precedence and supports the additional
+settings below.
 
 At 256 directories or 1 GiB of files per instance, `pond` warns and skips
 new automatic captures. It counts unfinished directories and never removes
@@ -173,9 +188,11 @@ cargo run --locked --manifest-path sprintr/crates/sprintr-otap/Cargo.toml \
 The sum is `75.0`. In **Trace waterfall**, choose `AggregateExec [partition 0]`
 to zoom from the whole query to one operator and its recorded metrics.
 Hover a span to see the named attributes on its ancestor chain; **A** pins
-the overlay. New recordings put the original argv (including the executable)
-on `pond cat` as `process.command_args: [string]`. Arguments, including SQL
-and URL parameters, are recorded verbatim; protect recordings accordingly.
+the overlay. `pond cat` records argv (including the executable) as
+`process.command_args: [string]`. The recorder masks credential options
+such as `--secret-access-key`, URL user information and common token and
+signature parameters. Keep secrets out of SQL, positional arguments and
+free-form log messages. Protect the recordings as private data.
 TinyFS file operations carry `watertown.file.path`, `watertown.file.id`, and
 `watertown.file.entry_type` for the node actually resolved. Direct host opens
 have a path but no fabricated TinyFS identity.

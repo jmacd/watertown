@@ -12,9 +12,39 @@
 
 use cmd::common::ShipContext;
 use provider::registry::ExecutionContext;
+use sprintr_prototype::{Argument, Instrument, Logger, Message, Renderer, span};
+use std::collections::BTreeMap;
 use steward::PondUserMetadata;
 use tempfile::TempDir;
 use tlogfs::FactoryRegistry;
+
+fn exec_records(work: impl Future<Output = ()>) -> Vec<BTreeMap<String, Argument>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut logger = Logger::new(Vec::new());
+    logger.start().unwrap();
+    logger.with_default(|| span!("exec fixture").in_scope(|| runtime.block_on(work)));
+    let mut reader = Renderer::default();
+    let mut records = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event.unwrap();
+        _ = reader.render(&event).unwrap();
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        let fields: BTreeMap<_, _> = statement
+            .refs
+            .iter()
+            .flatten()
+            .filter(|(key, _)| key.starts_with("watertown.exec."))
+            .map(|(key, binding)| (key.clone(), event.args[binding.argument].clone()))
+            .collect();
+        if !fields.is_empty() {
+            records.push(fields);
+        }
+    }
+    records
+}
 
 async fn setup_test_ship() -> (ShipContext, TempDir) {
     let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
@@ -112,14 +142,38 @@ outputs: ["/data/out.txt"]
     _ = tx.commit().await.expect("commit transaction");
 }
 
-#[tokio::test]
+#[test]
 #[cfg_attr(not(target_os = "linux"), ignore)]
-async fn exec_factory_nonzero_exit_leaves_pond_unchanged() {
+fn exec_factory_nonzero_exit_leaves_pond_unchanged() {
+    let records = exec_records(fail_after_staged_write());
+    let values = |key: &str| {
+        records
+            .iter()
+            .filter_map(|row| row.get(key).cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values("watertown.exec.output_specs"),
+        [Argument::Unsigned(1)]
+    );
+    assert_eq!(
+        values("watertown.exec.existing_outputs"),
+        [Argument::Unsigned(0)]
+    );
+    assert_eq!(
+        values("watertown.exec.decision"),
+        [Argument::String("discard_on_exit".into())]
+    );
+    assert_eq!(values("watertown.exec.exit_code"), [Argument::Unsigned(42)]);
+    assert!(values("watertown.exec.write").is_empty());
+}
+
+async fn fail_after_staged_write() {
     let (ship_context, _temp_dir) = setup_test_ship().await;
 
     let config_yaml = r#"
 program: /bin/sh
-args: ["-c", "echo should not be committed > data/out.txt; exit 1"]
+args: ["-c", "mkdir -p data && printf staged > data/out.txt && printf staged | cmp -s - data/out.txt && exit 42"]
 inputs: []
 outputs: ["/data/out.txt"]
 "#;
@@ -164,19 +218,24 @@ outputs: ["/data/out.txt"]
     .await
     .expect("initialize exec factory");
 
-    let result = FactoryRegistry::execute::<tlogfs::TLogFSError>(
+    let result = FactoryRegistry::execute::<provider::registry::FactoryError>(
         "exec",
         config_yaml.as_bytes(),
         context,
         ExecutionContext::pond_readwriter(vec![]),
     )
+    .instrument_result(span!("execute exec"))
     .await;
 
+    let cause = result.expect_err("child exit must fail the factory");
     assert!(
-        result.is_err(),
-        "a nonzero exit must fail execute(), not commit a partial output"
+        cause.to_string().contains("exited with exit status: 42;"),
+        "the child must verify its staged write first: {cause}"
     );
-    assert!(!root.exists("/data/out.txt").await);
+    assert!(matches!(
+        root.get_node_path("/data/out.txt").await,
+        Err(tinyfs::Error::NotFound(path)) if path == std::path::Path::new("/data/out.txt")
+    ));
 }
 
 #[tokio::test]
@@ -368,9 +427,29 @@ outputs: ["/reports/"]
     assert_eq!(surviving, b"prior report, must survive");
 }
 
-#[tokio::test]
+#[test]
 #[cfg_attr(not(target_os = "linux"), ignore)]
-async fn exec_factory_series_output_appends_across_multiple_runs() {
+fn exec_factory_series_output_appends_across_multiple_runs() {
+    let records = exec_records(append_twice());
+    let writes: Vec<_> = records
+        .iter()
+        .filter(|row| row.contains_key("watertown.exec.write"))
+        .collect();
+    assert_eq!(writes.len(), 2);
+    for row in writes {
+        assert_eq!(
+            row["watertown.exec.write"],
+            Argument::String("append".into())
+        );
+        assert_eq!(
+            row["watertown.exec.output"],
+            Argument::String("/accounting/journal.ledger".into())
+        );
+        assert_eq!(row["watertown.exec.bytes_written"], Argument::Unsigned(10));
+    }
+}
+
+async fn append_twice() {
     let (ship_context, _temp_dir) = setup_test_ship().await;
 
     // Each run only ever appends one more line. `series_outputs` maps this

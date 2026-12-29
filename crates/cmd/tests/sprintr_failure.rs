@@ -5,6 +5,57 @@
 use sprintr_prototype::{Logger, buffer::HeapBuffer, span};
 use std::{fs, io, process::Command};
 
+#[test]
+fn root_completion_distinguishes_usage_from_command_errors_and_successful_exits() {
+    use sprintr_prototype::{Argument, Message};
+
+    let root = tempfile::tempdir().unwrap();
+    for (name, args, code) in [
+        ("help", &["--help"][..], 0),
+        ("version", &["--version"], 0),
+        ("usage", &["not-a-command"], 2),
+        ("failure", &["list", "/"], 1),
+    ] {
+        let dest = root.path().join(name);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pond"));
+        _ = command
+            .env_remove("POND_SPRINTR_DIR")
+            .env_remove("POND_SPRINTR_ROOT")
+            .env_remove("POND_SPRINTR_LOG")
+            .env("POND", root.path().join("absent"))
+            .env("POND_SPRINTR_WRITER", "legible")
+            .env("POND_SPRINTR_STACK_DEPTH", "0")
+            .args(args);
+        let baseline = command.output().unwrap();
+        let recorded = command.env("POND_SPRINTR_DIR", &dest).output().unwrap();
+        assert_eq!(recorded.status.code(), Some(code));
+        assert_eq!(recorded.status, baseline.status);
+        assert_eq!(recorded.stdout, baseline.stdout);
+        if code == 2 {
+            assert_eq!(recorded.stderr, baseline.stderr);
+        }
+        let events: Vec<Message> = serde_json::Deserializer::from_reader(
+            fs::File::open(dest.join("sprintr.jsonl")).unwrap(),
+        )
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+        let end = events.last().unwrap();
+        let status = if code == 0 { "ok" } else { "err" };
+        assert_eq!(end.args, [Argument::String(status.into())]);
+        let target = end.context.get("span.outcome.error");
+        assert_eq!(target.is_some(), code != 0);
+        if let Some(target) = target {
+            let key = target.entity.split_once("#/defs/").unwrap().1;
+            let cause = events.iter().find(|e| e.defs.contains_key(key)).unwrap();
+            assert_eq!(
+                cause.args == [Argument::String("InvalidSubcommand".into())],
+                code == 2
+            );
+        }
+    }
+}
+
 /// A missing host input rejects the request before launching a process,
 /// even on hosts without bubblewrap.
 #[test]

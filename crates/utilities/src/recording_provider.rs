@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::recording::{
-    active, best_effort, detail, execution_guid, file, file_path, operator_name, provider_instance,
-    restricted, scan_filters, scan_limit, scan_projection, table_provider,
+    active, best_effort, execution_guid, file, file_path, operator_name, provider_instance,
+    redact_credentials, scan_filters, scan_limit, scan_projection, table_provider,
 };
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -68,10 +68,7 @@ pub(super) fn target(provider: &Arc<dyn TableProvider>) -> Option<&GlobalEntityR
         .map(|p| &p.entity.target)
 }
 
-fn observe(
-    inner: Arc<dyn TableProvider>,
-    url: &impl fmt::Display,
-) -> io::Result<Arc<dyn TableProvider>> {
+fn observe(inner: Arc<dyn TableProvider>, url: &str) -> io::Result<Arc<dyn TableProvider>> {
     if inner.is::<ObservedProvider>() {
         return Ok(inner);
     }
@@ -92,18 +89,23 @@ fn observe(
             } else {
                 "TableProvider"
             };
-            let mut metadata = serde_json::json!({
-                "display.name": kind, "table_type": inner.table_type().to_string()
-            });
-            if !restricted() {
-                let columns: Vec<_> = inner.schema().fields().iter().map(|f| {
+            let columns: Vec<_> = inner
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| {
                     serde_json::json!({
-                        "name":f.name(),"type":f.data_type().to_string(),"nullable":f.is_nullable()
+                        "name": f.name(),
+                        "type": f.data_type().to_string(),
+                        "nullable": f.is_nullable(),
                     })
-                }).collect();
-                metadata["display.name"] = format!("{kind}: {url}").into();
-                metadata["columns"] = columns.into();
-            }
+                })
+                .collect();
+            let metadata = serde_json::json!({
+                "display.name": format!("{kind}: {url}"),
+                "table_type": inner.table_type().to_string(),
+                "columns": columns,
+            });
             let target = table_provider.publish(execution_guid(), metadata)?;
             let role = provider_instance.context(&target)?;
             e.insert(LiveProvider {
@@ -131,20 +133,18 @@ pub(super) fn resolved(
     event_time_lo: Option<i64>,
     version_gt: Option<i64>,
 ) -> io::Result<Arc<dyn TableProvider>> {
-    let provider = observe(inner, url)?;
+    let raw = url.to_string();
+    let url = redact_credentials(&raw);
+    let provider = observe(inner, &url)?;
     let _provider = role(&provider)
         .ok_or_else(|| io::Error::other("missing provider recording role"))?
         .enter();
-    let url = if restricted() {
-        "[omitted]".into()
-    } else {
-        url.to_string()
-    };
+    let url = url.as_ref();
     info!("resolved table provider for {url:s}");
     for (path, id) in inputs {
         info!(
             "provider input {} is {}",
-            file_path = detail(&path),
+            file_path = path.as_str(),
             file = id.as_str()
         );
     }
@@ -186,13 +186,7 @@ impl ObservedProvider {
             .filters()
             .unwrap_or_default()
             .iter()
-            .map(|filter| {
-                if restricted() {
-                    "[omitted]".into()
-                } else {
-                    filter.to_string()
-                }
-            })
+            .map(|filter| redact_credentials(&filter.to_string()).into_owned())
             .collect();
         let owner = self.entity.role.in_scope(|| {
             span!(
@@ -350,13 +344,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_identity_and_resolution_keep_noncredential_options() {
+        let mut logger = sprintr_prototype::Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _provider = resolved(
+                table(),
+                &"csv:///readings?delimiter=;&token=do-not-record",
+                std::iter::empty(),
+                None,
+                None,
+            )
+            .unwrap();
+        });
+        let output = String::from_utf8(logger.into_inner()).unwrap();
+        assert!(!output.contains("do-not-record"));
+        assert_eq!(output.matches("csv:///readings?delimiter=;").count(), 2);
+    }
+
+    #[test]
     fn cached_instance_keeps_its_identity_across_registrations() {
         let mut logger = sprintr_prototype::Logger::new(Vec::new());
         logger.start().unwrap();
         logger.with_default(|| {
             let inner = table();
-            let a = observe(Arc::clone(&inner), &"first").unwrap();
-            let b = observe(Arc::clone(&inner), &"other alias").unwrap();
+            let a = observe(Arc::clone(&inner), "first").unwrap();
+            let b = observe(Arc::clone(&inner), "other alias").unwrap();
             assert!(Arc::ptr_eq(&a, &b));
             let id = |p: &Arc<dyn TableProvider>| {
                 p.downcast_ref::<ObservedProvider>()
@@ -367,8 +380,8 @@ mod tests {
             };
             let first = id(&a);
             drop((a, b));
-            assert_eq!(id(&observe(inner, &"again").unwrap()), first);
-            assert_ne!(id(&observe(table(), &"first").unwrap()), first);
+            assert_eq!(id(&observe(inner, "again").unwrap()), first);
+            assert_ne!(id(&observe(table(), "first").unwrap()), first);
         });
     }
 
@@ -385,7 +398,7 @@ mod tests {
             span!("query").in_scope(|| {
                 let plan = empty();
                 let scan = |provider: Arc<dyn TableProvider>| {
-                    let observed = observe(provider, &"same URL").unwrap();
+                    let observed = observe(provider, "same URL").unwrap();
                     let _ = futures::executor::block_on(
                         observed
                             .downcast_ref::<ObservedProvider>()

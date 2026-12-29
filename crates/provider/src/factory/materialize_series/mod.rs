@@ -45,6 +45,29 @@ use std::sync::Arc;
 use tinyfs::Result as TinyFSResult;
 use tinyfs::ResultExt;
 
+mod trace {
+    utilities::sprintr::attributes! {
+        /// Append-only destination series
+        pub(super) target: str = "watertown.materialize.target";
+        /// Source checkpoint decision before scanning
+        pub(super) decision: str = "watertown.materialize.decision";
+        /// Evidence used to choose the source plan
+        pub(super) reason: str = "watertown.materialize.reason";
+        /// Prior source leaves lost or changed
+        pub(super) removed: u64 = "watertown.materialize.removed_leaves";
+        /// Result of publishing progress and any new output
+        pub(super) outcome: str = "watertown.materialize.outcome";
+        /// Rows appended to the target
+        pub(super) rows: u64 = "watertown.materialize.rows_written";
+    }
+    utilities::sprintr::instruments! {
+        /// Lower bound of the historical prefix check, in Unix microseconds
+        pub(super) verify_from: gauge<i64> = "watertown.materialize.verify_from", unit = "us";
+        /// Target watermark projected to Unix microseconds for progress reporting
+        pub(super) watermark: gauge<i64> = "watertown.materialize.watermark", unit = "us";
+    }
+}
+
 /// Subcommands, mirroring the ingest factories so `pond run <node> push`
 /// works uniformly across everything a tick invokes.
 #[derive(Debug, Parser)]
@@ -453,15 +476,37 @@ enum SourceChange {
     Verify {
         lower_us: Option<i64>,
         removed: Vec<String>,
+        reason: &'static str,
     },
 }
 
 impl SourceChange {
-    fn full() -> Self {
+    fn full(reason: &'static str) -> Self {
         Self::Verify {
             lower_us: None,
             removed: Vec::new(),
+            reason,
         }
+    }
+
+    fn record(&self, target: &str, empty: bool) {
+        let (decision, reason) = match self {
+            Self::Unchanged => ("skip", "exact_checkpoint"),
+            Self::Append => ("append", "newer_source"),
+            Self::Verify { reason, .. } if empty => ("bootstrap", *reason),
+            Self::Verify {
+                reason,
+                lower_us: Some(_),
+                ..
+            } => ("verify_tail", *reason),
+            Self::Verify { reason, .. } => ("verify_history", *reason),
+        };
+        utilities::pond_trace_event!(
+            "materialize {}: {} ({})",
+            trace::target = target,
+            trace::decision = decision,
+            trace::reason = reason
+        );
     }
 }
 
@@ -505,22 +550,32 @@ fn source_change(
     watermark_us: Option<i64>,
     matching_axis: bool,
 ) -> TinyFSResult<SourceChange> {
-    let Some(prior) = prior.filter(|prior| prior.recipe == recipe && prior.target == target) else {
-        return Ok(SourceChange::full());
+    let Some(prior) = prior else {
+        return Ok(SourceChange::full("no_checkpoint"));
     };
+    if prior.recipe != recipe {
+        return Ok(SourceChange::full("recipe_changed"));
+    }
+    if prior.target != target {
+        return Ok(SourceChange::full("target_changed"));
+    }
     let (Some(before), Some(now)) = (prior.lineage.as_ref(), lineage) else {
-        return Ok(SourceChange::full());
+        return Ok(SourceChange::full("missing_lineage"));
     };
     if before == now {
         return Ok(SourceChange::Unchanged);
     }
-    if watermark_us.is_none()
-        || !matching_axis
-        || !before.timestamp_local
-        || !now.timestamp_local
-        || before.recipe_identity != now.recipe_identity
-    {
-        return Ok(SourceChange::full());
+    if watermark_us.is_none() {
+        return Ok(SourceChange::full("no_watermark_hint"));
+    }
+    if !matching_axis {
+        return Ok(SourceChange::full("time_axis_mismatch"));
+    }
+    if !before.timestamp_local || !now.timestamp_local {
+        return Ok(SourceChange::full("nonlocal_source"));
+    }
+    if before.recipe_identity != now.recipe_identity {
+        return Ok(SourceChange::full("source_recipe_changed"));
     }
     // Two versions of the same file can contain identical bytes and bounds.
     // Their rows contribute twice; comparison by content identity alone
@@ -562,6 +617,7 @@ fn source_change(
                 return Ok(SourceChange::Verify {
                     lower_us: None,
                     removed,
+                    reason: "unbounded_addition",
                 });
             }
         }
@@ -570,6 +626,7 @@ fn source_change(
         return Ok(SourceChange::Verify {
             lower_us: None,
             removed,
+            reason: "unbounded_removal",
         });
     }
     if let Some((removed_lo, _)) = removed_extent {
@@ -577,10 +634,11 @@ fn source_change(
         return Ok(SourceChange::Verify {
             lower_us: Some(lo.saturating_sub(1)),
             removed,
+            reason: "removed_or_replaced",
         });
     }
     let Some((lo, hi)) = extent else {
-        return Ok(SourceChange::full());
+        return Ok(SourceChange::full("unknown_extent"));
     };
     let prior = SettledState::try_new(watermark_us, watermark_us, RepairPolicy::reject())
         .map_other_context("materialize-series: prior frontier")?;
@@ -594,6 +652,7 @@ fn source_change(
         Err(_) => Ok(SourceChange::Verify {
             lower_us: Some(lo.saturating_sub(1)),
             removed: Vec::new(),
+            reason: "overlaps_watermark",
         }),
     }
 }
@@ -730,6 +789,12 @@ pub async fn execute(
     config.validate()?;
 
     if let Some(MaterializeSubcommand::Pull) = parse_command(ctx)?.command {
+        utilities::pond_trace_event!(
+            "materialize {}: {} ({})",
+            trace::target = config.target.as_str(),
+            trace::decision = "skip",
+            trace::reason = "pull"
+        );
         info!("materialize-series: 'pull' is a no-op (rows only flow source -> target)");
         return Ok(());
     }
@@ -772,6 +837,7 @@ pub async fn execute(
         hint,
         matching_axis,
     )?;
+    change.record(&config.target, versions.is_empty());
     if matches!(change, SourceChange::Unchanged) {
         debug!(
             "materialize-series: {} and its exact source snapshot are unchanged",
@@ -802,7 +868,27 @@ pub async fn execute(
         .data_type()
         .clone();
     let watermark = read_watermark(&context, &config, &versions, &source_time_type).await?;
-    if let (Some(watermark), SourceChange::Verify { lower_us, removed }) = (&watermark, &change) {
+    if let (
+        Some(watermark),
+        SourceChange::Verify {
+            lower_us, removed, ..
+        },
+    ) = (&watermark, &change)
+    {
+        if let Some(lower) = lower_us {
+            utilities::pond_trace_event!(
+                "verify {} from {} us, {} removed leaves",
+                trace::target = config.target.as_str(),
+                trace::verify_from = *lower,
+                trace::removed = removed.len() as u64
+            );
+        } else {
+            utilities::pond_trace_event!(
+                "verify all of {}, {} removed leaves",
+                trace::target = config.target.as_str(),
+                trace::removed = removed.len() as u64
+            );
+        }
         context.context.record_materialization_verification();
         if lower_us.is_none() {
             context.context.record_non_incremental_plan();
@@ -879,6 +965,13 @@ pub async fn execute(
         .map_err(|e| tinyfs::Error::Other(format!("materialize-series: sort: {e}")))?;
     let root = context.root().await?;
     let after = watermark.as_ref().map(scalar_event_time_us).transpose()?;
+    if let Some(value) = after {
+        utilities::pond_trace_event!(
+            "materialize {} after watermark {} us",
+            trace::target = config.target.as_str(),
+            trace::watermark = value
+        );
+    }
     // The frame already enforces the exact predicate. A second microsecond-only
     // publication boundary would reject valid nanosecond rows in the same bin.
     let publication_after = if matches!(
@@ -944,6 +1037,16 @@ pub async fn execute(
             .await
             .map_other_context("materialize-series: publish source checkpoint")?;
     }
+    utilities::pond_trace_event!(
+        "materialize {}: {}, {} rows",
+        trace::target = config.target.as_str(),
+        trace::outcome = if outcome.output.is_some() {
+            "appended"
+        } else {
+            "progress_only"
+        },
+        trace::rows = outcome.metrics.rows_written
+    );
     match outcome.output {
         Some(output) => info!(
             "materialize-series: appended {} row(s) in {} batch(es) to {} covering [{}, {}], peak batch {} row(s)",
@@ -1246,6 +1349,46 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_recording_separates_reuse_from_a_changed_target() {
+        use utilities::sprintr::{Argument, Logger, Message, span};
+        let prior = SourceCheckpoint {
+            format: 1,
+            recipe: "r".into(),
+            target: "original".into(),
+            lineage: Some(lineage(vec![leaf("a:1", Some((0, 9)))])),
+        };
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _root = span!("materialize").enter();
+            for target in ["original", "replaced"] {
+                source_change(
+                    Some(&prior),
+                    "r",
+                    target,
+                    prior.lineage.as_ref(),
+                    Some(9),
+                    true,
+                )
+                .unwrap()
+                .record("/out", false);
+            }
+        });
+        let choices: Vec<_> = serde_json::Deserializer::from_slice(&logger.into_inner())
+            .into_iter::<Message>()
+            .map(|e| e.unwrap().args)
+            .filter(|args| args.first() == Some(&Argument::String("/out".into())))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ["/out", "skip", "exact_checkpoint"].map(|s| Argument::String(s.into())),
+                ["/out", "verify_history", "target_changed"].map(|s| Argument::String(s.into())),
+            ]
+        );
+    }
+
+    #[test]
     fn removed_source_leaves_bound_verification_by_their_range() {
         let prior = |leaves| SourceCheckpoint {
             format: 1,
@@ -1263,7 +1406,9 @@ mod tests {
         )
         .unwrap()
         {
-            SourceChange::Verify { lower_us, removed } => (lower_us, removed.len()),
+            SourceChange::Verify {
+                lower_us, removed, ..
+            } => (lower_us, removed.len()),
             _ => panic!("a removed leaf must be verified"),
         };
         let old = leaf("a:1", Some((0, 9)));

@@ -15,6 +15,43 @@ use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use steward::REMOTE_MOUNT_PATH_PREFIX;
 
+mod trace {
+    utilities::sprintr::attributes! {
+        /// Destination kind: mirror or graft
+        pub(super) destination: str = "watertown.pull.destination";
+        /// Local graft pin or mirror acknowledgement used as the prior frontier
+        pub(super) previous: str = "watertown.pull.previous_tip";
+        /// Tip in the consumer acknowledgement, independent of a graft pin
+        pub(super) acknowledged: str = "watertown.pull.acknowledged_tip";
+        /// Snapshot selected by the remote publication
+        pub(super) remote: str = "watertown.pull.remote_tip";
+        /// Publication identity comparison, including the manifest and publication record
+        pub(super) comparison: str = "watertown.pull.acknowledgement";
+        /// Action selected for the destination
+        pub(super) decision: str = "watertown.pull.decision";
+        /// Size of the commit window passed to the destination
+        pub(super) commits: u64 = "watertown.pull.commits";
+        /// Whether the fetched manifest describes a snapshot or a delta
+        pub(super) manifest: str = "watertown.pull.manifest";
+    }
+
+    pub(super) fn apply(action: &str, graph: &steward::FetchedGraph) {
+        utilities::pond_trace_event!(
+            "pull {} at {}: {} manifest, {} commits",
+            decision = action,
+            remote = graph
+                .tip
+                .map_or_else(|| "empty".to_owned(), |tip| tip.to_hex()),
+            manifest = if graph.manifest_complete {
+                "snapshot"
+            } else {
+                "delta"
+            },
+            commits = graph.commits.len() as u64
+        );
+    }
+}
+
 /// Pull from `name`, or from every remote in `pull`/`both` mode when `name`
 /// is `None`.  Each remote is processed independently.
 pub async fn pull_command(ship_context: &ShipContext, name: Option<String>) -> Result<()> {
@@ -77,7 +114,17 @@ async fn pull_command_inner(
     // makes a routine throttle look like an outage.
     let mut failures: Vec<String> = Vec::new();
     for name in targets {
-        if let Err(e) = pull_one(&mut ship, &name, rebuild_graft, suppress_post_commit).await {
+        // Keep the per-remote transaction future out of the tracing wrapper's stack frame.
+        if let Err(e) = utilities::pond_trace_await!(
+            Box::pin(pull_one(
+                &mut ship,
+                &name,
+                rebuild_graft,
+                suppress_post_commit
+            )),
+            "pull from {}",
+            utilities::recording::remote_name = name.as_str()
+        ) {
             log::error!("[ERR] pull {}: {}", name, e);
             failures.push(format!("{}: {}", name, e));
         }
@@ -195,6 +242,24 @@ async fn pull_position(
     } else {
         exact_ack
     };
+    utilities::pond_trace_event!(
+        "pull {}: prior {}, remote {}, acknowledgement {} for {}",
+        trace::destination = if graft.is_some() { "graft" } else { "mirror" },
+        trace::previous = previous.map_or_else(|| "none".to_owned(), |tip| tip.to_hex()),
+        trace::remote = remote_state
+            .as_ref()
+            .map_or_else(|| "empty".to_owned(), |s| s.snapshot_tip.to_hex()),
+        trace::comparison = if exact_ack {
+            "exact"
+        } else if acknowledged.is_none() {
+            "missing"
+        } else {
+            "different"
+        },
+        trace::acknowledged = acknowledged
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |s| s.snapshot_tip.to_hex())
+    );
     Ok(PullPosition {
         previous,
         pinned,
@@ -255,6 +320,15 @@ async fn authenticate_exact_identity_noop(
             .await
             .map_err(|e| anyhow!("restore consumer acknowledgement for `{name}`: {e}"))?;
     }
+    utilities::pond_trace_event!(
+        "pull {} at {}",
+        trace::decision = if position.exact_ack {
+            "unchanged"
+        } else {
+            "restore_ack"
+        },
+        trace::remote = state.snapshot_tip.to_hex()
+    );
     log::info!(
         "[OK] pull {name} already up to date (tip={})",
         state.snapshot_tip
@@ -547,6 +621,7 @@ async fn pull_import(
         .await?;
     }
     if graph.tip.is_none() {
+        utilities::pond_trace_event!("pull {}", trace::decision = "empty");
         log::info!(
             "pull {}: remote ref `main` is empty; nothing to import",
             name
@@ -557,6 +632,14 @@ async fn pull_import(
     let pinned_tip = graph
         .tip
         .ok_or_else(|| anyhow!("imported graph from `{}` has no tip commit", name))?;
+    trace::apply(
+        if rebuild_graft {
+            "replace_graft"
+        } else {
+            "import_graft"
+        },
+        &graph,
+    );
     let outcome = if rebuild_graft {
         steward::replace_graft(ship_ref, remote, &graph, foreign_uuid7, name, mount_path).await
     } else {
@@ -637,6 +720,7 @@ async fn pull_mirror(
     };
     require_fast_forward(&graph, name, position.previous).await?;
     if graph.tip.is_none() {
+        utilities::pond_trace_event!("pull {}", trace::decision = "empty");
         log::info!(
             "pull {}: remote ref `main` is empty; nothing to rebuild",
             name
@@ -654,6 +738,11 @@ async fn pull_mirror(
         steward::write_pull_ack(ship_ref.control_table_mut(), &attachment.url, state)
             .await
             .map_err(|e| anyhow!("repair consumer acknowledgement for `{}`: {}", name, e))?;
+        utilities::pond_trace_event!(
+            "pull {} at {}",
+            trace::decision = "repair_ack",
+            trace::remote = state.snapshot_tip.to_hex()
+        );
         log::info!(
             "[OK] pull {} recovered already-applied publication (tip={})",
             name,
@@ -672,6 +761,11 @@ async fn pull_mirror(
             .map_err(|e| {
                 anyhow!("repair intermediate consumer acknowledgement for `{name}`: {e}")
             })?;
+        utilities::pond_trace_event!(
+            "pull {} at {}",
+            trace::decision = "repair_intermediate_ack",
+            trace::remote = recovered.snapshot_tip.to_hex()
+        );
         log::info!(
             "[OK] pull {} recovered intermediate applied publication (tip={})",
             name,
@@ -679,6 +773,7 @@ async fn pull_mirror(
         );
         graph = remaining;
     }
+    trace::apply("rebuild_mirror", &graph);
     let rebuild = if suppress_post_commit {
         steward::rebuild_pond_suppressed(ship_ref, remote, &graph).await
     } else {

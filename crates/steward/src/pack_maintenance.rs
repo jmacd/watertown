@@ -80,6 +80,29 @@
 mod prefix;
 mod work;
 
+mod trace {
+    utilities::sprintr::attributes! {
+        /// Minimum fanout above which a smaller layout is considered
+        pub(super) threshold: u64 = "watertown.pack.threshold";
+        /// Number of live versions in the survey
+        pub(super) versions: u64 = "watertown.pack.live_versions";
+        /// Candidate classification, before any repacking
+        pub(super) decision: str = "watertown.pack.decision";
+        /// Evidence for selecting or skipping the series
+        pub(super) reason: str = "watertown.pack.reason";
+        /// Current physical object count
+        pub(super) current: u64 = "watertown.pack.current_objects";
+        /// Estimated object count after repacking
+        pub(super) proposed: u64 = "watertown.pack.proposed_objects";
+        /// Newly published pack index
+        pub(super) index: str = "watertown.pack.index";
+        /// Physical objects in the published pack
+        pub(super) physical: u64 = "watertown.pack.final_objects";
+        /// Bytes retained from complete objects in a verified prefix
+        pub(super) retained: u64 = "watertown.pack.retained_bytes";
+    }
+}
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -699,11 +722,30 @@ async fn survey_one_series(
 /// v2 series needs a repack only if it is not already at its deterministic
 /// bounded floor and still exceeds `threshold` in *physical* object count.
 fn classify_discovery(survey: &[V2SeriesSurvey], threshold: usize) -> Vec<Discovery> {
+    let skip = |entry: &V2SeriesSurvey, reason: &str| {
+        utilities::pond_trace_event!(
+            "pack {}: {} ({}), {} versions, threshold {}",
+            utilities::recording::file = entry.file_id.to_string(),
+            trace::decision = "skip",
+            trace::reason = reason,
+            trace::versions = entry.live_versions as u64,
+            trace::threshold = threshold as u64
+        );
+    };
     survey
         .iter()
-        .filter(|entry| entry.live_versions > threshold)
+        .filter(|entry| {
+            if entry.live_versions > threshold {
+                return true;
+            }
+            skip(entry, "version_threshold");
+            false
+        })
         .map(|entry| match &entry.kind {
-            V2SeriesSurveyKind::Legacy => Discovery::Legacy(entry.file_id),
+            V2SeriesSurveyKind::Legacy => {
+                skip(entry, "legacy");
+                Discovery::Legacy(entry.file_id)
+            }
             V2SeriesSurveyKind::V2(details) => {
                 let series = DiscoveredSeries {
                     file_id: entry.file_id,
@@ -716,18 +758,30 @@ fn classify_discovery(survey: &[V2SeriesSurvey], threshold: usize) -> Vec<Discov
                     existing_pack_hash: details.existing_pack_hash,
                     prefix: prefix::FilePrefix::default(),
                 };
-                // The second clause is what makes discovery settle: a
-                // series already at its achievable bounded floor is never
-                // re-flagged merely for still nominally exceeding
-                // `threshold` object-count, since there is nothing left
-                // this maintenance could do about it.
-                if !details.already_deterministic
-                    && details.current_physical_objects > threshold
-                    && details.current_physical_objects > details.proposed_physical_objects
-                {
-                    Discovery::NeedsRepack(series)
+                // A series at its achievable floor stays settled even above the threshold.
+                let skip_reason = if details.already_deterministic {
+                    Some("deterministic_layout")
+                } else if details.current_physical_objects <= threshold {
+                    Some("physical_threshold")
+                } else if details.current_physical_objects <= details.proposed_physical_objects {
+                    Some("no_reduction")
                 } else {
+                    None
+                };
+                utilities::pond_trace_event!(
+                    "pack {}: {} ({}), {} objects, proposed {}",
+                    utilities::recording::file = entry.file_id.to_string(),
+                    trace::decision = if skip_reason.is_some() { "skip" } else { "select" },
+                    trace::reason = skip_reason.unwrap_or("reduce_fanout"),
+                    trace::current = details.current_physical_objects as u64,
+                    trace::proposed = details.proposed_physical_objects as u64;
+                    trace::versions = entry.live_versions as u64,
+                    trace::threshold = threshold as u64
+                );
+                if skip_reason.is_some() {
                     Discovery::Bounded(series)
+                } else {
+                    Discovery::NeedsRepack(series)
                 }
             }
         })
@@ -1677,6 +1731,13 @@ pub(crate) async fn run_pack_maintenance(
                     mode,
                 )
                 .await?;
+                utilities::pond_trace_event!(
+                    "repacked {} as {} with {} objects, retained {} bytes",
+                    utilities::recording::file = series.file_id.to_string(),
+                    trace::index = outcome.pack_hash.to_hex(),
+                    trace::physical = outcome.final_physical_objects as u64,
+                    trace::retained = series.retained(mode).map_or(0, prefix::FilePrefix::bytes)
+                );
                 report.series_repacked += 1;
                 selected_packs.push((series.series_hash, outcome.pack_hash));
                 let mut candidate = candidate_from_series(series, PackCandidateOutcome::Repacked);

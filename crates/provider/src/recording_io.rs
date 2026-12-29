@@ -223,7 +223,6 @@ impl StoreTrace {
         options: &GetOptions,
     ) -> Option<Request> {
         let cx = best_effort(self.scope(id, name, None))?;
-        let path = recording::detail(path);
         let owner = cx.in_scope(|| {
             if options.head {
                 span!(attributes = [recording::object.bind(path)], "TinyFS HEAD")
@@ -250,7 +249,6 @@ impl StoreTrace {
         parts: &[Range<u64>],
     ) -> Option<Request> {
         let cx = best_effort(self.scope(id, name, None))?;
-        let path = recording::detail(path);
         let parts = parts
             .iter()
             .map(|r| format!("{}..{}", r.start, r.end))
@@ -267,7 +265,7 @@ impl StoreTrace {
         let cx = best_effort(self.scope(id, None, None))?;
         Request::new(cx.in_scope(|| {
             span!(
-                attributes = [recording::object.bind(recording::detail(prefix.unwrap_or("")))],
+                attributes = [recording::object.bind(prefix.unwrap_or(""))],
                 "TinyFS LIST"
             )
         }))
@@ -303,7 +301,7 @@ impl Request {
             self.cx.in_scope(|| {
                 info!(
                     "I/O error: {}",
-                    io_error = recording::detail(&err.to_string())
+                    io_error = recording::redact_credentials(&err.to_string()).as_ref()
                 )
             });
             self.finish("failed");
@@ -346,7 +344,7 @@ impl Request {
                 info!(
                     "read {} bytes from {} at {} of {}",
                     recording::bytes_read = n,
-                    recording::object = recording::detail(path.as_ref()),
+                    recording::object = path.as_ref(),
                     recording::byte_offset = pos,
                     recording::object_size = size
                 );
@@ -398,7 +396,7 @@ impl<T, F: FnMut(&T) + Unpin> futures::Stream for ObservedStream<T, F> {
                 this.request.cx.in_scope(|| {
                     info!(
                         "stream error: {}",
-                        io_error = recording::detail(&err.to_string())
+                        io_error = recording::redact_credentials(&err.to_string()).as_ref()
                     )
                 });
             }

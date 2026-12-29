@@ -475,12 +475,14 @@ impl TemporalReduceSqlFile {
                 let registration =
                     crate::TemporaryTable::register(ctx, &finer_table, finer_provider)
                         .map_other()?;
-                let out = self
-                    .build_level_from_finer(
+                let finer_interval = levels[idx - 1];
+                let out = utilities::pond_trace_await!(
+                    self.build_level_from_finer(
                         ctx,
                         &pieces,
                         &ts,
                         level,
+                        finer_interval,
                         &res_dir,
                         &finer_table,
                         &finer_digest,
@@ -489,8 +491,11 @@ impl TemporalReduceSqlFile {
                         &now,
                         source_snapshot.as_deref(),
                         policy,
-                    )
-                    .await;
+                    ),
+                    "roll up at {} seconds from {} seconds",
+                    utilities::recording::resolution = level.as_secs(),
+                    utilities::recording::finer_resolution = finer_interval.as_secs()
+                );
                 registration.finish_with(out, tinyfs::Error::Other)?
             };
             finer_rebuilt = built.rebuilt;
@@ -894,16 +899,20 @@ impl TemporalReduceSqlFile {
             None => Plan::Rebuild,
         };
 
+        let (decision, reason) = match &plan {
+            Plan::Reuse => ("reuse", "sources_unchanged"),
+            Plan::Incremental { .. } => ("incremental", "sources_changed"),
+            Plan::Rebuild => ("rebuild", "no_compatible_manifest"),
+        };
         utilities::pond_trace_event!(
-            "rollup decision {}; current sources {}, previous {}",
-            utilities::recording::decision = match &plan {
-                Plan::Reuse => "reuse",
-                Plan::Incremental { .. } => "incremental",
-                Plan::Rebuild => "rebuild",
-            },
+            "rollup decision {} at {} seconds; current sources {}, previous {}",
+            utilities::recording::decision = decision,
+            utilities::recording::resolution = output_interval.as_secs(),
             utilities::recording::current_sources = now.len() as u64,
             utilities::recording::previous_sources =
-                manifest.as_ref().map_or(0, |m| m.sources.len()) as u64
+                manifest.as_ref().map_or(0, |m| m.sources.len()) as u64;
+            utilities::recording::rollup_input = "source",
+            utilities::recording::decision_reason = reason
         );
 
         if source_snapshot_hit && !matches!(plan, Plan::Reuse) {
@@ -1129,6 +1138,7 @@ impl TemporalReduceSqlFile {
         pieces: &AggSqlPieces,
         ts: &str,
         output_interval: Duration,
+        finer_interval: Duration,
         res_dir: &std::path::Path,
         finer_table: &str,
         finer_digest: &str,
@@ -1156,6 +1166,17 @@ impl TemporalReduceSqlFile {
             None => None,
         };
 
+        let record = |decision: &str, reason: &str| {
+            utilities::pond_trace_event!(
+                "rollup decision {} at {} seconds from {} seconds",
+                utilities::recording::decision = decision,
+                utilities::recording::resolution = output_interval.as_secs(),
+                utilities::recording::finer_resolution = finer_interval.as_secs();
+                utilities::recording::rollup_input = "finer",
+                utilities::recording::decision_reason = reason
+            );
+        };
+
         // Reuse: the finer output artifacts are unchanged. Adopt newer source
         // bookkeeping so an irrelevant wildcard member does not keep widening
         // a later, genuinely dirty range.
@@ -1163,6 +1184,7 @@ impl TemporalReduceSqlFile {
             && let Some(mut m) = manifest.clone()
             && m.source_digest.as_deref() == Some(finer_digest)
         {
+            record("reuse", "finer_unchanged");
             let snapshot_current =
                 source_snapshot.is_none() || m.source_snapshot.as_deref() == source_snapshot;
             let digest = if m.sources == *now && snapshot_current {
@@ -1193,6 +1215,7 @@ impl TemporalReduceSqlFile {
         // otherwise rebuild from empty.
         let can_advance = !finer_rebuilt && manifest.is_some();
         let (mut m, mut unsealed, changed, rebuilt) = if can_advance {
+            record("advance", "finer_changed");
             let mut m = manifest.expect("can_advance implies a manifest");
             // This level has TWO independent reasons to distrust its sealed
             // history, and must honour the lower of them.
@@ -1263,6 +1286,14 @@ impl TemporalReduceSqlFile {
             let changed = dirty;
             (m, unsealed, changed, false)
         } else {
+            record(
+                "rebuild",
+                if finer_rebuilt {
+                    "finer_rebuilt"
+                } else {
+                    "no_compatible_manifest"
+                },
+            );
             crate::partial_aggregate_cache::wipe_segment_res_dir(res_dir).map_other()?;
             (
                 crate::partial_aggregate_cache::SegmentManifest {

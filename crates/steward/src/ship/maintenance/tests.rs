@@ -94,8 +94,42 @@ async fn malformed_retention_stops_maintenance_before_compaction() {
 /// `watertown.series.v3` manifest, and the Delta write sequence are left
 /// completely untouched. A threshold nobody exceeds still no-ops
 /// cleanly, and repeated maintenance settles (idempotent).
-#[tokio::test]
-async fn test_collapse_versions_repacks_once_a_real_candidate_exists() {
+#[test]
+fn test_collapse_versions_repacks_once_a_real_candidate_exists() {
+    use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut logger = Logger::new(Vec::new());
+    logger.start().unwrap();
+    logger.with_default(|| {
+        let _root = span!("maintain").enter();
+        runtime.block_on(repack_and_repeat());
+    });
+    let mut reader = Renderer::default();
+    let mut decisions = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event.unwrap();
+        _ = reader.render(&event).unwrap();
+        let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+        let field = |key: &str| {
+            statement
+                .refs
+                .iter()
+                .find_map(|refs| refs.get(key).map(|binding| &event.args[binding.argument]))
+        };
+        if field("watertown.pack.live_versions") == Some(&Argument::Unsigned(4)) {
+            decisions.push(field("watertown.pack.decision").unwrap().clone());
+        }
+    }
+    assert_eq!(
+        decisions,
+        ["skip", "select", "skip"].map(|s| Argument::String(s.into()))
+    );
+}
+
+async fn repack_and_repeat() {
     use tinyfs::ResultExt;
     use tokio::io::AsyncWriteExt;
 

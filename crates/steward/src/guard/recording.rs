@@ -6,7 +6,7 @@
 
 use crate::{ControlTable, PondTxnMetadata, TransactionType};
 use utilities::{
-    recording::{active, best_effort, detail, execution_guid},
+    recording::{active, best_effort, execution_guid},
     sprintr::{self, GlobalRecordRef, context, info},
 };
 
@@ -185,7 +185,7 @@ impl Trace {
                 },
                 factory_result = result;
                 transaction = start, ordinal = index as u64,
-                utilities::recording::file_path = detail(path)
+                utilities::recording::file_path = path
             );
         });
     }
@@ -193,14 +193,14 @@ impl Trace {
     pub(super) fn skipped_factory(self, path: &str, reason: &str) {
         self.record(|start| {
             info!("skipped post-commit factory {}: {}",
-                utilities::recording::file_path = detail(path), factory_result = reason;
+                utilities::recording::file_path = path, factory_result = reason;
                 transaction = start);
         });
     }
 
     pub(super) fn remote(self, name: &str, result: &str) {
         self.record(|start| {
-            info!("post-commit remote {}: {}", remote = detail(name), publication = result;
+            info!("post-commit remote {}: {}", remote = name, publication = result;
                 transaction = start);
         });
     }

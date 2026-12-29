@@ -1,7 +1,7 @@
 #!/bin/bash
 # EXPERIMENT: pond apply -- update config and validation failure
 # DESCRIPTION: Test that pond apply updates changed configs, and that
-#   validation failures abort the entire transaction (no partial writes).
+#   validation failures stop the batch before a write transaction starts.
 # EXPECTED: Update succeeds for valid changes; invalid config prevents
 #   the entire apply from running.
 set -e
@@ -74,16 +74,25 @@ metadata:
 spec:
   factory: sql-derived-table
   config:
-  not_a_valid_key: "this should fail validation"
+    patterns: {}
 YAML
 
-BAD_OUT=$(pond apply -f /tmp/bad.yaml 2>&1 || true)
-echo "$BAD_OUT"
-check 'echo "$BAD_OUT" | grep -qi "invalid\|error\|unknown"' "invalid config rejected"
+expect_factory_rejection() {
+    local status=0
+    pond apply -f "$@" > /tmp/043-rejection.log 2>&1 || status=$?
+    cat /tmp/043-rejection.log
+    check '[ "$status" -ne 0 ]' "apply failed for $*"
+    check_contains /tmp/043-rejection.log "factory validation rejected the bad document" \
+        "/tmp/bad.yaml[0]: invalid config for factory 'sql-derived-table'"
+    check_contains /tmp/043-rejection.log "the SQL factory checked its patterns" \
+        "Patterns list cannot be empty"
+}
+expect_factory_rejection /tmp/bad.yaml
 
 # The bad node should NOT exist
-BAD_LIST=$(pond list "/data/bad*" 2>&1 || true)
-check '! echo "$BAD_LIST" | grep -q "bad-node"' "bad node was not created"
+pond list "/data/*" > /tmp/043-list.txt
+check_contains /tmp/043-list.txt "the original node is visible" "derived"
+check_not_contains /tmp/043-list.txt "bad node was not created" "bad-node"
 
 # ==============================================================================
 # Step 4: Batch with one invalid file -- entire batch fails
@@ -105,12 +114,7 @@ spec:
     query: "SELECT 99 AS good"
 YAML
 
-BATCH_OUT=$(pond apply -f /tmp/good.yaml /tmp/bad.yaml 2>&1 || true)
-echo "$BATCH_OUT"
-check 'echo "$BATCH_OUT" | grep -qi "invalid\|error\|unknown"' "batch rejected"
-
-GOOD_LIST=$(pond list "/data/good*" 2>&1 || true)
-check '! echo "$GOOD_LIST" | grep -q "good-node"' "good-node not created (batch aborted)"
+expect_factory_rejection /tmp/good.yaml /tmp/bad.yaml
 
 # ==============================================================================
 # Step 5: Original node from step 2 is still intact
@@ -119,8 +123,10 @@ check '! echo "$GOOD_LIST" | grep -q "good-node"' "good-node not created (batch 
 echo ""
 echo "--- Step 5: Original node survives failed applies ---"
 
-ORIG_LIST=$(pond list "/data/*")
-echo "$ORIG_LIST"
-check 'echo "$ORIG_LIST" | grep -q "derived"' "original derived node still exists"
+pond list "/data/*" > /tmp/043-list.txt
+cat /tmp/043-list.txt
+check_not_contains /tmp/043-list.txt "good-node not created (batch rejected)" "good-node"
+check_not_contains /tmp/043-list.txt "bad-node not created (batch rejected)" "bad-node"
+check_contains /tmp/043-list.txt "original derived node still exists" "derived"
 
 check_finish
