@@ -9,8 +9,8 @@ also answer "which observation has the greatest timestamp?"
 ## Starting point and outcome
 
 **2026-12-29 UTC · [Six wells outside the sample](#six-wells-outside-the-sample).**
-The wide-directory experiment checks how much history a cold read
-opens when none of the six requested series has a version hint.
+Without a version hint for any of the six requested wells, discovery
+opened their 12 files and none of the other 64 wells' histories.
 
 **2026-12-29 UTC · [Reading a native table by path](#reading-a-native-table-by-path).**
 The path-based read opened one pressure file at 10, 100 and 1,000
@@ -866,11 +866,13 @@ inside and outside the directory. After reopen, at least six wells must
 be absent from the 64-file sample, regardless of Delta's file order.
 Choose six of those wells and compare the answers with replay.
 
-The expected cost is 12 files for grouped discovery and six for exact
-payloads. The explicit provider should open both files of one well.
-The raw reader can stop earlier. None of the three reads should open
-another well's files. This separates the cost of a missed hint from the
-cost of reading unrelated histories.
+[CI at `4e28aa38`](https://github.com/jmacd/watertown/actions/runs/52468892576/job/162315530531)
+confirmed 12 files for grouped discovery and six for exact payloads.
+The explicit provider opened both files of one well. The raw reader
+opened one or two; the assertion allows either. None of the three reads
+opened another well's files. All six decisions matched replay. Missing
+the sample cost a search of the requested histories, not a scan of all
+70 wells.
 
 ### Explicit latest-version reads
 
