@@ -6,7 +6,7 @@ use crate::{PondUserMetadata, Ship, StewardTransactionGuard};
 use arrow_array::{RecordBatch, record_batch};
 use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use tinyfs::{FileID, RecordName, ResultExt, arrow::ParquetExt};
 use utilities::test_helpers::generate_parquet_from_batch;
@@ -207,62 +207,109 @@ async fn changes(
     Ok(changed)
 }
 
+async fn sample_floors(
+    tx: &StewardTransactionGuard<'_>,
+    first: FileID,
+) -> anyhow::Result<HashMap<String, i64>> {
+    Ok(tlogfs::persistence::latest_version_floors(
+        &tx.state()?.table().await,
+        &first.pond_id().to_string(),
+        &first.part_id().to_string(),
+    )?)
+}
+
 // The grouped control can use MAX(version) only because this producer writes
 // one nonempty decision per unique version, in producer order.
-async fn check_grouped_heads(
+async fn grouped_versions(
     tx: &StewardTransactionGuard<'_>,
-    saved: &[Prefix],
-    metrics: &ObjectStoreMetrics,
-) -> anyhow::Result<ObjectStoreMetricsSnapshot> {
+    files: &[FileID],
+    floors: &HashMap<String, i64>,
+) -> anyhow::Result<BTreeMap<String, i64>> {
     #[derive(Deserialize)]
     struct Head {
         node_id: String,
         version: i64,
     }
 
-    let context = tx.provider_context()?;
-    let first = saved[0].id;
-    let nodes = saved
-        .iter()
-        .map(|p| format!("'{}'", p.id.node_id()))
+    let first = files[0];
+    let mut groups = BTreeMap::<Option<i64>, Vec<String>>::new();
+    for id in files {
+        assert_eq!(id.pond_id(), first.pond_id());
+        assert_eq!(id.part_id(), first.part_id());
+        let node = id.node_id().to_string();
+        groups
+            .entry(floors.get(&node).copied())
+            .or_default()
+            .push(format!("'{node}'"));
+    }
+    let predicate = groups
+        .into_iter()
+        .map(|(floor, nodes)| {
+            let members = format!("node_id IN ({})", nodes.join(", "));
+            match floor {
+                Some(version) => format!("({members} AND version >= {version})"),
+                None => members,
+            }
+        })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(" OR ");
     let sql = format!(
         "SELECT node_id, MAX(version) AS version FROM delta_table \
-         WHERE pond_id = '{}' AND part_id = '{}' AND node_id IN ({nodes}) GROUP BY node_id",
+         WHERE pond_id = '{}' AND part_id = '{}' AND ({predicate}) GROUP BY node_id",
         first.pond_id(),
         first.part_id()
     );
-    metrics.reset();
-    let batches = context
+    let batches = tx
+        .provider_context()?
         .datafusion_session
         .sql(&sql)
         .await?
         .collect()
         .await?;
-    let grouped = metrics.snapshot();
     let mut versions = BTreeMap::new();
     for batch in batches {
         for head in serde_arrow::from_record_batch::<Vec<Head>>(&batch)? {
             assert!(versions.insert(head.node_id, head.version).is_none());
         }
     }
-    assert_eq!(versions.len(), saved.len());
+    assert_eq!(versions.len(), files.len());
+    Ok(versions)
+}
+
+// Start with IDs only. Keep the writer's answers and the saved prefixes out
+// of both discovery and payload selection.
+async fn cold_heads(
+    tx: &StewardTransactionGuard<'_>,
+    files: &[FileID],
+    metrics: &ObjectStoreMetrics,
+) -> anyhow::Result<Vec<(u64, Decision)>> {
     metrics.reset();
-    for answer in saved {
-        let version = u64::try_from(versions[&answer.id.node_id().to_string()])?;
-        assert_eq!(version, answer.through);
+    let floors = sample_floors(tx, files[0]).await?;
+    assert_eq!(metrics.snapshot().object_gets, 0);
+    let versions = grouped_versions(tx, files, &floors).await?;
+    let discovery = metrics.snapshot();
+
+    let context = tx.provider_context()?;
+    metrics.reset();
+    let mut answers = Vec::new();
+    for &id in files {
+        let version = u64::try_from(versions[&id.node_id().to_string()])?;
         let bytes = context
             .persistence
-            .read_file_version(answer.id, RecordName::first(version))
+            .read_file_version(id, RecordName::first(version))
             .await?;
-        assert_eq!(Decision::decode(&bytes)?, answer.heads.decision);
+        answers.push((version, Decision::decode(&bytes)?));
     }
     let fetch = metrics.snapshot();
-    for answer in saved {
-        assert_eq!(files_read(&fetch, answer.id.node_id()), 1, "{fetch:?}");
+    assert_eq!(fetch.opened_objects.len(), files.len(), "{fetch:?}");
+    for id in files {
+        assert_eq!(files_read(&fetch, id.node_id()), 1, "{fetch:?}");
     }
-    Ok(grouped)
+    assert_eq!(
+        discovery.opened_objects, fetch.opened_objects,
+        "{discovery:?}"
+    );
+    Ok(answers)
 }
 
 async fn seed_decisions(
@@ -319,7 +366,19 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         }
         _ = tx.commit().await?;
         let tx = ship.begin_write(&meta).await?;
+        // A multi-version file proves only its minimum. Withhold the well's
+        // hint to model a quiet series outside the sample, regardless of file order.
+        let mut partial = sample_floors(&tx, active).await?;
+        assert_eq!(partial[&active.node_id().to_string()], retained as i64 + 1);
+        _ = partial.remove(&files[1].node_id().to_string());
+        let positions = grouped_versions(&tx, &files, &partial).await?;
         let mut saved = Prefix::capture(&tx, &files).await?;
+        for answer in &saved {
+            assert_eq!(
+                positions[&answer.id.node_id().to_string()],
+                answer.through as i64
+            );
+        }
         let late = Decision {
             producer_seq: count as i64 * 10 + 1,
             timestamp: CUTOFF,
@@ -339,6 +398,14 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
 
         let mut ship = Ship::open_pond(&path).await?;
         let metrics = ship.meter_data_reads().await?;
+        let tx = ship.begin_read(&meta).await?;
+        let cold = cold_heads(&tx, &files, &metrics).await?;
+        assert_eq!(cold[0], (retained, late));
+        let (well_version, well) = cold[1];
+        assert_eq!(well_version, 1);
+        assert!(well.active, "cold discovery lost the old well alarm");
+        _ = tx.commit().await?;
+
         let tx = ship.begin_read(&meta).await?;
         let mut changed = changes(&tx, &saved, &metrics).await?;
         assert_eq!(changed.len(), 1);
@@ -375,14 +442,19 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;
-        let grouped = check_grouped_heads(&tx, &saved, &metrics).await?;
+        metrics.reset();
+        let unpruned = grouped_versions(&tx, &files, &HashMap::new()).await?;
+        let grouped = metrics.snapshot();
         _ = tx.commit().await?;
 
         let tx = ship.begin_read(&meta).await?;
         metrics.reset();
         let mut decoded = 0;
-        for answer in &saved {
+        for (answer, (version, decision)) in saved.iter().zip(cold) {
             let (reference, rows) = Heads::replay(&tx, answer.id).await?;
+            assert_eq!(answer.through, rows);
+            assert_eq!(unpruned[&answer.id.node_id().to_string()], rows as i64);
+            assert_eq!((version, decision), (rows, reference.decision));
             assert_eq!(
                 answer.heads, reference,
                 "{} after {count} versions",
