@@ -42,7 +42,7 @@ pub async fn verify_command(
         return Ok(());
     }
 
-    let mut had_error = false;
+    let mut failures = super::remote::RemoteFailures::default();
     let mut had_mismatch = false;
     for name in targets {
         match verify_one(&mut ship, &name).await {
@@ -54,20 +54,27 @@ pub async fn verify_command(
             }
             Err(e) => {
                 log::error!("[ERR] verify {}: {}", name, e);
-                had_error = true;
+                failures.record("verify", &name, e);
             }
         }
     }
 
-    if had_error {
-        Err(anyhow!("one or more verifications failed"))
-    } else if had_mismatch {
+    failures.finish("verify")?;
+    if had_mismatch {
         let requirement = if exact {
             "verification did not find exact matching local and remote tips"
         } else {
             "verification completed with mismatches"
         };
-        Err(anyhow!("{requirement}; see report(s) above"))
+        Err(crate::common::failure::rejected(
+            "verify",
+            if exact {
+                "tip_mismatch"
+            } else {
+                "content_mismatch"
+            },
+            format!("{requirement}; see report(s) above"),
+        ))
     } else {
         Ok(())
     }

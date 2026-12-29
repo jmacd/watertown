@@ -42,7 +42,7 @@ pub async fn push_command(ship_context: &ShipContext, name: Option<String>) -> R
     // reason the operator is expected to act on -- an exhausted budget, with
     // a retry time -- and burying that in the log while returning "one or
     // more pushes failed" makes a routine throttle look like an outage.
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures = super::remote::RemoteFailures::default();
     for name in targets {
         if let Err(e) = utilities::pond_trace_await!(
             Box::pin(push_one(&mut ship, &name)),
@@ -50,15 +50,11 @@ pub async fn push_command(ship_context: &ShipContext, name: Option<String>) -> R
             utilities::recording::remote_name = name.as_str()
         ) {
             log::error!("[ERR] push {}: {}", name, e);
-            failures.push(format!("{}: {}", name, e));
+            failures.record("push", &name, e);
         }
     }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow!("push failed -- {}", failures.join("; ")))
-    }
+    failures.finish("push")
 }
 
 /// Push the pond's current content closure and tip commit to the named

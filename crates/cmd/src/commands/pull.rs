@@ -112,7 +112,7 @@ async fn pull_command_inner(
     // operator is expected to act on (an exhausted budget, with a retry time),
     // and burying that in the log while returning "one or more pulls failed"
     // makes a routine throttle look like an outage.
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures = super::remote::RemoteFailures::default();
     for name in targets {
         // Keep the per-remote transaction future out of the tracing wrapper's stack frame.
         if let Err(e) = utilities::pond_trace_await!(
@@ -126,15 +126,11 @@ async fn pull_command_inner(
             utilities::recording::remote_name = name.as_str()
         ) {
             log::error!("[ERR] pull {}: {}", name, e);
-            failures.push(format!("{}: {}", name, e));
+            failures.record("pull", &name, e);
         }
     }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow!("pull failed -- {}", failures.join("; ")))
-    }
+    failures.finish("pull")
 }
 
 async fn pulled_frontier(
