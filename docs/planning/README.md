@@ -269,6 +269,8 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: Cold discovery from six file IDs](0112-ordered-appends/README.md#cold-discovery-from-six-file-ids) · 2026-12-29 UTC.** The follow-up to [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267) samples Delta file statistics once for all six series. It checks whether discovery can open just the six files supplying the decisions. A separate check withholds the old well alarm's version hint.
+
 **[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Saved answers needed one new pressure file at 10, 100 and 1,000 prior versions. Grouped discovery opened the same 8, 10 and 12 series files as full replay. A late decision changed the alarm while an earlier append still had the greatest timestamp.
 
 **[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero ledger files opened on reuse and 24 on replay.

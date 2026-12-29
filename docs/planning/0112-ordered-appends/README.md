@@ -8,6 +8,12 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Cold discovery from six file IDs](#cold-discovery-from-six-file-ids).**
+After [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267)
+established the cost of saved answers, the next experiment starts
+without them. Can a single sample of Delta file statistics keep the
+grouped query from opening older pressure files?
+
 **2026-12-28 UTC · [Six decisions and their observation times](#six-decisions-and-their-observation-times).**
 Both test producers [matched full replay at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652).
 With six answers saved in memory, a late append required one pressure
@@ -806,7 +812,32 @@ can reuse an unchanged result without opening a series file. This
 comparison gives no reason to add a persistent index for that case.
 It excludes pond startup, preparing the saved answers and work inside
 the [separate hook fixture](../0111-pre-commit-hooks/README.md#a-late-pressure-reading).
-Cold discovery without a prior answer remains a separate question.
+
+### Cold discovery from six file IDs
+
+**2026-12-29 UTC · [Steward experiment](https://github.com/jmacd/watertown/commit/efb60fcf062018a37c7811e9d5cbe950672b5dc9).**
+The first read after reopening takes only the six file IDs. As in
+[commit-tip discovery](#finding-the-commit-tip), a live single-node
+file proves that the latest version is at least that file's minimum.
+[TLogFS](https://github.com/jmacd/watertown/commit/e4119b178fd5af29dd4181db4a26b2ee91bed4f8)
+examines up to 64 cached file descriptions once, keeping the greatest
+proven minimum for each node in the requested pond and partition.
+
+The [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
+groups nodes with the same minimum into one predicate and still asks
+Delta for `MAX(version)` per node. A node missing from the sample stays
+in the query without a version restriction. Before the late append, the
+fixture withholds the well's hint and checks that the pressure query
+finds the end of a multi-version file rather than returning its minimum.
+
+The target at 10, 100 and 1,000 prior pressure versions is **six distinct
+files for discovery**, the same six used to fetch the decisions. Compare
+the positions with the unrestricted grouped query and the decoded rows
+with full replay. This counts files after snapshot loading, not the work
+Delta does to plan a scan. A less useful sample can require more reads.
+The result answers the producer-order question only for this fixture's
+one nonempty decision per unique version. Ordinary table selection and
+event-time queries keep their existing behavior.
 
 ### Conditions for reusing a lookup
 
