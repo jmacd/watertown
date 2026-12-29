@@ -12,7 +12,10 @@ use provider::FactoryRegistry;
 use provider::registry::{ExecutionContext, FactoryError};
 use sprintr_prototype::{because, reason};
 use tokio::io::AsyncReadExt;
-use utilities::{env_substitution, recording::file_path};
+use utilities::{
+    env_substitution,
+    recording::{Diagnostic, file_path},
+};
 
 use super::run_summary::recording::factory;
 use super::run_summary::{self, RunPhases, RunWork};
@@ -257,10 +260,15 @@ impl Invocation {
                 error!("Caused by: {source}");
             }
         })
-        .map_err(because!(
-            "Execution failed for factory '{}'",
-            factory = name
-        ))?;
+        .map_err(|error| {
+            let wrap = because!("Execution failed for factory '{}'", factory = name);
+            if let Some(failure) = error.downcast_ref::<Diagnostic>() {
+                let report = wrap(Box::new(failure.reason.clone()) as FactoryError);
+                anyhow::Error::new(Diagnostic::new(wrap(error), report))
+            } else {
+                anyhow::Error::new(wrap(error))
+            }
+        })?;
         Ok(())
     }
 }

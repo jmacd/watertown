@@ -301,7 +301,13 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
 
             let mknod: MknodSpec = serde_yaml::from_value(spec_value.clone())
                 .inspect_err(|_| reject("spec"))
-                .map_err(|e| anyhow!("{}[{}]: invalid mknod spec: {}", source_file, index, e))?;
+                .map_err(|e| {
+                    crate::common::failure::rejected(
+                        "apply",
+                        "spec",
+                        format!("{source_file}[{index}]: invalid mknod spec: {e}"),
+                    )
+                })?;
 
             let raw_config = serde_yaml::to_string(&mknod.config).map_err(|e| {
                 reject("serialize_config");
@@ -317,13 +323,15 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             // as "this credential must remain an ${env:...} reference".
             FactoryRegistry::validate_raw_config(&mknod.factory, raw_config.as_bytes()).map_err(
                 |e| {
-                    reject("raw_config");
-                    anyhow!(
-                        "{}[{}]: invalid config for factory '{}': {}",
-                        source_file,
-                        index,
-                        mknod.factory,
-                        e
+                    let step = crate::common::failure::raw_config_step(&mknod.factory);
+                    reject(step);
+                    crate::common::failure::rejected(
+                        "apply",
+                        step,
+                        format!(
+                            "{}[{}]: invalid config for factory '{}': {}",
+                            source_file, index, mknod.factory, e
+                        ),
                     )
                 },
             )?;
@@ -335,12 +343,13 @@ fn parse_kind(doc: &ResourceDoc, source_file: &str, index: usize) -> Result<Appl
             _ = FactoryRegistry::validate_config(&mknod.factory, expanded.as_bytes()).map_err(
                 |e| {
                     reject("factory_config");
-                    anyhow!(
-                        "{}[{}]: invalid config for factory '{}': {}",
-                        source_file,
-                        index,
-                        mknod.factory,
-                        e
+                    crate::common::failure::rejected(
+                        "apply",
+                        "factory_config",
+                        format!(
+                            "{}[{}]: invalid config for factory '{}': {}",
+                            source_file, index, mknod.factory, e
+                        ),
                     )
                 },
             )?;
@@ -592,11 +601,13 @@ pub async fn apply_command(ship_context: &ShipContext, files: &[String]) -> Resu
 
             if !claimed_paths.insert(spec.path.clone()) {
                 recording::resource(&spec, "duplicate_path", "rejected");
-                return Err(anyhow!(
-                    "{}[{}]: duplicate path '{}' (already claimed by another resource)",
-                    file_path,
-                    i,
-                    spec.path
+                return Err(crate::common::failure::rejected(
+                    "apply",
+                    "duplicate_path",
+                    format!(
+                        "{}[{}]: duplicate path '{}' (already claimed by another resource)",
+                        file_path, i, spec.path
+                    ),
                 ));
             }
 
@@ -1436,7 +1447,7 @@ mod tests {
             let mut logger = Logger::new(Vec::new());
             logger.start()?;
             let result = logger.with_default(|| {
-                span!("apply").in_scope(|| {
+                crate::common::failure::command(span!("apply"), || {
                     futures::executor::block_on(apply_command(&ctx, &[file.display().to_string()]))
                 })
             });
@@ -1445,6 +1456,7 @@ mod tests {
             assert!(!String::from_utf8_lossy(&bytes).contains("do-not-record"));
             let mut reader = Renderer::default();
             let mut steps = Vec::new();
+            let mut rejection = None;
             for event in serde_json::Deserializer::from_slice(&bytes).into_iter::<Message>() {
                 let event = event?;
                 _ = reader.render(&event)?;
@@ -1462,8 +1474,12 @@ mod tests {
                         field("watertown.apply.outcome").unwrap(),
                     ));
                 }
+                if let Some(kind) = field("watertown.command.failure") {
+                    rejection = Some(kind);
+                }
             }
             let text = |s: &str| Argument::String(s.into());
+            assert_eq!(rejection, Some(text(expected)));
             assert_eq!(
                 steps,
                 [

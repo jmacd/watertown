@@ -71,10 +71,18 @@ pub async fn fsck_command(ship_context: &ShipContext, quick: bool, verbose: bool
         for err in &report.pack_errors {
             log::error!("[ERR] {err}");
         }
-        Err(anyhow!(
+        utilities::sprintr::attributes! {
+            /// Number of failed filesystem checks
+            errors: u64 = "watertown.fsck.errors";
+            /// Failed checks of pack storage
+            pack_errors: u64 = "watertown.fsck.pack_errors";
+        }
+        Err(utilities::sprintr::reason!(
             "fsck found {} content error(s); pond is NOT intact",
-            report.error_count()
-        ))
+            errors = report.error_count() as u64;
+            pack_errors = report.pack_errors.len() as u64
+        )
+        .into())
     }
 }
 

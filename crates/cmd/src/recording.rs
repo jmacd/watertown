@@ -197,8 +197,7 @@ fn execute(
     if root.reference().is_none() {
         incomplete("pond span start was not accepted");
     }
-    let command = root.in_scope(work);
-    let command = root.finish(command);
+    let command = crate::common::failure::command(root, work);
     if let Some(logs) = log_capture
         && let Some(mut gate) = best_effort(logs.active.write())
     {
