@@ -2,40 +2,56 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plan 0112 experiment. Index one stream of validated snapshot members in
-//! append order, without changing their physical or logical order.
+//! Index validated snapshot members in append order without reordering them.
 
-use super::{QueryBounds, TimeInterval};
-use crate::snapshot::ChunkDescriptor;
+use super::{Bound, QueryBounds, TimeInterval};
+use crate::plans::join::exact_event_time_filter;
+use crate::snapshot::{ChunkDescriptor, DatasetSnapshot};
+use arrow::array::{Int64Array, RecordBatch};
+use arrow::compute::{cast, concat_batches, filter_record_batch, kernels::cmp::eq, max};
+use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
-#[derive(Default)]
-struct RangeIndex<'a> {
-    nodes: Vec<Node<'a>>,
+#[derive(Debug, Default)]
+pub(crate) struct RangeIndex {
+    nodes: Vec<Node>,
     // One complete tree per occupied bit of the nonempty chunk count.
     roots: Vec<Option<usize>>,
 }
 
-struct Node<'a> {
+#[derive(Debug)]
+struct Node {
     range: Option<TimeInterval>,
-    entry: Entry<'a>,
+    entry: Entry,
 }
 
-enum Entry<'a> {
-    Version(&'a ChunkDescriptor),
+#[derive(Debug)]
+enum Entry {
+    Version(usize),
     Children(usize, usize),
 }
 
-impl<'a> RangeIndex<'a> {
-    fn append(&mut self, chunk: &'a ChunkDescriptor) {
+impl RangeIndex {
+    pub(crate) fn new(chunks: &[ChunkDescriptor]) -> Self {
+        let mut index = Self::default();
+        for (position, chunk) in chunks.iter().enumerate() {
+            index.append(position, chunk);
+        }
+        index
+    }
+
+    fn append(&mut self, position: usize, chunk: &ChunkDescriptor) {
         if chunk.logical_count() == 0 {
             return;
         }
         let mut right = self.nodes.len();
         self.nodes.push(Node {
             range: chunk.event_time_bounds(),
-            entry: Entry::Version(chunk),
+            entry: Entry::Version(position),
         });
         for root in &mut self.roots {
             let Some(left) = root.take() else {
@@ -59,9 +75,10 @@ impl<'a> RangeIndex<'a> {
         self.roots.push(Some(right));
     }
 
-    fn search(&self, bounds: QueryBounds) -> Search<'_> {
+    fn search<'a>(&'a self, chunks: &'a [ChunkDescriptor], bounds: QueryBounds) -> Search<'a> {
         let mut search = Search {
             nodes: &self.nodes,
+            chunks,
             bounds,
             candidates: BinaryHeap::new(),
             summaries_examined: 0,
@@ -71,10 +88,81 @@ impl<'a> RangeIndex<'a> {
         }
         search
     }
+
+    pub(crate) async fn latest_rows(
+        &self,
+        snapshot: &DatasetSnapshot,
+        session: &SessionContext,
+        column: &str,
+        window: Option<TimeInterval>,
+    ) -> Result<RecordBatch> {
+        let inclusive = |value| {
+            Some(Bound {
+                value,
+                inclusive: true,
+            })
+        };
+        let bounds = window.map_or_else(QueryBounds::default, |range| QueryBounds {
+            lower: inclusive(range.min()),
+            upper: inclusive(range.max()),
+        });
+        let (_, winners) = self
+            .search(snapshot.chunks(), bounds)
+            .latest(async |chunk| read_latest(snapshot, session, column, window, chunk).await)
+            .await?;
+        Ok(concat_batches(snapshot.schema(), winners.iter().flatten())?)
+    }
+}
+
+async fn read_latest(
+    snapshot: &DatasetSnapshot,
+    session: &SessionContext,
+    column: &str,
+    window: Option<TimeInterval>,
+    chunk: &ChunkDescriptor,
+) -> Result<Option<(i64, Vec<RecordBatch>)>> {
+    // Keep the logical schema even if the winning chunk predates some columns.
+    let single = DatasetSnapshot::try_new(
+        chunk.chunk_id(),
+        Arc::clone(snapshot.schema()),
+        vec![chunk.clone()],
+        snapshot.event_time().cloned(),
+        snapshot.overlap().clone(),
+    )?;
+    let mut frame = session.read_table(single.table_provider()?)?;
+    if let Some(range) = window {
+        let field = snapshot.schema().field_with_name(column)?;
+        frame = exact_event_time_filter(frame, column, range, field.data_type())?;
+    }
+    let mut stream = frame.execute_stream().await?;
+    let mut best = None;
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        let time = batch.column_by_name(column).ok_or_else(|| {
+            DataFusionError::Execution(format!("missing event-time column '{column}'"))
+        })?;
+        let values = cast(time, &DataType::Int64)?;
+        let times = values
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cast to Int64");
+        let Some(time) = max(times) else { continue };
+        if best.is_some_and(|prior| time < prior) {
+            continue;
+        }
+        if best != Some(time) {
+            rows.clear();
+            best = Some(time);
+        }
+        let mask = eq(times, &Int64Array::new_scalar(time))?;
+        rows.push(filter_record_batch(&batch, &mask)?);
+    }
+    Ok(best.map(|time| (time, rows)))
 }
 
 struct Search<'a> {
-    nodes: &'a [Node<'a>],
+    nodes: &'a [Node],
+    chunks: &'a [ChunkDescriptor],
     bounds: QueryBounds,
     candidates: BinaryHeap<(i64, usize)>,
     summaries_examined: usize,
@@ -97,7 +185,7 @@ impl<'a> Search<'a> {
             }
             let node = &self.nodes[index];
             match node.entry {
-                Entry::Version(chunk) => return Some(chunk),
+                Entry::Version(position) => return Some(&self.chunks[position]),
                 Entry::Children(left, right) => {
                     self.consider(left);
                     self.consider(right);
@@ -109,14 +197,14 @@ impl<'a> Search<'a> {
 
     // Only an actual matching row can establish the cutoff. Keep every
     // version tied at the maximum for the caller's row-identity policy.
-    async fn latest(
+    async fn latest<T>(
         &mut self,
-        mut read: impl AsyncFnMut(&'a ChunkDescriptor) -> Result<Option<i64>>,
-    ) -> Result<(Option<i64>, Vec<u64>)> {
+        mut read: impl AsyncFnMut(&'a ChunkDescriptor) -> Result<Option<(i64, T)>>,
+    ) -> Result<(Option<i64>, Vec<T>)> {
         let mut best = None;
         let mut versions = Vec::new();
         while let Some(chunk) = self.next_candidate(best) {
-            let Some(time) = read(chunk).await? else {
+            let Some((time, value)) = read(chunk).await? else {
                 continue;
             };
             let sequence = chunk.sequence();
@@ -134,15 +222,16 @@ impl<'a> Search<'a> {
                 best = Some(time);
             }
             if best == Some(time) {
-                versions.push(sequence);
+                versions.push((sequence, value));
             }
         }
-        versions.sort_unstable();
-        Ok((best, versions))
+        versions.sort_unstable_by_key(|(sequence, _)| *sequence);
+        Ok((best, versions.into_iter().map(|(_, value)| value).collect()))
     }
 
     // Candidates arrive by descending upper endpoint. A gap below the
     // current component separates it from every remaining version.
+    #[cfg(test)]
     fn merge_groups(&mut self) -> Vec<Vec<u64>> {
         let mut groups: Vec<(i64, Vec<u64>)> = Vec::new();
         while let Some(chunk) = self.next_candidate(None) {
@@ -169,9 +258,9 @@ impl<'a> Search<'a> {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::DatasetSnapshot;
     use crate::statistics::event_time_bounds;
     use crate::testkit::FoundationFixture;
     use arrow::array::{Int64Array, RecordBatch};
@@ -211,12 +300,15 @@ mod tests {
             ));
         }
         let snapshot = fixture.timeseries_snapshot("all", "ts", &descriptors)?;
-        let mut index = RangeIndex::default();
-        for chunk in snapshot.chunks() {
-            index.append(chunk);
-        }
+        let unindexed = fixture.snapshot(
+            "reference",
+            &[("a.parquet", 2), ("b.parquet", 2), ("c.parquet", 2)],
+        )?;
+        let index = RangeIndex::new(snapshot.chunks());
         assert_eq!(
-            index.search(QueryBounds::default()).merge_groups(),
+            index
+                .search(snapshot.chunks(), QueryBounds::default())
+                .merge_groups(),
             [vec![0], vec![1, 2]]
         );
         for (before, expected_files) in [
@@ -226,51 +318,98 @@ mod tests {
             (0, vec![]),
         ] {
             let filter = col("ts").lt(lit(before));
-            let bounds =
-                event_time_bounds(std::slice::from_ref(&filter), "ts").expect("upper bound");
             let context = fixture.context()?;
             fixture.metrics().reset();
-            let (latest, _) = index
-                .search(bounds)
-                .latest(async |chunk| {
-                    let single = DatasetSnapshot::try_new(
-                        chunk.chunk_id(),
-                        Arc::clone(snapshot.schema()),
-                        vec![chunk.clone()],
-                        snapshot.event_time().cloned(),
-                        snapshot.overlap().clone(),
-                    )?;
-                    let batches = context
-                        .read_table(single.table_provider()?)?
-                        .filter(filter.clone())?
-                        .sort(vec![col("ts").sort(false, false)])?
-                        .limit(0, Some(1))?
-                        .collect()
-                        .await?;
-                    Ok(batches
-                        .iter()
-                        .find(|batch| batch.num_rows() != 0)
-                        .map(|batch| {
-                            batch
-                                .column(0)
-                                .as_any()
-                                .downcast_ref::<Int64Array>()
-                                .expect("ts")
-                                .value(0)
-                        }))
-                })
+            let latest = snapshot
+                .latest_by_event_time(&context, Some(TimeInterval::try_new(i64::MIN, before - 1)?))
                 .await?;
-            let reference = data
-                .iter()
-                .flat_map(|(_, times)| times.iter().copied())
-                .filter(|&t| t < before)
-                .max();
-            assert_eq!(latest, reference);
             assert_eq!(
                 fixture.metrics().snapshot().opened_objects,
                 expected_files.into_iter().map(str::to_owned).collect()
             );
+            let reference = context
+                .read_table(unindexed.table_provider()?)?
+                .filter(filter)?
+                .sort(vec![col("ts").sort(false, false)])?
+                .limit(0, Some(1))?
+                .collect()
+                .await?;
+            assert_eq!(latest, concat_batches(snapshot.schema(), &reference)?);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn latest_preserves_tied_rows_native_precision_and_historical_columns() -> Result<()> {
+        use crate::overlap::OverlapPolicy;
+        use crate::snapshot::EventTimeContract;
+        use arrow::array::{ArrayRef, TimestampNanosecondArray};
+
+        let times =
+            |values: Vec<Option<i64>>| Arc::new(TimestampNanosecondArray::from(values)) as ArrayRef;
+        let old = RecordBatch::try_from_iter([
+            ("ts", times(vec![Some(-1100), None, Some(-1100)])),
+            (
+                "old",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(2)])) as ArrayRef,
+            ),
+        ])?;
+        let newer = RecordBatch::try_from_iter([("ts", times(vec![Some(-1099), Some(-1100)]))])?;
+        let late = RecordBatch::try_from_iter([("ts", times(vec![Some(-1400)]))])?;
+        let fixture = FoundationFixture::new(old.schema());
+        let mut chunks = Vec::new();
+        for (name, batch, range) in [
+            ("old.parquet", &old, None),
+            (
+                "newer.parquet",
+                &newer,
+                Some(TimeInterval::try_new(-1100, -1099)?),
+            ),
+            (
+                "late.parquet",
+                &late,
+                Some(TimeInterval::try_new(-1400, -1400)?),
+            ),
+        ] {
+            _ = fixture
+                .put_parquet(name, std::slice::from_ref(batch), 1)
+                .await?;
+            chunks.push(ChunkDescriptor::new(
+                name,
+                chunks.len() as u64,
+                fixture.object_descriptor(name)?,
+                batch.schema(),
+                batch.num_rows() as u64,
+                range,
+            ));
+        }
+        let snapshot = DatasetSnapshot::try_new(
+            "ties",
+            old.schema(),
+            chunks,
+            Some(EventTimeContract::new("ts")),
+            OverlapPolicy::PreserveAll,
+        )?;
+        let session = fixture.context()?;
+        let latest = snapshot.latest_by_event_time(&session, None).await?;
+        assert_eq!(latest.num_rows(), 1);
+        assert_eq!(latest.column(0), &times(vec![Some(-1099)]));
+        assert_eq!(latest.column(1).null_count(), 1);
+
+        let tied = snapshot
+            .latest_by_event_time(&session, Some(TimeInterval::try_new(-1100, -1100)?))
+            .await?;
+        assert_eq!(tied.schema(), old.schema());
+        assert_eq!(tied.column(0), &times(vec![Some(-1100); 3]));
+        let mut values = tied
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("old")
+            .iter()
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, [None, Some(1), Some(2)]);
         Ok(())
     }
 
@@ -300,10 +439,12 @@ mod tests {
         let snapshot = fixture.timeseries_snapshot("late", "ts", &chunks)?;
         let mut index = RangeIndex::default();
         for (i, chunk) in snapshot.chunks().iter().enumerate() {
-            index.append(chunk);
+            index.append(i, chunk);
             if i == 3 {
                 assert_eq!(
-                    index.search(QueryBounds::default()).merge_groups(),
+                    index
+                        .search(snapshot.chunks(), QueryBounds::default())
+                        .merge_groups(),
                     [vec![0, 1, 2, 3]]
                 );
             }
@@ -314,7 +455,10 @@ mod tests {
                     "ts",
                 )
                 .expect("half-open interval");
-                let mut found = index.search(bounds).merge_groups().concat();
+                let mut found = index
+                    .search(snapshot.chunks(), bounds)
+                    .merge_groups()
+                    .concat();
                 found.sort_unstable();
                 let expected = chunks[..=i]
                     .iter()
@@ -328,13 +472,14 @@ mod tests {
 
                 let eligible = |t: &i64| (lower..upper).contains(t);
                 let (latest, winners) = index
-                    .search(bounds)
+                    .search(snapshot.chunks(), bounds)
                     .latest(async |chunk| {
                         Ok(rows[chunk.sequence() as usize]
                             .iter()
                             .copied()
                             .filter(eligible)
-                            .max())
+                            .max()
+                            .map(|time| (time, chunk.sequence())))
                     })
                     .await?;
                 let reference = rows[..=i]
@@ -353,7 +498,7 @@ mod tests {
             }
         }
         let failed = index
-            .search(QueryBounds::default())
+            .search(snapshot.chunks(), QueryBounds::default())
             .latest(async |chunk| {
                 let seq = chunk.sequence();
                 if seq == 7 {
@@ -361,7 +506,11 @@ mod tests {
                         "unknown chunk unreadable".into(),
                     ));
                 }
-                Ok(rows[seq as usize].iter().copied().max())
+                Ok(rows[seq as usize]
+                    .iter()
+                    .copied()
+                    .max()
+                    .map(|time| (time, seq)))
             })
             .await
             .expect_err("a read error cannot mean no observations");
@@ -372,25 +521,41 @@ mod tests {
     #[tokio::test]
     async fn ordered_history_needs_one_payload_and_logarithmic_metadata() -> Result<()> {
         let fixture = fixture();
+        let paths: Vec<_> = (0..1_000).map(|i| format!("v{i}.parquet")).collect();
+        let mut history = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let time = i as i64 - paths.len() as i64 + 1;
+            let batch = RecordBatch::try_from_iter([(
+                "ts",
+                Arc::new(Int64Array::from(vec![time])) as arrow::array::ArrayRef,
+            )])?;
+            _ = fixture.put_parquet(path, &[batch], 1).await?;
+            history.push((path.as_str(), 1, Some(TimeInterval::try_new(time, time)?)));
+        }
         for count in [10_usize, 100, 1_000] {
-            let paths: Vec<_> = (0..count).map(|i| format!("v{i}.parquet")).collect();
-            let mut chunks = Vec::new();
-            for (i, path) in paths.iter().enumerate() {
-                let time = i as i64 - count as i64 + 1;
-                chunks.push((path.as_str(), 1, Some(TimeInterval::try_new(time, time)?)));
-            }
-            let snapshot = fixture.timeseries_snapshot("ordered", "ts", &chunks)?;
-            let mut index = RangeIndex::default();
-            for chunk in snapshot.chunks() {
-                index.append(chunk);
-            }
+            let chunks = &history[history.len() - count..];
+            let snapshot = fixture.timeseries_snapshot("ordered", "ts", chunks)?;
+            let session = fixture.context()?;
+            fixture.metrics().reset();
+            let actual = snapshot.latest_by_event_time(&session, None).await?;
+            assert_eq!(actual.column(0).as_ref(), &Int64Array::from(vec![0_i64]));
+            assert_eq!(
+                fixture.metrics().snapshot().opened_objects,
+                [paths.last().expect("latest").clone()]
+                    .into_iter()
+                    .collect()
+            );
+            let index = RangeIndex::new(snapshot.chunks());
             assert!(index.nodes.len() < 2 * count);
-            let mut search = index.search(QueryBounds::default());
+            let mut search = index.search(snapshot.chunks(), QueryBounds::default());
             let mut reads = 0;
             let (latest, winners) = search
                 .latest(async |chunk| {
                     reads += 1;
-                    Ok(Some(chunk.sequence() as i64 - count as i64 + 1))
+                    Ok(Some((
+                        chunk.sequence() as i64 - count as i64 + 1,
+                        chunk.sequence(),
+                    )))
                 })
                 .await?;
             assert_eq!(
@@ -401,7 +566,7 @@ mod tests {
             assert!(search.summaries_examined <= budget);
             let bounds =
                 event_time_bounds(&[col("ts").gt_eq(lit(-1_i64))], "ts").expect("lower bound");
-            let mut tail = index.search(bounds);
+            let mut tail = index.search(snapshot.chunks(), bounds);
             assert_eq!(
                 tail.merge_groups(),
                 [vec![count as u64 - 2], vec![count as u64 - 1]]

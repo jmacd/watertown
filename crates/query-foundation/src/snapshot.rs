@@ -5,18 +5,20 @@
 //! Immutable query snapshot membership.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{DataType, SchemaRef};
+use arrow::record_batch::RecordBatch;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::SortExpr;
+use datafusion::prelude::SessionContext;
 
 use crate::metrics::ChunkPruningMetrics;
 use crate::overlap::OverlapPolicy;
 use crate::provider::ChunkTableProvider;
-use crate::statistics::TimeInterval;
+use crate::statistics::{RangeIndex, TimeInterval};
 
 /// Event-time column used for conservative chunk pruning.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,6 +152,7 @@ pub struct DatasetSnapshot {
     snapshot_id: Arc<str>,
     schema: SchemaRef,
     chunks: Arc<[ChunkDescriptor]>,
+    ranges: Arc<OnceLock<RangeIndex>>,
     event_time: Option<EventTimeContract>,
     overlap: OverlapPolicy,
 }
@@ -181,6 +184,7 @@ impl DatasetSnapshot {
             snapshot_id,
             schema,
             chunks: chunks.into(),
+            ranges: Arc::new(OnceLock::new()),
             event_time,
             overlap,
         })
@@ -214,6 +218,34 @@ impl DatasetSnapshot {
     #[must_use]
     pub fn overlap(&self) -> &OverlapPolicy {
         &self.overlap
+    }
+
+    /// Read every row tied at the greatest non-null event time within the
+    /// optional inclusive interval, in the column's native units. The empty
+    /// result retains the snapshot schema. Clones share the lazy range index.
+    ///
+    /// Requires an event-time contract and a preserve-all or disjoint snapshot.
+    /// Row identity and duplicate resolution must be applied before this query.
+    pub async fn latest_by_event_time(
+        &self,
+        session: &SessionContext,
+        window: Option<TimeInterval>,
+    ) -> Result<RecordBatch> {
+        let contract = self.event_time().ok_or_else(|| {
+            DataFusionError::Plan("latest by event time requires an event-time column".into())
+        })?;
+        if !matches!(
+            self.overlap(),
+            OverlapPolicy::PreserveAll | OverlapPolicy::RequireDisjoint
+        ) {
+            return Err(DataFusionError::Plan(
+                "latest by event time requires resolved row identities".into(),
+            ));
+        }
+        self.ranges
+            .get_or_init(|| RangeIndex::new(self.chunks()))
+            .latest_rows(self, session, contract.column(), window)
+            .await
     }
 
     /// Build a chunk-aware DataFusion provider with fresh pruning counters.
