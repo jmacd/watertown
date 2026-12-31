@@ -271,6 +271,8 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: One commit after capture](0112-ordered-appends/README.md#one-commit-after-capture) · 2026-12-31 UTC.** TLogFS checks whether one intervening Delta commit preserved local records. The adapter also requires an unchanged series or a verified logical extension before reusing event-time ranges.
+
 **[0112: Reusing footer evidence after reopen](0112-ordered-appends/README.md#reusing-footer-evidence-after-reopen) · 2026-12-31 UTC.** Capture opened four pressure files on first use and zero on an unchanged reopen. Both reads checked one commit-log file and returned the same answers as a full sort.
 
 **[0112: Latest by event time on a captured snapshot](0112-ordered-appends/README.md#latest-by-event-time-on-a-captured-snapshot) · 2026-12-31 UTC.** After [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged latest-version reads, the event-time comparison opened four files for capture. Subsequent queries opened two for a tie, one for a late observation and zero for an empty window. All matched a full sort.

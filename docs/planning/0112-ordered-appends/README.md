@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-31 UTC · [One commit after capture](#one-commit-after-capture).**
+The adapter can carry saved footers across an unrelated commit or
+extend them after a verified append. It checks local record names
+separately from logical series membership.
+
 **2026-12-31 UTC · [Reusing footer evidence after reopen](#reusing-footer-evidence-after-reopen).**
 Reopening the same snapshot reduced capture from four pressure files
 to zero. Both captures opened one commit-log file to verify the series.
@@ -756,8 +761,8 @@ mapping to records. The recipe includes the time column and format
 version. Each caller supplies its own snapshot label, logical schema
 and overlap policy, which are checked against the restored membership.
 
-An unrelated data commit also changes the physical snapshot and triggers
-a fresh capture. Pending writes bypass reuse. A missing summary can be
+At this revision even an unrelated data commit changed the physical
+snapshot and triggered a fresh capture. Pending writes bypass reuse. A missing summary can be
 rebuilt; a damaged one returns an error. Sprintr records the source as
 `footers` or `summary` in `watertown.snapshot.evidence`.
 
@@ -769,8 +774,33 @@ also covered a pending append, rollback, a changed time column, a
 damaged summary and reconstruction after its removal. The Delta store meter excludes
 the local snapshot identity and summary files. Decoding the saved list
 and building the range index still take work proportional to membership.
-Reusing the prefix across a changed snapshot and recognizing eligible
-SQL plans remain open.
+
+### One commit after capture
+
+**2026-12-31 UTC · [Provider change](https://github.com/jmacd/watertown/commit/c0be5338af3146c0e51c3109d215a5100caddd6a).**
+When the physical snapshot changes, [TLogFS](../../../crates/tlogfs/src/persistence/layout.rs)
+checks the pinned Delta commit and its immediate predecessor against
+the current and saved snapshot identities. It accepts a local append
+only when the actions establish that the old record names still refer
+to the same data. A repeated prior version can change occurrence ranks.
+A covering merge can hide an earlier record. Either requires a fresh
+listing, as do removals, a missing predecessor and a gap of more than
+one commit. A failed read returns an error.
+
+The [adapter](../../../crates/provider/src/query_foundation_adapter.rs)
+also checks the logical series. After a sibling write, the original
+manifest must still match. After an append, Steward must verify the
+[new leaves against the prior frontier](#extending-a-saved-result).
+Only then does the adapter read the new footers and add their schemas
+and ranges. Sprintr distinguishes `unchanged_records` and
+`verified_suffix` from an exact `summary` hit or fresh `footers`.
+
+The [comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+targets zero pressure files after a sibling write, one after a late
+append, and both files after two intervening commits. The late row at
+500 should win through that cutoff, while the row at 2,000 remains
+latest overall. These counts exclude local Delta JSON reads and rewriting
+the summary. Reuse over longer gaps and automatic SQL planning remain open.
 
 ## Six heads after reopen
 
@@ -1035,7 +1065,8 @@ Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
 and a [cold snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
 list every version. Cold capture also reads each footer. The
 [saved evidence](#reusing-footer-evidence-after-reopen) avoids those
-reads on an exact match.
+reads on an exact match. [One adjacent commit](#one-commit-after-capture)
+can also preserve the prior records.
 
 Share the read-only part of Steward's sparse lookup with the query
 path. Steward should supply the root for the caller's snapshot; TinyFS
