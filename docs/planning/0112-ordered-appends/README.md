@@ -8,6 +8,13 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-31 UTC · [Latest by event time on a captured snapshot](#latest-by-event-time-on-a-captured-snapshot).**
+[jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged
+the latest-version and raw table reads. The next question is which rows
+have the greatest eligible observation time, even when a later append
+has an earlier timestamp. An explicit snapshot query now searches the
+recorded ranges. Cold snapshot capture still reads every footer.
+
 **2026-12-29 UTC · [Explaining a cold read](#explaining-a-cold-read).**
 Sprintr now distinguishes a search without a usable version hint from
 a second search after the first found no live payload. It also records
@@ -674,7 +681,7 @@ lateness window as a reason to skip a version.
 
 ### What the prototype does
 
-The [test-only index](../../../crates/query-foundation/src/statistics/range_index.rs)
+The [original test-only index](../../../crates/query-foundation/src/statistics/range_index.rs)
 in [`25f6c29b`](https://github.com/jmacd/watertown/commit/25f6c29b4eacc066477c820f11ecc464ce963470)
 uses [0103's chunk descriptors](../../../crates/query-foundation/src/snapshot.rs)
 and [query predicates](../../../crates/query-foundation/src/statistics.rs).
@@ -699,6 +706,37 @@ statistics, ties and a missing range. It checks actual object opens
 on three Parquet files and counts summary visits and payload requests
 on ordered histories of 10, 100 and 1,000 chunks. It identifies merge
 groups; it does not implement a new merge operator.
+
+### Latest by event time on a captured snapshot
+
+**2026-12-31 UTC · [Query foundation](https://github.com/jmacd/watertown/commit/405852781a31f46269fef772c85213c4c8df3527).**
+[`DatasetSnapshot::latest_by_event_time`](../../../crates/query-foundation/src/snapshot.rs)
+returns every row tied at the greatest non-null event time, optionally
+inside an inclusive interval in the column's native units. It accepts
+preserve-all and disjoint snapshots. Callers must resolve revision
+policies before this search. An empty answer keeps the logical schema.
+Ordinary SQL and `LatestVersion` keep their existing selection rules.
+
+The first query builds the range index from the captured descriptors.
+Clones share it. DataFusion applies the exact interval to each candidate
+and the reader keeps the winning rows across batches and chunks. A late
+append can win a narrower query and lose the unrestricted one.
+[Footer inference](https://github.com/jmacd/watertown/commit/b6da55e91180f3eefdd8d10f7857bc5db95a7913)
+now resolves the Parquet leaf by path. A nonempty row group with unknown
+times makes the file range unknown unless all its times are null. Snapshot
+reads keep that file eligible; writes requiring a range reject incomplete
+statistics instead of publishing a partial range.
+
+The [TinyFS adapter](https://github.com/jmacd/watertown/commit/781a813a494792bb56368694a053e2f812aeb609)
+holds a query guard on the captured generation and uses its own session.
+The [reopened pond comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+writes four versions at 100, 2,000, 2,000 and 500. It charges all four
+files to capture, then compares each result with an all-versions sort.
+The targets are two files for the tied maximum, one through 500 and
+zero through 99. The [ordered history comparison](../../../crates/query-foundation/src/statistics/range_index.rs)
+targets one Parquet object after capture at 10, 100 and 1,000 chunks.
+Persisting the index across opens and recognizing eligible SQL plans
+remain open.
 
 ## Six heads after reopen
 

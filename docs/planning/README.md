@@ -271,6 +271,8 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: Latest by event time on a captured snapshot](0112-ordered-appends/README.md#latest-by-event-time-on-a-captured-snapshot) · 2026-12-31 UTC.** After [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged latest-version reads, the explicit snapshot query uses chunk ranges to find all rows tied at the greatest eligible time. The comparison charges TinyFS footer reads to snapshot capture separately.
+
 **[0112: Explaining a cold read](0112-ordered-appends/README.md#explaining-a-cold-read) · 2026-12-29 UTC.** Sprintr records the version floor, distinguishes a missing hint from a full retry, and identifies pending reads that skip the committed lookup.
 
 **[0112: Six wells outside the sample](0112-ordered-appends/README.md#six-wells-outside-the-sample) · 2026-12-29 UTC.** Cold discovery opened the 12 files belonging to six unsampled wells and none from their 64 neighbors. Fetching the decisions opened six files and matched replay.
@@ -291,7 +293,7 @@ The [December 28 design](0112-ordered-appends/metadata-and-deployment-windows.md
 
 The [single-writer clarification](0112-ordered-appends/README.md#reestablishing-a-single-writer) contrasts HydroVu's assumed complete prefix with a collector log whose points can arrive out of order. A change of writer and the arrival of a delayed point are separate events.
 
-The [range-index experiment](0112-ordered-appends/README.md#incremental-range-index) keeps append order and uses recorded ranges to find the latest eligible observation, select a time window and group overlapping versions. The prototype is confined to query-foundation tests; persistent lookup costs remain open.
+The [range-index experiment](0112-ordered-appends/README.md#incremental-range-index) keeps append order and uses recorded ranges to find the latest eligible observation, select a time window and group overlapping versions. Grouping remains experimental; persistent lookup costs remain open.
 
 The [six-series control](0112-ordered-appends/README.md#six-heads-after-reopen) separates finding the last append from fetching its bytes after reopening a pond. The [architecture review](0112-ordered-appends/README.md#reuse-the-incremental-paths) traces what Steward already does for incremental pulls. Compare a verified summary of the existing ledger with six independent series before choosing a new index.
 
