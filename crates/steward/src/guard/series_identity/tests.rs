@@ -529,6 +529,95 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
+-> anyhow::Result<()> {
+    use datafusion::prelude::{col, lit};
+    use provider::query_foundation_adapter::capture_tinyfs_snapshot;
+    use query_foundation::overlap::OverlapPolicy;
+    use query_foundation::snapshot::EventTimeContract;
+    use query_foundation::statistics::TimeInterval;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "event-time").await?;
+    let meta = PondUserMetadata::new(vec!["event-time".into()]);
+    let name = "/pressure.series";
+    let batch = |producer_seq: i64, timestamp: i64| {
+        Decision {
+            producer_seq,
+            timestamp,
+            active: producer_seq == 4,
+        }
+        .batch()
+    };
+    for (seq, time) in [(1, 100), (2, 2000), (3, 2000), (4, CUTOFF)] {
+        let tx = ship.begin_write(&meta).await?;
+        _ = tx
+            .root()
+            .await?
+            .write_series_from_batch(name, &batch(seq, time), None)
+            .await?;
+        _ = tx.commit().await?;
+    }
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    let id = tx.root().await?.get_node_path(name).await?.id();
+    let context = tx.provider_context()?;
+    metrics.reset();
+    let snapshot = capture_tinyfs_snapshot(
+        &context,
+        id,
+        "pressure",
+        batch(1, 100).schema(),
+        Some(EventTimeContract::new("timestamp")),
+        OverlapPolicy::PreserveAll,
+    )
+    .await?;
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 4);
+    let mut answers = Vec::new();
+    for (through, expected_files) in [(2000, 2), (CUTOFF, 1), (99, 0)] {
+        metrics.reset();
+        let window = TimeInterval::try_new(0, through)?;
+        let actual = snapshot.latest_by_event_time(Some(window)).await?;
+        let work = metrics.snapshot();
+        assert_eq!(files_read(&work, id.node_id()), expected_files, "{work:?}");
+        answers.push((through, actual));
+    }
+
+    let all = provider::create_listing_table_provider(id, &context).await?;
+    for (through, actual) in answers {
+        let batches = context
+            .datafusion_session
+            .read_table(all.clone())?
+            .filter(col("timestamp").lt_eq(lit(through)))?
+            .sort(vec![
+                col("timestamp").sort(false, false),
+                col("producer_seq").sort(true, false),
+            ])?
+            .collect()
+            .await?;
+        let full = arrow::compute::concat_batches(snapshot.snapshot().schema(), &batches)?;
+        let rows: Vec<Decision> = serde_arrow::from_record_batch(&full)?;
+        let tied = rows.first().map_or(0, |first| {
+            rows.iter()
+                .take_while(|row| row.timestamp == first.timestamp)
+                .count()
+        });
+        assert_eq!(actual, full.slice(0, tied), "through {through}");
+    }
+    _ = tx.commit().await?;
+    let error = snapshot
+        .latest_by_event_time(None)
+        .await
+        .expect_err("closed snapshot");
+    assert!(error.to_string().contains("closed"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cold_heads_outside_the_sample_read_only_the_requested_histories() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("pond");

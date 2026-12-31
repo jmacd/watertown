@@ -15,6 +15,7 @@ use bytes::Bytes;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::prelude::SessionContext;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use parquet::arrow::async_reader::MetadataFetch;
@@ -39,6 +40,7 @@ use crate::TinyFsPathBuilder;
 #[derive(Clone)]
 pub struct TinyFsDatasetSnapshot {
     snapshot: DatasetSnapshot,
+    session: Arc<SessionContext>,
     coherence: Option<Arc<CoherenceState>>,
     generation: Option<u64>,
 }
@@ -59,6 +61,26 @@ impl TinyFsDatasetSnapshot {
             self.coherence.clone(),
             self.generation,
         ))
+    }
+
+    /// Read all rows tied for the latest non-null event time in the captured
+    /// generation. Window endpoints are inclusive, in the column's native units.
+    pub async fn latest_by_event_time(&self, window: Option<TimeInterval>) -> Result<RecordBatch> {
+        let current = self.coherence.as_ref().zip(self.generation);
+        let _query = current
+            .map(|(state, generation)| state.begin_query(generation))
+            .transpose()
+            .map_err(external_error)?;
+        let latest = self
+            .snapshot
+            .latest_by_event_time(&self.session, window)
+            .await?;
+        if let Some((state, generation)) = current {
+            state
+                .ensure_generation(generation)
+                .map_err(external_error)?;
+        }
+        Ok(latest)
     }
 }
 
@@ -320,6 +342,7 @@ pub async fn capture_tinyfs_snapshot(
     let snapshot = DatasetSnapshot::try_new(snapshot_id, schema, chunks, event_time, overlap)?;
     Ok(TinyFsDatasetSnapshot {
         snapshot,
+        session: Arc::clone(&context.datafusion_session),
         coherence,
         generation,
     })

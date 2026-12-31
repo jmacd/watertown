@@ -166,6 +166,12 @@ async fn captures_exact_versions_and_rejects_stale_generation_execution() -> Res
         stale_error.to_string().contains("provider is stale"),
         "{stale_error}"
     );
+    let miss = query_foundation::statistics::TimeInterval::try_new(30, 40)?;
+    let stale = first
+        .latest_by_event_time(Some(miss))
+        .await
+        .expect_err("an empty search must still reject the stale snapshot");
+    assert!(stale.to_string().contains("provider is stale"), "{stale}");
 
     let second = capture_tinyfs_snapshot(
         &context,
@@ -177,6 +183,10 @@ async fn captures_exact_versions_and_rejects_stale_generation_execution() -> Res
     )
     .await?;
     assert_eq!(second.snapshot().chunks().len(), 2);
+    assert_eq!(
+        second.latest_by_event_time(None).await?,
+        batch(vec![3], vec![30.0])?
+    );
     assert_eq!(
         second
             .snapshot()
