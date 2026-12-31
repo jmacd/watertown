@@ -151,7 +151,7 @@ fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i
     Ok(None)
 }
 
-fn single_node_floor(stats: &serde_json::Value) -> Option<(&str, i64)> {
+pub(super) fn single_node_floor(stats: &serde_json::Value) -> Option<(&str, i64)> {
     // A nonempty file containing only this node proves at least one row
     // reaches the minimum. A maximum can be a loose upper limit.
     let node = stats["minValues"]["node_id"].as_str()?;

@@ -34,6 +34,15 @@ pub struct FileVersionInfo {
     pub occurrence: u32,
 }
 
+/// Evidence about local table record names between committed snapshots.
+/// An append preserves the prefix but still needs logical verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableLayoutChange {
+    Unchanged,
+    Appended,
+    Unknown,
+}
+
 impl FileVersionInfo {
     #[must_use]
     pub fn event_times(&self) -> (Option<i64>, Option<i64>) {
@@ -340,6 +349,18 @@ pub trait PersistenceLayer: Send + Sync {
     /// conservatively.
     async fn snapshot_identity(&self) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Prove that the local records through `through` from `previous` still
+    /// address the same data at `current`. Both tokens come from `snapshot_identity`.
+    async fn table_layout_change(
+        &self,
+        _id: FileID,
+        _previous: &str,
+        _current: &str,
+        _through: u64,
+    ) -> Result<TableLayoutChange> {
+        Ok(TableLayoutChange::Unknown)
     }
 
     /// Point-read metadata for one exact immutable file version.

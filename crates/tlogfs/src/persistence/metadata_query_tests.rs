@@ -519,6 +519,62 @@ async fn ordinary_append_preserves_expired_commit_history_after_a_checkpoint()
 }
 
 #[tokio::test]
+async fn local_table_mapping_requires_an_adjacent_append_above_the_saved_versions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tinyfs::persistence::TableLayoutChange::{Appended, Unchanged, Unknown};
+
+    let (_dir, mut persistence, sibling) = fixture().await;
+    let id = FileID::new_in_partition(
+        sibling.part_id(),
+        EntryType::TablePhysicalSeries,
+        sibling.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 3)]).await;
+    let tx = persistence.begin_test().await?;
+    let first = tx.state()?.snapshot_identity().await?.expect("seed");
+    tx.commit_test().await?;
+
+    let mut covering = row(id, 9);
+    covering.collapsed_from = Some(1);
+    covering.collapsed_through = Some(7);
+    let mut previous = first.clone();
+    for (record, through, expected) in [
+        (row(sibling, 2), 3, Unchanged),
+        (row(id, 7), 3, Appended),
+        (row(id, 7), 7, Unknown),
+        (covering, 7, Unknown),
+    ] {
+        commit_rows(&mut persistence, vec![record]).await;
+        let tx = persistence.begin_test().await?;
+        let state = tx.state()?;
+        let current = state.snapshot_identity().await?.expect("tip");
+        assert_eq!(
+            state
+                .table_layout_change(id, &previous, &current, through)
+                .await?,
+            expected
+        );
+        assert_eq!(
+            state
+                .table_layout_change(id, &previous, &first, through)
+                .await?,
+            Unknown
+        );
+        if previous != first {
+            assert_eq!(
+                state
+                    .table_layout_change(id, &first, &current, through)
+                    .await?,
+                Unknown
+            );
+        }
+        tx.commit_test().await?;
+        previous = current;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Result<(), TLogFSError>
 {
     let (_dir, mut persistence, id) = fixture().await;
