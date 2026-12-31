@@ -122,6 +122,51 @@ pub fn extract_temporal_bounds_from_batch(
     )))
 }
 
+/// Inclusive bounds in the physical column's native units. A partial range
+/// cannot exclude any rows in the file, even when other groups have statistics.
+pub fn parquet_time_range(
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    column: &str,
+) -> Result<Option<(i64, i64)>> {
+    use parquet::file::statistics::Statistics;
+
+    // A nested field can occupy several leaves before the timestamp column.
+    let leaf = metadata
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|field| field.path().parts() == [column])
+        .ok_or_else(|| crate::Error::Other(format!("Missing Parquet time column '{column}'")))?;
+    let mut range: Option<(i64, i64)> = None;
+    let mut complete = true;
+    for group in metadata.row_groups() {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        let chunk = group.columns().get(leaf).ok_or_else(|| {
+            crate::Error::Other(format!("Missing Parquet row group column '{column}'"))
+        })?;
+        let Some(Statistics::Int64(stats)) = chunk.statistics() else {
+            complete = false;
+            continue;
+        };
+        let (Some(&lo), Some(&hi)) = (stats.min_opt(), stats.max_opt()) else {
+            if stats.null_count_opt() != Some(group.num_rows() as u64) {
+                complete = false;
+            }
+            continue;
+        };
+        if lo > hi {
+            return Err(crate::Error::Other(format!(
+                "Inverted Parquet range for '{column}': {lo} > {hi}"
+            )));
+        }
+        range = Some(range.map_or((lo, hi), |(min, max)| (min.min(lo), max.max(hi))));
+    }
+    Ok(if complete { range } else { None })
+}
+
 /// Extract temporal bounds from ParquetMetaData (high-level API).
 /// Returns timestamps normalized to **microseconds** for consistent storage.
 /// Used when parsing existing parquet files (e.g., copy command).
@@ -131,7 +176,6 @@ pub fn extract_temporal_bounds_from_parquet_metadata(
     ts_column: &str,
 ) -> Result<(i64, i64)> {
     use arrow_schema::{DataType, TimeUnit};
-    use parquet::file::statistics::Statistics;
 
     let ts_field = schema
         .fields()
@@ -144,12 +188,6 @@ pub fn extract_temporal_bounds_from_parquet_metadata(
             ))
         })?;
 
-    let ts_col_idx = schema
-        .fields()
-        .iter()
-        .position(|f| f.name() == ts_column)
-        .expect("already validated above");
-
     // Determine the multiplier to convert to microseconds based on Arrow schema
     let to_micros_multiplier: i64 = match ts_field.data_type() {
         DataType::Timestamp(TimeUnit::Second, _) => 1_000_000,
@@ -160,41 +198,18 @@ pub fn extract_temporal_bounds_from_parquet_metadata(
         _ => 1,               // Default: assume microseconds
     };
 
-    let mut global_min: Option<i64> = None;
-    let mut global_max: Option<i64> = None;
-
-    for row_group in parquet_meta.row_groups() {
-        if ts_col_idx >= row_group.columns().len() {
-            continue;
-        }
-
-        let column_chunk = &row_group.columns()[ts_col_idx];
-        if let Some(stats) = column_chunk.statistics()
-            && let Statistics::Int64(int64_stats) = stats
-            && let (Some(&min_val), Some(&max_val)) = (int64_stats.min_opt(), int64_stats.max_opt())
-        {
-            global_min = Some(global_min.map_or(min_val, |v| v.min(min_val)));
-            global_max = Some(global_max.map_or(max_val, |v| v.max(max_val)));
-        }
-    }
-
-    match (global_min, global_max) {
-        (Some(min), Some(max)) => {
-            // Normalize to microseconds
-            let (min_micros, max_micros) = if to_micros_multiplier < 0 {
-                (
-                    min.div_euclid(-to_micros_multiplier),
-                    max.div_euclid(-to_micros_multiplier),
-                )
-            } else {
-                (min * to_micros_multiplier, max * to_micros_multiplier)
-            };
-            Ok((min_micros, max_micros))
-        }
-        _ => Err(crate::Error::Other(format!(
-            "No statistics found for timestamp column '{}'",
-            ts_column
-        ))),
+    let (min, max) = parquet_time_range(parquet_meta, ts_column)?.ok_or_else(|| {
+        crate::Error::Other(format!(
+            "No statistics found for timestamp column '{ts_column}' in one or more row groups"
+        ))
+    })?;
+    if to_micros_multiplier < 0 {
+        Ok((
+            min.div_euclid(-to_micros_multiplier),
+            max.div_euclid(-to_micros_multiplier),
+        ))
+    } else {
+        Ok((min * to_micros_multiplier, max * to_micros_multiplier))
     }
 }
 
@@ -987,6 +1002,57 @@ mod tests {
         );
 
         debug!("[OK] Temporal bounds extraction using Arrow kernels works!");
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_row_group_statistics_cannot_supply_a_file_range() -> TestResult {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::ParquetMetaData;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let encode = |time: i64, stats| -> parquet::errors::Result<ParquetMetaData> {
+            let batch = record_batch!(("ts", Int64, [time]))?;
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(stats)
+                .build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+            writer.write(&batch)?;
+            writer.close()
+        };
+        let known = encode(10, EnabledStatistics::Chunk)?;
+        let unknown = encode(90, EnabledStatistics::None)?;
+        let partial = ParquetMetaData::new(
+            known.file_metadata().clone(),
+            vec![known.row_group(0).clone(), unknown.row_group(0).clone()],
+        );
+        assert_eq!(super::parquet_time_range(&partial, "ts")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn time_range_uses_the_parquet_leaf_after_a_nested_field() -> TestResult {
+        use arrow_array::{ArrayRef, Int64Array, StructArray};
+
+        let child = |name: &str, value: i64| {
+            (
+                Arc::new(Field::new(name, DataType::Int64, false)),
+                Arc::new(Int64Array::from(vec![value])) as ArrayRef,
+            )
+        };
+        let nested = StructArray::from(vec![child("x", 1), child("y", 2)]);
+        let batch = RecordBatch::try_from_iter([
+            ("coords", Arc::new(nested) as ArrayRef),
+            ("ts", Arc::new(Int64Array::from(vec![90])) as ArrayRef),
+        ])?;
+        let bytes = super::serialize_batch_to_parquet(&batch)?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            bytes::Bytes::from(bytes),
+        )?;
+        assert_eq!(
+            super::parquet_time_range(reader.metadata(), "ts")?,
+            Some((90, 90))
+        );
         Ok(())
     }
 

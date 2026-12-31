@@ -21,7 +21,6 @@ use parquet::arrow::async_reader::MetadataFetch;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
-use parquet::file::statistics::Statistics;
 use query_foundation::materialize::{
     MaterializationCommit, MaterializationProgress, MaterializationPublication,
     TransactionalBatchWriter, TransactionalMaterializationSink,
@@ -486,28 +485,10 @@ fn parquet_event_time_bounds(
             schema.field(field_index).data_type()
         )));
     }
-    let mut minimum = None;
-    let mut maximum = None;
-    for row_group in metadata.row_groups() {
-        let Some(column) = row_group.columns().get(field_index) else {
-            return Err(DataFusionError::Plan(format!(
-                "TinyFS Parquet row group is missing event-time column '{event_time}'"
-            )));
-        };
-        if let Some(Statistics::Int64(statistics)) = column.statistics()
-            && let (Some(min), Some(max)) = (statistics.min_opt(), statistics.max_opt())
-        {
-            minimum = Some(minimum.map_or(*min, |current: i64| current.min(*min)));
-            maximum = Some(maximum.map_or(*max, |current: i64| current.max(*max)));
-        }
-    }
-    match (minimum, maximum) {
-        (Some(minimum), Some(maximum)) => Ok(Some(TimeInterval::try_new(minimum, maximum)?)),
-        (None, None) => Ok(None),
-        _ => Err(DataFusionError::Plan(format!(
-            "TinyFS Parquet event-time statistics for '{event_time}' are incomplete"
-        ))),
-    }
+    tinyfs::arrow::parquet::parquet_time_range(metadata, event_time)
+        .map_err(external_error)?
+        .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
+        .transpose()
 }
 
 fn external_error(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
