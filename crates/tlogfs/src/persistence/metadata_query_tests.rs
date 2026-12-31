@@ -575,6 +575,48 @@ async fn local_table_mapping_requires_an_adjacent_append_above_the_saved_version
 }
 
 #[tokio::test]
+async fn table_layout_distinguishes_retired_commit_from_a_read_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tinyfs::persistence::TableLayoutChange;
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let tx = persistence.begin_test().await?;
+    let base = tx.state()?.snapshot_identity().await?.expect("seed");
+    let version = tx.persistence().table().version().expect("seed version");
+    let commit = tx
+        .persistence()
+        .store_path()
+        .join("_delta_log")
+        .join(format!("{version:020}.json"));
+    tx.commit_test().await?;
+    commit_rows(&mut persistence, vec![row(id, 2)]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let tip = state.snapshot_identity().await?.expect("tip");
+    std::fs::remove_file(&commit)?;
+    assert_eq!(
+        state.table_layout_change(id, &base, &tip, 1).await?,
+        TableLayoutChange::Unknown
+    );
+    std::fs::create_dir(&commit)?;
+    let error = state
+        .table_layout_change(id, &base, &tip, 1)
+        .await
+        .expect_err("unreadable Delta commit");
+    assert!(
+        error.to_string().contains(&commit.display().to_string()),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Result<(), TLogFSError>
 {
     let (_dir, mut persistence, id) = fixture().await;
