@@ -12,8 +12,9 @@ also answer "which observation has the greatest timestamp?"
 [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged
 the latest-version and raw table reads. The next question is which rows
 have the greatest eligible observation time, even when a later append
-has an earlier timestamp. An explicit snapshot query now searches the
-recorded ranges. Cold snapshot capture still reads every footer.
+has an earlier timestamp. After opening four files for snapshot capture,
+the explicit query opened two for a tie, one for the late observation
+and zero for an empty window.
 
 **2026-12-29 UTC · [Explaining a cold read](#explaining-a-cold-read).**
 Sprintr now distinguishes a search without a usable version hint from
@@ -730,13 +731,13 @@ statistics instead of publishing a partial range.
 The [TinyFS adapter](https://github.com/jmacd/watertown/commit/781a813a494792bb56368694a053e2f812aeb609)
 holds a query guard on the captured generation and uses its own session.
 The [reopened pond comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
-writes four versions at 100, 2,000, 2,000 and 500. It charges all four
-files to capture, then compares each result with an all-versions sort.
-The targets are two files for the tied maximum, one through 500 and
-zero through 99. The [ordered history comparison](../../../crates/query-foundation/src/statistics/range_index.rs)
-targets one Parquet object after capture at 10, 100 and 1,000 chunks.
-Persisting the index across opens and recognizing eligible SQL plans
-remain open.
+writes four versions at 100, 2,000, 2,000 and 500.
+[CI at `379d0652`](https://github.com/jmacd/watertown/actions/runs/52900439351/job/163773669868)
+confirmed that capture opened all four files. The queries then opened
+two files for the tied maximum, one through 500 and zero through 99.
+Each result matched the all-versions sort. The [ordered history comparison](../../../crates/query-foundation/src/statistics/range_index.rs)
+opened one Parquet object after capture at 10, 100 and 1,000 chunks.
+These counts exclude the cost of building the in-memory index.
 
 ## Six heads after reopen
 
