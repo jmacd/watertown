@@ -271,6 +271,8 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: Reusing footer evidence after reopen](0112-ordered-appends/README.md#reusing-footer-evidence-after-reopen) · 2026-12-31 UTC.** TinyFS snapshot capture can reuse validated version metadata when the logical series, physical snapshot and time column match. A changed snapshot requires fresh evidence.
+
 **[0112: Latest by event time on a captured snapshot](0112-ordered-appends/README.md#latest-by-event-time-on-a-captured-snapshot) · 2026-12-31 UTC.** After [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged latest-version reads, the event-time comparison opened four files for capture. Subsequent queries opened two for a tie, one for a late observation and zero for an empty window. All matched a full sort.
 
 **[0112: Explaining a cold read](0112-ordered-appends/README.md#explaining-a-cold-read) · 2026-12-29 UTC.** Sprintr records the version floor, distinguishes a missing hint from a full retry, and identifies pending reads that skip the committed lookup.

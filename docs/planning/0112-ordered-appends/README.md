@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-31 UTC · [Reusing footer evidence after reopen](#reusing-footer-evidence-after-reopen).**
+The TinyFS adapter can reuse the captured version list and ranges when
+both the series and the physical snapshot match. The comparison counts
+series reads separately from confirming the commit tip.
+
 **2026-12-31 UTC · [Latest by event time on a captured snapshot](#latest-by-event-time-on-a-captured-snapshot).**
 [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged
 the latest-version and raw table reads. The next question is which rows
@@ -739,6 +744,33 @@ Each result matched the all-versions sort. The [ordered history comparison](../.
 opened one Parquet object after capture at 10, 100 and 1,000 chunks.
 These counts exclude the cost of building the in-memory index.
 
+### Reusing footer evidence after reopen
+
+**2026-12-31 UTC · [Provider change](https://github.com/jmacd/watertown/commit/b4bdc80c18846eb234b4ef60d9f4e480aea1fd84).**
+The [adapter](../../../crates/provider/src/query_foundation_adapter.rs)
+saves the exact local record names, logical chunk IDs, row counts,
+native time ranges and distinct Arrow schemas in the [checksummed table
+summary](../../../crates/provider/src/version_cache/summary.rs). The
+series manifest identifies the logical rows. The [physical snapshot
+identity](../../../crates/tinyfs/src/persistence.rs) covers the local
+mapping to records. The recipe includes the time column and format
+version. Each caller supplies its own snapshot label, logical schema
+and overlap policy, which are checked against the restored membership.
+
+An unrelated data commit also changes the physical snapshot and triggers
+a fresh capture. Pending writes bypass reuse. A missing summary can be
+rebuilt; a damaged one returns an error. Sprintr records the source as
+`footers` or `summary` in `watertown.snapshot.evidence`.
+
+The [comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+targets four pressure files on the first capture and zero after reopening
+the same snapshot, plus one commit-log file each time. Both sets of
+answers must match the same full sort. The Delta store meter excludes
+the local snapshot identity and summary files. Decoding the saved list
+and building the range index still take work proportional to membership.
+Reusing the prefix across a changed snapshot and recognizing eligible
+SQL plans remain open.
+
 ## Six heads after reopen
 
 **2026-12-28 UTC · [Storage control](https://github.com/jmacd/watertown/commit/4823492211e747f8fecf1b1bede31b7a375cec13).** A head names the last nonempty
@@ -999,10 +1031,10 @@ explain the choice of search. The store meter measures files opened.
 ### Conditions for reusing a lookup
 
 Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
-and [snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
-list every version today. Snapshot capture also reads each footer.
-Building the index there on every open would pay the discovery cost
-before the first search.
+and a [cold snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
+list every version. Cold capture also reads each footer. The
+[saved evidence](#reusing-footer-evidence-after-reopen) avoids those
+reads on an exact match.
 
 Share the read-only part of Steward's sparse lookup with the query
 path. Steward should supply the root for the caller's snapshot; TinyFS
