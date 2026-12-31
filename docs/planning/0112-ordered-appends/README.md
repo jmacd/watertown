@@ -9,9 +9,8 @@ also answer "which observation has the greatest timestamp?"
 ## Starting point and outcome
 
 **2026-12-31 UTC · [Reusing footer evidence after reopen](#reusing-footer-evidence-after-reopen).**
-The TinyFS adapter can reuse the captured version list and ranges when
-both the series and the physical snapshot match. The comparison counts
-series reads separately from confirming the commit tip.
+Reopening the same snapshot reduced capture from four pressure files
+to zero. Both captures opened one commit-log file to verify the series.
 
 **2026-12-31 UTC · [Latest by event time on a captured snapshot](#latest-by-event-time-on-a-captured-snapshot).**
 [jmacd/watertown#274](https://github.com/jmacd/watertown/pull/274) merged
@@ -762,10 +761,12 @@ a fresh capture. Pending writes bypass reuse. A missing summary can be
 rebuilt; a damaged one returns an error. Sprintr records the source as
 `footers` or `summary` in `watertown.snapshot.evidence`.
 
-The [comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
-targets four pressure files on the first capture and zero after reopening
+[CI at `c6e09aad`](https://github.com/jmacd/watertown/actions/runs/52912908425/job/163814395187)
+confirmed four pressure files on first capture and zero after reopening
 the same snapshot, plus one commit-log file each time. Both sets of
-answers must match the same full sort. The Delta store meter excludes
+answers matched the same full sort. The [comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+also covered a pending append, rollback, a changed time column, a
+damaged summary and reconstruction after its removal. The Delta store meter excludes
 the local snapshot identity and summary files. Decoding the saved list
 and building the range index still take work proportional to membership.
 Reusing the prefix across a changed snapshot and recognizing eligible
