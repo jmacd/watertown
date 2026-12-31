@@ -25,12 +25,12 @@ percent-encoding.workspace = true
 serde_qs.workspace = true
 arrow.workspace = true
 arrow-csv.workspace = true
-arrow-schema.workspace = true
+arrow-schema = { workspace = true, features = ["serde"] }
 async-trait.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 async-compression.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 thiserror.workspace = true
 tinyfs.workspace = true
 query-foundation.workspace = true

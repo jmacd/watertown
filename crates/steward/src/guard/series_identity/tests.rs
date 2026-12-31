@@ -4,7 +4,10 @@
 
 use crate::{PondUserMetadata, Ship, StewardTransactionGuard};
 use arrow_array::{RecordBatch, record_batch};
+use provider::query_foundation_adapter::capture_tinyfs_snapshot;
 use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
+use query_foundation::overlap::OverlapPolicy;
+use query_foundation::snapshot::EventTimeContract;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
@@ -531,10 +534,7 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
 #[tokio::test]
 async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
 -> anyhow::Result<()> {
-    use datafusion::prelude::{col, lit};
-    use provider::query_foundation_adapter::capture_tinyfs_snapshot;
-    use query_foundation::overlap::OverlapPolicy;
-    use query_foundation::snapshot::EventTimeContract;
+    use datafusion::prelude::col;
     use query_foundation::statistics::TimeInterval;
 
     let temp = tempfile::tempdir()?;
@@ -561,59 +561,194 @@ async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
     }
     drop(ship);
 
+    let mut answers = Vec::new();
+    for (label, capture_files) in [("cold", 4), ("reopened", 0)] {
+        let mut ship = Ship::open_pond(&path).await?;
+        let metrics = ship.meter_data_reads().await?;
+        let tx = ship.begin_read(&meta).await?;
+        let id = tx.root().await?.get_node_path(name).await?.id();
+        let context = tx.provider_context()?;
+        metrics.reset();
+        let snapshot = capture_tinyfs_snapshot(
+            &context,
+            id,
+            label,
+            batch(1, 100).schema(),
+            Some(EventTimeContract::new("timestamp")),
+            OverlapPolicy::PreserveAll,
+        )
+        .await?;
+        let work = metrics.snapshot();
+        assert_eq!(
+            files_read(&work, id.node_id()),
+            capture_files,
+            "{label}: {work:?}"
+        );
+        assert_eq!(
+            files_read(&work, tinyfs::LOG_NODE_UUID),
+            1,
+            "{label}: {work:?}"
+        );
+        assert_eq!(snapshot.snapshot().snapshot_id(), label);
+        for (through, expected_files) in [(2000, 2), (CUTOFF, 1), (99, 0)] {
+            metrics.reset();
+            let window = TimeInterval::try_new(0, through)?;
+            let actual = snapshot.latest_by_event_time(Some(window)).await?;
+            let work = metrics.snapshot();
+            assert_eq!(
+                files_read(&work, id.node_id()),
+                expected_files,
+                "{label}: {work:?}"
+            );
+            answers.push((label, through, actual));
+        }
+        _ = tx.commit().await?;
+        let error = snapshot
+            .latest_by_event_time(None)
+            .await
+            .expect_err("closed snapshot");
+        assert!(error.to_string().contains("closed"), "{error}");
+    }
+
     let mut ship = Ship::open_pond(&path).await?;
-    let metrics = ship.meter_data_reads().await?;
     let tx = ship.begin_read(&meta).await?;
     let id = tx.root().await?.get_node_path(name).await?.id();
     let context = tx.provider_context()?;
-    metrics.reset();
-    let snapshot = capture_tinyfs_snapshot(
-        &context,
-        id,
-        "pressure",
-        batch(1, 100).schema(),
-        Some(EventTimeContract::new("timestamp")),
-        OverlapPolicy::PreserveAll,
-    )
-    .await?;
-    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 4);
-    let mut answers = Vec::new();
-    for (through, expected_files) in [(2000, 2), (CUTOFF, 1), (99, 0)] {
-        metrics.reset();
-        let window = TimeInterval::try_new(0, through)?;
-        let actual = snapshot.latest_by_event_time(Some(window)).await?;
-        let work = metrics.snapshot();
-        assert_eq!(files_read(&work, id.node_id()), expected_files, "{work:?}");
-        answers.push((through, actual));
-    }
-
     let all = provider::create_listing_table_provider(id, &context).await?;
-    for (through, actual) in answers {
-        let batches = context
-            .datafusion_session
-            .read_table(all.clone())?
-            .filter(col("timestamp").lt_eq(lit(through)))?
-            .sort(vec![
-                col("timestamp").sort(false, false),
-                col("producer_seq").sort(true, false),
-            ])?
-            .collect()
-            .await?;
-        let full = arrow::compute::concat_batches(snapshot.snapshot().schema(), &batches)?;
-        let rows: Vec<Decision> = serde_arrow::from_record_batch(&full)?;
-        let tied = rows.first().map_or(0, |first| {
-            rows.iter()
-                .take_while(|row| row.timestamp == first.timestamp)
-                .count()
+    let batches = context
+        .datafusion_session
+        .read_table(all)?
+        .sort(vec![
+            col("timestamp").sort(false, false),
+            col("producer_seq").sort(true, false),
+        ])?
+        .collect()
+        .await?;
+    let full = arrow::compute::concat_batches(&batch(1, 100).schema(), &batches)?;
+    let rows: Vec<Decision> = serde_arrow::from_record_batch(&full)?;
+    assert_eq!(rows.len(), 4);
+    for (label, through, actual) in answers {
+        let start = rows.partition_point(|row| row.timestamp > through);
+        let eligible = &rows[start..];
+        let tied = eligible.first().map_or(0, |first| {
+            eligible.partition_point(|row| row.timestamp == first.timestamp)
         });
-        assert_eq!(actual, full.slice(0, tied), "through {through}");
+        assert_eq!(actual, full.slice(start, tied), "{label} through {through}");
     }
     _ = tx.commit().await?;
-    let error = snapshot
-        .latest_by_event_time(None)
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "footer-reuse").await?;
+    let meta = PondUserMetadata::new(vec!["footer-reuse".into()]);
+    let name = "/pressure.series";
+    let first = Decision {
+        producer_seq: 1,
+        timestamp: 2000,
+        active: false,
+    };
+    let late = Decision {
+        producer_seq: 2,
+        timestamp: CUTOFF,
+        active: true,
+    };
+    let tx = ship.begin_write(&meta).await?;
+    let root = tx.root().await?;
+    _ = root
+        .write_series_from_batch(name, &first.batch(), None)
+        .await?;
+    let id = root.get_node_path(name).await?.id();
+    _ = tx.commit().await?;
+    let capture = async |context: &tinyfs::ProviderContext, column: &str| {
+        capture_tinyfs_snapshot(
+            context,
+            id,
+            "same-label",
+            first.batch().schema(),
+            Some(EventTimeContract::new(column)),
+            OverlapPolicy::PreserveAll,
+        )
         .await
-        .expect_err("closed snapshot");
-    assert!(error.to_string().contains("closed"), "{error}");
+    };
+
+    let tx = ship.begin_write(&meta).await?;
+    let context = tx.provider_context()?;
+    let committed = capture(&context, "timestamp").await?;
+    assert_eq!(committed.snapshot().chunks().len(), 1);
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(name, &late.batch(), None)
+        .await?;
+    let pending = capture(&context, "timestamp").await?;
+    assert_eq!(pending.snapshot().chunks().len(), 2);
+    assert!(committed.latest_by_event_time(None).await.is_err());
+    _ = tx.abort("discard late sample").await;
+
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    metrics.reset();
+    let restored = capture(&tx.provider_context()?, "timestamp").await?;
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 0);
+    assert_eq!(restored.snapshot().chunks().len(), 1);
+    _ = tx.commit().await?;
+    drop(ship);
+
+    // The logical series is unchanged, but a different Delta snapshot no
+    // longer proves that the cached local record mapping is current.
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_write(&meta).await?;
+    tx.root()
+        .await?
+        .write_file_path_from_slice("/sibling", b"new")
+        .await?;
+    _ = tx.commit().await?;
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    metrics.reset();
+    let refreshed = capture(&tx.provider_context()?, "timestamp").await?;
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 1);
+    assert_eq!(refreshed.latest_by_event_time(None).await?, first.batch());
+    _ = tx.commit().await?;
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_write(&meta).await?;
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(name, &late.batch(), None)
+        .await?;
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta).await?;
+    let isolated = tempfile::tempdir()?;
+    let context = tx
+        .provider_context()?
+        .with_cache_dir(isolated.path().to_owned());
+    let by_time = capture(&context, "timestamp").await?;
+    assert_eq!(by_time.snapshot().chunks().len(), 2);
+    assert_eq!(by_time.latest_by_event_time(None).await?, first.batch());
+    let by_sequence = capture(&context, "producer_seq").await?;
+    assert_eq!(by_sequence.latest_by_event_time(None).await?, late.batch());
+    let mut files = std::fs::read_dir(isolated.path())?;
+    let summary = files.next().expect("saved footer summary")?.path();
+    assert!(files.next().is_none());
+    std::fs::write(&summary, b"damaged")?;
+    let Err(error) = capture(&context, "producer_seq").await else {
+        panic!("accepted a damaged footer summary");
+    };
+    assert!(
+        error.to_string().contains("decode table summary"),
+        "{error}"
+    );
+    std::fs::remove_file(summary)?;
+    let rebuilt = capture(&context, "producer_seq").await?;
+    assert_eq!(rebuilt.latest_by_event_time(None).await?, late.batch());
+    _ = tx.commit().await?;
     Ok(())
 }
 

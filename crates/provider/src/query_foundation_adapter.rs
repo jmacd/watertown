@@ -4,7 +4,7 @@
 
 //! TinyFS immutable-version adapter for the query foundation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -31,8 +31,12 @@ use query_foundation::snapshot::{
     ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor,
 };
 use query_foundation::statistics::TimeInterval;
+use serde::{Deserialize, Serialize};
 use tinyfs::arrow::parquet::StreamingSeriesWriter;
-use tinyfs::{CoherenceState, FileID, FileVersionInfo, PersistenceLayer, ProviderContext, WD};
+use tinyfs::{
+    CoherenceState, EntryType, FileID, FileVersionInfo, PersistenceLayer, ProviderContext,
+    RecordName, ResultExt, WD,
+};
 
 use crate::TinyFsPathBuilder;
 
@@ -302,8 +306,8 @@ fn materialization_attributes(
     tinyfs::LogicalAttributes::from_value(serde_json::json!(attributes)).map_err(external_error)
 }
 
-/// Capture exact live TinyFS Parquet versions using footer-only metadata
-/// reads.
+/// Capture exact live TinyFS Parquet versions. Reuse validated footer evidence
+/// only for the same committed physical snapshot and event-time column.
 pub async fn capture_tinyfs_snapshot(
     context: &ProviderContext,
     file_id: FileID,
@@ -317,29 +321,56 @@ pub async fn capture_tinyfs_snapshot(
     if let Some(state) = &coherence {
         state.ensure_open().map_err(external_error)?;
     }
-    let versions = context
-        .persistence
-        .list_file_versions(file_id)
+    let mut source = "footers";
+    // The series manifest identifies logical rows, not local record names.
+    // Require the backend's physical identity as well before reusing a listing.
+    let footers = if let Some(contract) = &event_time
+        && file_id.entry_type() == EntryType::TablePhysicalSeries
+        && context.cache_dir().is_some()
+        && coherence.is_some()
+        && let Some(physical) = context
+            .persistence
+            .snapshot_identity()
+            .await
+            .map_err(external_error)?
+    {
+        source = "summary";
+        crate::version_cache::table_summary(
+            context,
+            file_id,
+            "event-time-footers",
+            &(1, physical, contract.column()),
+            async || {
+                source = "footers";
+                capture_footers(context, file_id, Some(contract))
+                    .await
+                    .map_other_context(format!("capture footers for {file_id}"))
+            },
+        )
         .await
-        .map_err(external_error)?;
-    let mut chunks = Vec::with_capacity(versions.len());
-    for version in versions {
-        chunks.push(
-            version_chunk(
-                Arc::clone(&context.persistence),
-                file_id,
-                version,
-                event_time.as_ref(),
-            )
-            .await?,
-        );
-    }
+        .map_err(external_error)?
+    } else {
+        capture_footers(context, file_id, event_time.as_ref()).await?
+    };
+    let chunks = footers.into_chunks(file_id)?;
     if let (Some(state), Some(generation)) = (&coherence, generation) {
         state
             .ensure_generation(generation)
             .map_err(external_error)?;
     }
     let snapshot = DatasetSnapshot::try_new(snapshot_id, schema, chunks, event_time, overlap)?;
+    utilities::sprintr::attributes! {
+        /// Source of validated per-version evidence for this snapshot
+        evidence: str = "watertown.snapshot.evidence";
+        /// Number of live chunks in the validated snapshot
+        members: u64 = "watertown.snapshot.chunks";
+    }
+    utilities::pond_trace_event!(
+        "captured {} from {} ({} chunks)",
+        utilities::recording::file = file_id.to_string(),
+        evidence = source,
+        members = snapshot.chunks().len() as u64
+    );
     Ok(TinyFsDatasetSnapshot {
         snapshot,
         session: Arc::clone(&context.datafusion_session),
@@ -348,25 +379,109 @@ pub async fn capture_tinyfs_snapshot(
     })
 }
 
-async fn version_chunk(
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Footers {
+    schemas: Vec<SchemaRef>,
+    members: Vec<Member>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    chunk_id: String,
+    version: u64,
+    occurrence: u32,
+    schema: usize,
+    rows: u64,
+    range: Option<(i64, i64)>,
+}
+
+impl Footers {
+    fn into_chunks(self, file_id: FileID) -> Result<Vec<ChunkDescriptor>> {
+        self.members
+            .into_iter()
+            .map(|member| {
+                let schema = self.schemas.get(member.schema).ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Missing footer schema {} for {file_id} version {}",
+                        member.schema, member.version
+                    ))
+                })?;
+                let record = RecordName {
+                    version: member.version,
+                    occurrence: member.occurrence,
+                };
+                let url = ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
+                    &file_id, record,
+                ))?;
+                Ok(ChunkDescriptor::new(
+                    member.chunk_id,
+                    member.version,
+                    ObjectDescriptor::new(url),
+                    Arc::clone(schema),
+                    member.rows,
+                    member
+                        .range
+                        .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
+                        .transpose()?,
+                ))
+            })
+            .collect()
+    }
+}
+
+async fn capture_footers(
+    context: &ProviderContext,
+    file_id: FileID,
+    event_time: Option<&EventTimeContract>,
+) -> Result<Footers> {
+    let versions = context
+        .persistence
+        .list_file_versions(file_id)
+        .await
+        .map_err(external_error)?;
+    let mut schemas = Vec::new();
+    let mut indices = HashMap::new();
+    let mut members = Vec::with_capacity(versions.len());
+    for version in versions {
+        let (schema, rows, range) = version_footer(
+            Arc::clone(&context.persistence),
+            file_id,
+            &version,
+            event_time,
+        )
+        .await?;
+        let schema = *indices.entry(Arc::clone(&schema)).or_insert_with(|| {
+            let index = schemas.len();
+            schemas.push(schema);
+            index
+        });
+        members.push(Member {
+            chunk_id: logical_chunk_id(&version, file_id, rows)?,
+            version: version.version,
+            occurrence: version.occurrence,
+            schema,
+            rows,
+            range: range.map(|r| (r.min(), r.max())),
+        });
+    }
+    Ok(Footers { schemas, members })
+}
+
+async fn version_footer(
     persistence: Arc<dyn PersistenceLayer>,
     file_id: FileID,
-    version: FileVersionInfo,
+    version: &FileVersionInfo,
     event_time: Option<&EventTimeContract>,
-) -> Result<ChunkDescriptor> {
+) -> Result<(SchemaRef, u64, Option<TimeInterval>)> {
     if version.size == 0 {
         return Err(DataFusionError::Plan(format!(
             "TinyFS Parquet version {} for {file_id} is empty",
             version.version
         )));
     }
-    let metadata = read_metadata(
-        Arc::clone(&persistence),
-        file_id,
-        version.record_name(),
-        version.size,
-    )
-    .await?;
+    let metadata = read_metadata(persistence, file_id, version.record_name(), version.size).await?;
     let file_metadata = metadata.file_metadata();
     let arrow_schema = Arc::new(
         parquet_to_arrow_schema(
@@ -389,19 +504,7 @@ async fn version_chunk(
         }
         _ => None,
     };
-    let chunk_id = logical_chunk_id(&version, file_id, logical_count)?;
-    let url = ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
-        &file_id,
-        version.record_name(),
-    ))?;
-    Ok(ChunkDescriptor::new(
-        chunk_id,
-        version.version,
-        ObjectDescriptor::new(url),
-        arrow_schema,
-        logical_count,
-        event_time_bounds,
-    ))
+    Ok((arrow_schema, logical_count, event_time_bounds))
 }
 
 fn logical_chunk_id(
@@ -455,7 +558,7 @@ fn is_blake3_hex(value: &str) -> bool {
 async fn read_metadata(
     persistence: Arc<dyn PersistenceLayer>,
     file_id: FileID,
-    version: tinyfs::RecordName,
+    version: RecordName,
     size: u64,
 ) -> Result<ParquetMetaData> {
     let fetch = TinyFsMetadataFetch {
@@ -471,7 +574,7 @@ async fn read_metadata(
 struct TinyFsMetadataFetch {
     persistence: Arc<dyn PersistenceLayer>,
     file_id: FileID,
-    version: tinyfs::RecordName,
+    version: RecordName,
 }
 
 impl MetadataFetch for TinyFsMetadataFetch {
