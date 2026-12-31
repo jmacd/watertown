@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use tinyfs::{FileID, FileVersionInfo, ProviderContext, Result, ResultExt};
 
 #[derive(Serialize, Deserialize)]
-struct Prefix {
+#[serde(deny_unknown_fields)]
+struct RowPrefix {
     identity: String,
     through: u64,
     schema: String,
 }
 
-impl Prefix {
+impl RowPrefix {
     // A suffix provider sees only the added files. Use it only when it
     // exposes the same schema as a full read, including older columns.
     fn capture(identity: &str, versions: &[FileVersionInfo]) -> Option<Self> {
@@ -41,6 +42,24 @@ impl Prefix {
             through,
             schema: schema?.clone(),
         })
+    }
+}
+
+// Preserve the original serialized row-prefix shape and checksum. A summary
+// containing local record names also depends on its physical snapshot.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Prefix {
+    Rows(RowPrefix),
+    Records { identity: String, physical: String },
+}
+
+impl Prefix {
+    fn inputs(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Rows(prefix) => (&prefix.identity, None),
+            Self::Records { identity, physical } => (identity, Some(physical)),
+        }
     }
 }
 
@@ -104,9 +123,52 @@ pub async fn table_summary<T: Serialize + DeserializeOwned>(
     recipe: &impl Serialize,
     fold: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
-    cached_summary(context, id, name, recipe, |_, _| async move {
+    cached_summary(context, id, name, recipe, None, |_, _| async move {
         Ok((fold().await?, None))
     })
+    .await
+    .map(|(value, _)| value)
+}
+
+pub(crate) struct SavedRecords<T> {
+    pub value: T,
+    pub series: String,
+    pub physical: String,
+}
+
+/// A changed physical snapshot needs a fresh proof even when the logical
+/// series is unchanged. Only offer a previous result for the same recipe.
+pub(crate) async fn table_record_summary<T: Serialize + DeserializeOwned>(
+    context: &ProviderContext,
+    id: FileID,
+    name: &str,
+    recipe: &impl Serialize,
+    physical: &str,
+    refresh: impl AsyncFnOnce(Option<SavedRecords<T>>, Option<&str>) -> Result<T>,
+) -> Result<T> {
+    cached_summary(
+        context,
+        id,
+        name,
+        recipe,
+        Some(physical),
+        |identity, saved| async move {
+            let previous = match saved {
+                Some((value, Prefix::Records { identity, physical })) => Some(SavedRecords {
+                    value,
+                    series: identity,
+                    physical,
+                }),
+                _ => None,
+            };
+            let value = refresh(previous, identity.as_deref()).await?;
+            let prefix = identity.map(|identity| Prefix::Records {
+                identity,
+                physical: physical.to_owned(),
+            });
+            Ok((value, prefix))
+        },
+    )
     .await
     .map(|(value, _)| value)
 }
@@ -143,21 +205,28 @@ where
 {
     let mut work = SummaryWork::default();
     let stats = &mut work;
-    let (result, elapsed) =
-        cached_summary(context, id, name, recipe, |identity, saved| async move {
-            if let (Some(identity), Some((prior, prefix))) = (identity.as_deref(), saved) {
+    let (result, elapsed) = cached_summary(
+        context,
+        id,
+        name,
+        recipe,
+        None,
+        |identity, saved| async move {
+            if let (Some(identity), Some((prior, Prefix::Rows(prefix)))) =
+                (identity.as_deref(), saved)
+            {
                 if let Some(versions) = context
                     .verified_table_suffix(id, &prefix.identity, prefix.through, identity)
                     .await?
                 {
                     stats.versions += versions.len();
-                    if let Some(next) = Prefix::capture(identity, &versions)
+                    if let Some(next) = RowPrefix::capture(identity, &versions)
                         && next.schema == prefix.schema
                         && let Fold::Complete(value) =
                             fold(Some(prior), frame(context, id, &versions).await?).await?
                     {
                         stats.resumed = true;
-                        return Ok((value, Some(next)));
+                        return Ok((value, Some(Prefix::Rows(next))));
                     }
                 }
                 log::info!(
@@ -168,7 +237,8 @@ where
             stats.versions += versions.len();
             let prefix = identity
                 .as_deref()
-                .and_then(|key| Prefix::capture(key, &versions));
+                .and_then(|key| RowPrefix::capture(key, &versions))
+                .map(Prefix::Rows);
             let frame = frame(context, id, &versions).await?;
             match fold(None, frame).await? {
                 Fold::Complete(value) => Ok((value, prefix)),
@@ -176,8 +246,9 @@ where
                     "table summary {name} for {id} requested replay of a full scan"
                 ))),
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     work.identity_elapsed = elapsed;
     Ok((result, work))
 }
@@ -198,6 +269,7 @@ async fn cached_summary<T: Serialize + DeserializeOwned, F>(
     id: FileID,
     name: &str,
     recipe: &impl Serialize,
+    physical: Option<&str>,
     fold: impl FnOnce(Option<String>, Option<(T, Prefix)>) -> F,
 ) -> Result<(T, Duration)>
 where
@@ -217,22 +289,30 @@ where
     let scope =
         serde_json::to_vec(&(id.to_string(), name)).map_other_context("table summary scope")?;
     let path = dir.join(format!("summary_{}.json", blake3::hash(&scope).to_hex()));
-    let key = |identity: &str| -> Result<String> {
-        let bytes = serde_json::to_vec(&(id.to_string(), name, recipe, identity))
-            .map_other_context("table summary identity")?;
+    let key = |identity: &str, layout: Option<&str>| -> Result<String> {
+        let bytes = match layout {
+            None => serde_json::to_vec(&(id.to_string(), name, recipe, identity)),
+            Some(snapshot) => {
+                serde_json::to_vec(&(id.to_string(), name, recipe, identity, snapshot))
+            }
+        }
+        .map_other_context("table summary identity")?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
     };
-    let input = key(&identity)?;
+    let input = key(&identity, physical)?;
     let mut prior = None;
     if let Some(mut saved) = Checkpoint::read(&path).await? {
         if saved.input == input {
             coherence.ensure_generation(generation)?;
             return Ok((saved.decode(&path)?, elapsed));
         }
-        if let Some(prefix) = saved.prefix.take()
-            && saved.input == key(&prefix.identity)?
-        {
-            prior = Some((saved.decode(&path)?, prefix));
+        if let Some(prefix) = saved.prefix.take() {
+            let (prior_identity, prior_layout) = prefix.inputs();
+            if prior_layout.is_some() == physical.is_some()
+                && saved.input == key(prior_identity, prior_layout)?
+            {
+                prior = Some((saved.decode(&path)?, prefix));
+            }
         }
     }
 

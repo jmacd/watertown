@@ -698,8 +698,7 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     _ = tx.commit().await?;
     drop(ship);
 
-    // The logical series is unchanged, but a different Delta snapshot no
-    // longer proves that the cached local record mapping is current.
+    // A proven sibling-only commit leaves the old record mapping intact.
     let mut ship = Ship::open_pond(&path).await?;
     let tx = ship.begin_write(&meta).await?;
     tx.root()
@@ -711,7 +710,7 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     let tx = ship.begin_read(&meta).await?;
     metrics.reset();
     let refreshed = capture(&tx.provider_context()?, "timestamp").await?;
-    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 1);
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 0);
     assert_eq!(refreshed.latest_by_event_time(None).await?, first.batch());
     _ = tx.commit().await?;
     drop(ship);
@@ -724,7 +723,45 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
         .write_series_from_batch(name, &late.batch(), None)
         .await?;
     _ = tx.commit().await?;
+    drop(ship);
+    let mut ship = Ship::open_pond(&path).await?;
+    let metrics = ship.meter_data_reads().await?;
     let tx = ship.begin_read(&meta).await?;
+    metrics.reset();
+    let extended = capture(&tx.provider_context()?, "timestamp").await?;
+    let work = metrics.snapshot();
+    assert_eq!(files_read(&work, id.node_id()), 1, "{work:?}");
+    assert_eq!(extended.snapshot().chunks().len(), 2);
+    assert_eq!(extended.latest_by_event_time(None).await?, first.batch());
+    let through_late = query_foundation::statistics::TimeInterval::try_new(0, CUTOFF)?;
+    assert_eq!(
+        extended.latest_by_event_time(Some(through_late)).await?,
+        late.batch()
+    );
+    _ = tx.commit().await?;
+    drop(ship);
+
+    // The proof covers just one intervening commit. A gap needs the full listing.
+    let mut ship = Ship::open_pond(&path).await?;
+    for sibling in ["/other-a", "/other-b"] {
+        let tx = ship.begin_write(&meta).await?;
+        tx.root()
+            .await?
+            .write_file_path_from_slice(sibling, b"new")
+            .await?;
+        _ = tx.commit().await?;
+    }
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    metrics.reset();
+    let full = capture(&tx.provider_context()?, "timestamp").await?;
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 2);
+    assert_eq!(full.latest_by_event_time(None).await?, first.batch());
+    assert_eq!(
+        full.latest_by_event_time(Some(through_late)).await?,
+        late.batch()
+    );
+
     let isolated = tempfile::tempdir()?;
     let context = tx
         .provider_context()?

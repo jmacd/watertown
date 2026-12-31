@@ -33,6 +33,7 @@ use query_foundation::snapshot::{
 use query_foundation::statistics::TimeInterval;
 use serde::{Deserialize, Serialize};
 use tinyfs::arrow::parquet::StreamingSeriesWriter;
+use tinyfs::persistence::TableLayoutChange;
 use tinyfs::{
     CoherenceState, EntryType, FileID, FileVersionInfo, PersistenceLayer, ProviderContext,
     RecordName, ResultExt, WD,
@@ -307,7 +308,7 @@ fn materialization_attributes(
 }
 
 /// Capture exact live TinyFS Parquet versions. Reuse validated footer evidence
-/// only for the same committed physical snapshot and event-time column.
+/// only when both logical membership and local record names are proven.
 pub async fn capture_tinyfs_snapshot(
     context: &ProviderContext,
     file_id: FileID,
@@ -335,12 +336,25 @@ pub async fn capture_tinyfs_snapshot(
             .map_err(external_error)?
     {
         source = "summary";
-        crate::version_cache::table_summary(
+        crate::version_cache::table_record_summary::<Footers>(
             context,
             file_id,
             "event-time-footers",
-            &(1, physical, contract.column()),
-            async || {
+            &(2, contract.column()),
+            &physical,
+            async |previous, current| {
+                if let (Some(saved), Some(identity)) = (previous, current) {
+                    if let Some((updated, reuse)) =
+                        Footers::resume(saved, context, file_id, contract, &physical, identity)
+                            .await?
+                    {
+                        source = reuse;
+                        return Ok(updated);
+                    }
+                    log::info!(
+                        "Cannot verify the saved table layout for {file_id}; reading all footers"
+                    );
+                }
                 source = "footers";
                 capture_footers(context, file_id, Some(contract))
                     .await
@@ -384,6 +398,7 @@ pub async fn capture_tinyfs_snapshot(
 struct Footers {
     schemas: Vec<SchemaRef>,
     members: Vec<Member>,
+    appendable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -398,6 +413,92 @@ struct Member {
 }
 
 impl Footers {
+    async fn resume(
+        saved: crate::version_cache::SavedRecords<Self>,
+        context: &ProviderContext,
+        file_id: FileID,
+        contract: &EventTimeContract,
+        physical: &str,
+        identity: &str,
+    ) -> tinyfs::Result<Option<(Self, &'static str)>> {
+        let mut footers = saved.value;
+        let Some(last) = footers.members.last() else {
+            return Ok(None);
+        };
+        let through = last.version;
+        let change = context
+            .persistence
+            .table_layout_change(file_id, &saved.physical, physical, through)
+            .await?;
+        match change {
+            TableLayoutChange::Unchanged if saved.series == identity => {
+                Ok(Some((footers, "unchanged_records")))
+            }
+            TableLayoutChange::Appended if footers.appendable && saved.series != identity => {
+                let Some(versions) = context
+                    .verified_table_suffix(file_id, &saved.series, through, identity)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                footers
+                    .extend(context, file_id, Some(contract), versions)
+                    .await
+                    .map_other_context(format!("extend footers for {file_id}"))?;
+                Ok(Some((footers, "verified_suffix")))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn extend(
+        &mut self,
+        context: &ProviderContext,
+        file_id: FileID,
+        event_time: Option<&EventTimeContract>,
+        versions: Vec<FileVersionInfo>,
+    ) -> Result<()> {
+        let mut indices: HashMap<_, _> = self
+            .schemas
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, schema)| (schema, index))
+            .collect();
+        self.members.reserve(versions.len());
+        for version in versions {
+            let (schema, rows, range) = version_footer(
+                Arc::clone(&context.persistence),
+                file_id,
+                &version,
+                event_time,
+            )
+            .await?;
+            let schema = *indices.entry(Arc::clone(&schema)).or_insert_with(|| {
+                let index = self.schemas.len();
+                self.schemas.push(schema);
+                index
+            });
+            // Only native loose records can be extended without reconsidering
+            // whether an earlier merge covers the appended versions.
+            self.appendable &= version.occurrence == 0
+                && version.extended_metadata.as_ref().is_some_and(|m| {
+                    m.logical_leaf_hash.is_some()
+                        && m.collapsed_from.is_none()
+                        && m.collapsed_through.is_none()
+                });
+            self.members.push(Member {
+                chunk_id: logical_chunk_id(&version, file_id, rows)?,
+                version: version.version,
+                occurrence: version.occurrence,
+                schema,
+                rows,
+                range: range.map(|r| (r.min(), r.max())),
+            });
+        }
+        Ok(())
+    }
+
     fn into_chunks(self, file_id: FileID) -> Result<Vec<ChunkDescriptor>> {
         self.members
             .into_iter()
@@ -441,32 +542,15 @@ async fn capture_footers(
         .list_file_versions(file_id)
         .await
         .map_err(external_error)?;
-    let mut schemas = Vec::new();
-    let mut indices = HashMap::new();
-    let mut members = Vec::with_capacity(versions.len());
-    for version in versions {
-        let (schema, rows, range) = version_footer(
-            Arc::clone(&context.persistence),
-            file_id,
-            &version,
-            event_time,
-        )
+    let mut footers = Footers {
+        schemas: Vec::new(),
+        members: Vec::new(),
+        appendable: true,
+    };
+    footers
+        .extend(context, file_id, event_time, versions)
         .await?;
-        let schema = *indices.entry(Arc::clone(&schema)).or_insert_with(|| {
-            let index = schemas.len();
-            schemas.push(schema);
-            index
-        });
-        members.push(Member {
-            chunk_id: logical_chunk_id(&version, file_id, rows)?,
-            version: version.version,
-            occurrence: version.occurrence,
-            schema,
-            rows,
-            range: range.map(|r| (r.min(), r.max())),
-        });
-    }
-    Ok(Footers { schemas, members })
+    Ok(footers)
 }
 
 async fn version_footer(
