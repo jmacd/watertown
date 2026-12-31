@@ -1568,6 +1568,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use crate::factory::test_support::create_provider_context;
+    use std::fs::File;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1657,9 +1658,13 @@ mod tests {
             .timestamp()
     }
 
-    fn inode(p: &Path) -> u64 {
+    // Keep the seed open across reconciliation: after unlink, its inode
+    // number could otherwise be recycled for the replacement.
+    fn same_partition(seed: &File, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p).unwrap().ino()
+        let before = seed.metadata().expect("seed partition metadata");
+        let after = std::fs::metadata(path).expect("published partition metadata");
+        (before.dev(), before.ino()) == (after.dev(), after.ino())
     }
 
     #[tokio::test]
@@ -1772,7 +1777,7 @@ mod tests {
             assert!(file.exists(), "missing partition for day {i}: {file:?}");
 
             let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                std::fs::File::open(&file).unwrap(),
+                File::open(&file).unwrap(),
             )
             .unwrap();
             assert_eq!(
@@ -1810,7 +1815,7 @@ mod tests {
         .await
         .unwrap();
         let jul = export_dir.join("year=2025/month=7/data.parquet");
-        let jul_ino = inode(&jul);
+        let jul_seed = File::open(&jul).expect("July seed");
 
         let (table, scans) = scan_counting_table(mem_table(&rows));
         let (results, _s) = export_table_provider_to_parquet(
@@ -1827,7 +1832,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(results.len(), 2);
-        assert_eq!(inode(&jul), jul_ino, "reuse must not rewrite the file");
+        assert!(
+            same_partition(&jul_seed, &jul),
+            "reuse must not replace July"
+        );
         assert_eq!(
             scans.load(Ordering::Relaxed),
             0,
@@ -1886,8 +1894,8 @@ mod tests {
         .unwrap();
         let jun = export_dir.join("year=2025/month=6/data.parquet");
         let jul = export_dir.join("year=2025/month=7/data.parquet");
-        let jun_ino = inode(&jun);
-        let jul_ino = inode(&jul);
+        let jun_seed = File::open(&jun).expect("June seed");
+        let jul_seed = File::open(&jul).expect("July seed");
 
         let (table, scans) = scan_counting_table(mem_table(&rows));
         let (results, _s) = export_table_provider_to_parquet(
@@ -1909,8 +1917,8 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         assert_eq!(scans.load(Ordering::Relaxed), 0);
-        assert_eq!(inode(&jun), jun_ino);
-        assert_eq!(inode(&jul), jul_ino);
+        assert!(same_partition(&jun_seed, &jun));
+        assert!(same_partition(&jul_seed, &jul));
         let manifest = read_series_manifest(&export_dir.join(MANIFEST_FILE))
             .unwrap()
             .unwrap();
@@ -2017,8 +2025,8 @@ mod tests {
         .unwrap();
         let jun = export_dir.join("year=2025/month=6/data.parquet");
         let jul = export_dir.join("year=2025/month=7/data.parquet");
-        let jun_ino = inode(&jun);
-        let jul_ino = inode(&jul);
+        let jun_seed = File::open(&jun).expect("June seed");
+        let jul_seed = File::open(&jul).expect("July seed");
 
         // July gains a point after the dirty watermark. June ends before the
         // watermark and is reused; July is rewritten from its partition start
@@ -2047,14 +2055,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(results.len(), 2);
-        assert_eq!(
-            inode(&jun),
-            jun_ino,
+        assert!(
+            same_partition(&jun_seed, &jun),
             "unchanged June partition must be reused"
         );
-        assert_ne!(
-            inode(&jul),
-            jul_ino,
+        assert!(
+            !same_partition(&jul_seed, &jul),
             "changed July partition must be rewritten"
         );
         assert_eq!(
@@ -2063,13 +2069,25 @@ mod tests {
             "reconcile must plan one bounded dirty-tail source scan"
         );
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(&jul).unwrap(),
+            File::open(&jul).expect("rewritten July partition"),
         )
-        .unwrap();
+        .expect("July Parquet metadata")
+        .build()
+        .expect("July Parquet reader");
+        let mut values = Vec::new();
+        for batch in reader {
+            let batch = batch.expect("July batch");
+            let column = batch.column_by_name("value").expect("value column");
+            let data = column
+                .as_any()
+                .downcast_ref::<arrow::array::Float64Array>()
+                .expect("float values");
+            values.extend(data.iter());
+        }
         assert_eq!(
-            reader.metadata().file_metadata().num_rows(),
-            2,
-            "dirty partition rewrite must include rows before the watermark"
+            values,
+            [Some(2.0), Some(3.0)],
+            "July must contain both the original and the new reading"
         );
 
         let manifest = read_series_manifest(&export_dir.join(MANIFEST_FILE))

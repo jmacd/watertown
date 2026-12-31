@@ -271,6 +271,16 @@ The [late pressure fixture](0111-pre-commit-hooks/README.md#a-late-pressure-read
 
 ## Ordered appends and latest-row reads
 
+**[0112: Explaining a cold read](0112-ordered-appends/README.md#explaining-a-cold-read) · 2026-12-29 UTC.** Sprintr records the version floor, distinguishes a missing hint from a full retry, and identifies pending reads that skip the committed lookup.
+
+**[0112: Six wells outside the sample](0112-ordered-appends/README.md#six-wells-outside-the-sample) · 2026-12-29 UTC.** Cold discovery opened the 12 files belonging to six unsampled wells and none from their 64 neighbors. Fetching the decisions opened six files and matched replay.
+
+**[0112: Reading a native table by path](0112-ordered-appends/README.md#reading-a-native-table-by-path) · 2026-12-29 UTC.** The path-based read opened one pressure file at all three history sizes. The hook opened one sample file and one decision file after reopen, then neither on a repeat tick.
+
+**[0112: Explicit latest-version reads](0112-ordered-appends/README.md#explicit-latest-version-reads) · 2026-12-29 UTC.** The table provider opened one pressure file for `LatestVersion` at 10, 100 and 1,000 prior versions. All-versions queries retain their existing schema and event-time behavior.
+
+**[0112: Cold discovery from six file IDs](0112-ordered-appends/README.md#cold-discovery-from-six-file-ids) · 2026-12-29 UTC.** The follow-up to [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267) sampled Delta file statistics once for all six series. Discovery opened the same six files that supplied the decisions. A separate check found the old well alarm without its version hint.
+
 **[0112: Six decisions and their observation times](0112-ordered-appends/README.md#six-decisions-and-their-observation-times) · 2026-12-28 UTC.** Saved answers needed one new pressure file at 10, 100 and 1,000 prior versions. Grouped discovery opened the same 8, 10 and 12 series files as full replay. A late decision changed the alarm while an earlier append still had the greatest timestamp.
 
 **[0112: Quiet-tick milestone](0112-ordered-appends/README.md#quiet-tick-milestone) · 2026-12-28 UTC.** Keep one ledger per report for the alert experiment. Case 065 recovered the same six decisions with zero ledger files opened on reuse and 24 on replay.

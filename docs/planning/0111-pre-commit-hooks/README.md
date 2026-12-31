@@ -97,6 +97,8 @@ on 2026-12-29 UTC. They started with the same reading of 40 and the same late 10
 | Commit | The first tick read one pressure decision file. The next checked the commit tip without opening the sample or any decision file. |
 | [Reject](https://github.com/jmacd/watertown/commit/487a75cba4f1e866d3e8351de8849372316f9ca8) | A second hook read the pending alarm before failing. Both pressure histories still had one row. The saved 40 and all six original decisions remained usable without replay. |
 
+The [raw-read follow-up](../0112-ordered-appends/README.md#reading-a-native-table-by-path)
+also measured one sample file on the first tick after reopen.
 These checks use one prior decision per series. The [10 to 1,000 version
 comparison](../0112-ordered-appends/README.md#six-decisions-and-their-observation-times)
 measures the storage operations separately.

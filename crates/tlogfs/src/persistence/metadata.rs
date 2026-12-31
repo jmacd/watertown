@@ -5,7 +5,7 @@
 //! Node metadata and file-version lookups over committed and pending records.
 //! A byte series resumes appends from the last live bytes in stream order.
 
-use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, error_utils};
+use super::{CommittedMaxima, InnerState, MAX_HINT_FILES, State, TableReadPlan, error_utils};
 use crate::error::TLogFSError;
 use crate::schema::OplogEntry;
 use chrono::Utc;
@@ -26,19 +26,68 @@ pub fn latest_version_floor(
     partition: &str,
     node: &str,
 ) -> Result<Option<i64>, TLogFSError> {
-    let mut floor = None;
-    visit_node_files(table, pond, partition, node, |version, _| {
-        floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
-    })?;
-    Ok(floor)
+    version_floor_where(table, pond, partition, node, |_| true)
 }
 
-fn visit_node_files(
+/// A raw table read skips rows without a positive stored size. The minimum
+/// version is useful only if this file proves a row satisfies that predicate.
+pub(super) fn table_content_floor(
+    table: &deltalake::DeltaTable,
+    id: FileID,
+) -> Result<Option<i64>, TLogFSError> {
+    version_floor_where(
+        table,
+        &id.pond_id().to_string(),
+        &id.part_id().to_string(),
+        &id.node_id().to_string(),
+        |stats| {
+            stats["nullCount"]["size"] == 0
+                && stats["minValues"]["size"]
+                    .as_i64()
+                    .is_some_and(|size| size > 0)
+        },
+    )
+}
+
+fn version_floor_where(
     table: &deltalake::DeltaTable,
     pond: &str,
     partition: &str,
     node: &str,
-    mut visit: impl FnMut(i64, &serde_json::Value),
+    eligible: impl Fn(&serde_json::Value) -> bool,
+) -> Result<Option<i64>, TLogFSError> {
+    let mut floor = None;
+    visit_partition_files(table, pond, partition, |candidate, version, stats| {
+        if candidate == node && eligible(stats) {
+            floor = Some(floor.map_or(version, |prior: i64| prior.max(version)));
+        }
+    })?;
+    Ok(floor)
+}
+
+/// Sample the pinned snapshot once for a group of unfiltered MAX(version)
+/// lookups in one partition. A node absent from this map still needs a lookup
+/// without a version predicate. Never apply one node's floor to another.
+pub fn latest_version_floors(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+) -> Result<HashMap<String, i64>, TLogFSError> {
+    let mut floors = HashMap::new();
+    visit_partition_files(table, pond, partition, |node, version, _| {
+        _ = floors
+            .entry(node.to_owned())
+            .and_modify(|prior: &mut i64| *prior = (*prior).max(version))
+            .or_insert(version);
+    })?;
+    Ok(floors)
+}
+
+fn visit_partition_files(
+    table: &deltalake::DeltaTable,
+    pond: &str,
+    partition: &str,
+    mut visit: impl FnMut(&str, i64, &serde_json::Value),
 ) -> Result<(), TLogFSError> {
     // Inspect only cached Add actions. Their order can affect pruning, never
     // the answer. Limit metadata work even for absent or rarely updated nodes.
@@ -60,8 +109,8 @@ fn visit_node_files(
                 file.path()
             ))
         })?;
-        if let Some(version) = single_node_floor(&stats, node) {
-            visit(version, &stats);
+        if let Some((node, version)) = single_node_floor(&stats) {
+            visit(node, version, &stats);
         }
     }
     Ok(())
@@ -71,12 +120,15 @@ fn visit_node_files(
 /// different file can still hide these bytes, so verify the live rows below.
 fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i64>, TLogFSError> {
     let mut files = Vec::new();
-    visit_node_files(
+    let node = id.node_id().to_string();
+    visit_partition_files(
         table,
         &id.pond_id().to_string(),
         &id.part_id().to_string(),
-        &id.node_id().to_string(),
-        |version, stats| {
+        |candidate, version, stats| {
+            if candidate != node {
+                return;
+            }
             let nulls = &stats["nullCount"];
             if let Some(count) = stats["numRecords"].as_u64()
                 && nulls["collapsed_from"] == count
@@ -99,18 +151,18 @@ fn byte_tail_floor(table: &deltalake::DeltaTable, id: FileID) -> Result<Option<i
     Ok(None)
 }
 
-fn single_node_floor(stats: &serde_json::Value, node: &str) -> Option<i64> {
+fn single_node_floor(stats: &serde_json::Value) -> Option<(&str, i64)> {
     // A nonempty file containing only this node proves at least one row
     // reaches the minimum. A maximum can be a loose upper limit.
+    let node = stats["minValues"]["node_id"].as_str()?;
     if stats["numRecords"].as_u64()? == 0
         || stats["nullCount"]["node_id"].as_u64()? != 0
         || stats["nullCount"]["version"].as_u64()? != 0
-        || stats["minValues"]["node_id"].as_str()? != node
         || stats["maxValues"]["node_id"].as_str()? != node
     {
         return None;
     }
-    stats["minValues"]["version"].as_i64()
+    Some((node, stats["minValues"]["version"].as_i64()?))
 }
 
 #[derive(Deserialize)]
@@ -182,6 +234,27 @@ enum VersionFilter {
     All,
     Exact(u64),
     After(u64),
+    LiveSuffix(i64),
+}
+
+// Even a lower-numbered imported merge can supersede a row in the suffix.
+fn live_suffix_predicate(floor: i64) -> String {
+    format!(
+        " AND (version >= {floor} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)"
+    )
+}
+
+fn check_version_floor(
+    id: FileID,
+    floor: i64,
+    mut versions: impl Iterator<Item = i64>,
+) -> TinyFSResult<()> {
+    if versions.any(|version| version >= floor) {
+        return Ok(());
+    }
+    Err(tinyfs::Error::Other(format!(
+        "Delta statistics require a version >= {floor} for {id}, but the snapshot returned none"
+    )))
 }
 
 impl State {
@@ -355,11 +428,7 @@ impl InnerState {
         );
         let byte_series = id.entry_type() == EntryType::FilePhysicalSeries;
         let limit = if byte_series { "" } else { " LIMIT 1" };
-        // Even an older imported row can cover newer versions. Retain both
-        // range endpoints for tail selection and the allocator's watermark.
-        let suffix = floor.map_or_else(String::new, |v| {
-            format!(" AND (version >= {v} OR collapsed_from IS NOT NULL OR collapsed_through IS NOT NULL)")
-        });
+        let suffix = floor.map_or_else(String::new, live_suffix_predicate);
         let mut candidates: Vec<MetadataCandidate> = self
             .query_oplog_rows(&format!(
                 "SELECT version, timestamp, blake3, size, collapsed_from, collapsed_through \
@@ -367,12 +436,8 @@ impl InnerState {
             ))
             .await
             .map_err(error_utils::to_tinyfs_error)?;
-        if let Some(v) = floor
-            && !candidates.iter().any(|row| row.version >= v)
-        {
-            return Err(tinyfs::Error::Other(format!(
-                "Delta statistics require a version >= {v} for {id}, but the snapshot returned none"
-            )));
+        if let Some(floor) = floor {
+            check_version_floor(id, floor, candidates.iter().map(|row| row.version))?;
         }
         candidates.extend(
             self.records
@@ -562,6 +627,44 @@ impl InnerState {
         self.finish_version_listing(id, records).await
     }
 
+    pub(super) async fn latest_version_candidates(
+        &mut self,
+        id: FileID,
+    ) -> TinyFSResult<Vec<FileVersionInfo>> {
+        if id.entry_type() != EntryType::TablePhysicalSeries {
+            return self.list_file_versions(id).await;
+        }
+        let floor = latest_version_floor(
+            &self.table,
+            &id.pond_id().to_string(),
+            &id.part_id().to_string(),
+            &id.node_id().to_string(),
+        )
+        .map_err(error_utils::to_tinyfs_error)?
+        .filter(|&floor| floor > 0);
+        self.record_table_read(id, TableReadPlan::LatestVersion(floor));
+        let Some(floor) = floor else {
+            return self.list_file_versions(id).await;
+        };
+        let records = self
+            .query_committed_version_metadata(id, VersionFilter::LiveSuffix(floor))
+            .await?;
+        check_version_floor(id, floor, records.iter().map(|row| row.version))?;
+
+        // A physical version can be empty or superseded. Only a live payload
+        // at or above the floor proves that no omitted version can win.
+        let candidates = self.finish_version_listing(id, records).await?;
+        if candidates
+            .iter()
+            .any(|v| v.size > 0 && v.version >= floor as u64)
+        {
+            return Ok(candidates);
+        }
+        debug!("No live payload from version {floor} for {id}; reading full metadata");
+        self.record_table_read(id, TableReadPlan::RetryFull(floor));
+        self.list_file_versions(id).await
+    }
+
     /// List several files' versions with one committed-metadata query per
     /// partition instead of one per file.
     pub(super) async fn list_files_versions(
@@ -642,17 +745,7 @@ impl InnerState {
         id: FileID,
         mut records: Vec<VersionMetadata>,
     ) -> TinyFSResult<Vec<FileVersionInfo>> {
-        let pond_id = id.pond_id().to_string();
-        records.extend(
-            self.records
-                .iter()
-                .filter(|record| {
-                    record.part_id == id.part_id()
-                        && record.node_id == id.node_id()
-                        && record.pond_id == pond_id
-                })
-                .map(VersionMetadata::from),
-        );
+        records.extend(self.pending_node_records(id).map(VersionMetadata::from));
 
         let record_count = records.len();
         debug!("list_file_versions found {record_count} records for node {id}");
@@ -727,6 +820,7 @@ impl InnerState {
             VersionFilter::All => String::new(),
             VersionFilter::Exact(version) => format!(" AND version = {version}"),
             VersionFilter::After(version) => format!(" AND version > {version}"),
+            VersionFilter::LiveSuffix(floor) => live_suffix_predicate(floor),
         };
         self.query_oplog_rows(&format!(
             "SELECT {VERSION_METADATA_COLUMNS} \
@@ -779,7 +873,7 @@ mod tests {
             "maxValues": {"node_id": "log", "version": 100},
             "nullCount": {"node_id": 0, "version": 0}
         });
-        assert_eq!(single_node_floor(&stats, "log"), Some(4));
+        assert_eq!(single_node_floor(&stats), Some(("log", 4)));
         for (path, value) in [
             ("/numRecords", json!(0)),
             ("/minValues/node_id", json!("index")),
@@ -790,7 +884,7 @@ mod tests {
         ] {
             let mut uncertain = stats.clone();
             *uncertain.pointer_mut(path).expect("fixture field") = value;
-            assert_eq!(single_node_floor(&uncertain, "log"), None, "{path}");
+            assert_eq!(single_node_floor(&uncertain), None, "{path}");
         }
     }
 }

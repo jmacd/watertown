@@ -298,7 +298,15 @@ async fn create_provider(
         let versions = match membership {
             Some(versions) => versions,
             None => {
-                listed = context.persistence.list_file_versions(file_id).await?;
+                listed = match options.version_selection {
+                    VersionSelection::LatestVersion => {
+                        context
+                            .persistence
+                            .latest_version_candidates(file_id)
+                            .await?
+                    }
+                    _ => context.persistence.list_file_versions(file_id).await?,
+                };
                 &listed
             }
         };

@@ -8,6 +8,32 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2026-12-29 UTC · [Explaining a cold read](#explaining-a-cold-read).**
+Sprintr now distinguishes a search without a usable version hint from
+a second search after the first found no live payload. It also records
+whether a pending append needed a committed lookup.
+
+**2026-12-29 UTC · [Six wells outside the sample](#six-wells-outside-the-sample).**
+Without a version hint for any of the six requested wells, discovery
+opened their 12 files and none of the other 64 wells' histories.
+
+**2026-12-29 UTC · [Reading a native table by path](#reading-a-native-table-by-path).**
+The path-based read opened one pressure file at 10, 100 and 1,000
+prior versions. The hook read one sample file and one decision file
+after reopen, then neither on a repeat tick.
+
+**2026-12-29 UTC · [Explicit latest-version reads](#explicit-latest-version-reads).**
+The provider opened one pressure file at all three history sizes for
+`LatestVersion`. This selects one physical version, which can contain
+many rows. An all-versions query for the greatest observation time
+still needs its own evidence.
+
+**2026-12-29 UTC · [Cold discovery from six file IDs](#cold-discovery-from-six-file-ids).**
+After [jmacd/watertown#267](https://github.com/jmacd/watertown/pull/267)
+established the cost of saved answers, a grouped query starting with
+just file IDs used Delta statistics to open six files instead of
+8, 10 and 12. The same six files supplied the decisions.
+
 **2026-12-28 UTC · [Six decisions and their observation times](#six-decisions-and-their-observation-times).**
 Both test producers [matched full replay at `7c653d0e`](https://github.com/jmacd/watertown/actions/runs/52391355182/job/162056447652).
 With six answers saved in memory, a late append required one pressure
@@ -806,11 +832,134 @@ can reuse an unchanged result without opening a series file. This
 comparison gives no reason to add a persistent index for that case.
 It excludes pond startup, preparing the saved answers and work inside
 the [separate hook fixture](../0111-pre-commit-hooks/README.md#a-late-pressure-reading).
-Cold discovery without a prior answer remains a separate question.
+
+### Cold discovery from six file IDs
+
+**2026-12-29 UTC · [Steward experiment](https://github.com/jmacd/watertown/commit/efb60fcf062018a37c7811e9d5cbe950672b5dc9).**
+The first read after reopening takes only the six file IDs. As in
+[commit-tip discovery](#finding-the-commit-tip), a live single-node
+file proves that the latest version is at least that file's minimum.
+[TLogFS](https://github.com/jmacd/watertown/commit/e4119b178fd5af29dd4181db4a26b2ee91bed4f8)
+examines up to 64 cached file descriptions once, keeping the greatest
+proven minimum for each node in the requested pond and partition.
+
+The [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
+groups nodes with the same minimum into one predicate and still asks
+Delta for `MAX(version)` per node. A node missing from the sample stays
+in the query without a version restriction. Before the late append, the
+fixture withholds the well's hint and checks that the pressure query
+finds the end of a multi-version file rather than returning its minimum.
+
+[CI at `9ca3598f`](https://github.com/jmacd/watertown/actions/runs/52451055672/job/162257038259)
+confirmed **six distinct files for discovery** at 10, 100 and 1,000 prior
+pressure versions. Sampling the pinned snapshot issued zero data GETs.
+Discovery and payload reads opened the same six files. The positions
+matched unrestricted grouping and the decisions matched full replay,
+including the original well alarm. This counts files after snapshot
+loading, not the work Delta does to plan a scan. A less useful sample
+can require more reads.
+The result answers the producer-order question only for this fixture's
+one nonempty decision per unique version. The grouped query lives in
+the fixture.
+
+### Six wells outside the sample
+
+**2026-12-29 UTC · [Steward fixture](https://github.com/jmacd/watertown/commit/c2c046d4087882185f13e226fbfd7edf7f5988d0).**
+Each of 70 wells has two separately committed decisions: clear, then an
+alarm for an older observation. A later commit changes unrelated files
+inside and outside the directory. After reopen, at least six wells must
+be absent from the 64-file sample, regardless of Delta's file order.
+Choose six of those wells and compare the answers with replay.
+
+[CI at `4e28aa38`](https://github.com/jmacd/watertown/actions/runs/52468892576/job/162315530531)
+confirmed 12 files for grouped discovery and six for exact payloads.
+The explicit provider opened both files of one well. The raw reader
+opened one or two; the assertion allows either. None of the three reads
+opened another well's files. All six decisions matched replay. Missing
+the sample cost a search of the requested histories, not a scan of all
+70 wells.
+
+### Explicit latest-version reads
+
+**2026-12-29 UTC · [Provider change](https://github.com/jmacd/watertown/commit/5c1f0d7b1fbd1b79c158c5476369f0fd08280ee0).**
+[`create_latest_table_provider`](../../../crates/provider/src/table_creation.rs)
+and `create_table_provider` with `VersionSelection::LatestVersion` ask
+for the highest live version with nonzero size. The provider keeps its
+selection rule. [TinyFS](../../../crates/tinyfs/src/persistence.rs)
+lets a backend omit older candidates when it can prove the same result.
+
+For a native table series, [TLogFS](../../../crates/tlogfs/src/persistence/metadata.rs)
+reads metadata from the sampled minimum onward, plus any earlier merge
+that could hide a newer row. It includes closed pending writes and ranks
+repeated version numbers before discarding empty records. A live payload
+at or above the minimum proves that no omitted version can win. With no
+useful minimum or no such payload, use the full listing. A failed read
+or a snapshot that contradicts its own statistics returns an error.
+
+[In the same CI run](https://github.com/jmacd/watertown/actions/runs/52451055672/job/162257038259),
+the [pressure comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+opened one pressure file for provider construction and execution together
+in a fresh transaction at each history size. The late alarm at 500 won
+this read even though the greatest timestamp was 2,000.
+The [metadata cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+cover an empty occurrence sharing a version with a payload, a missing
+legacy size, a pending append, a covering merge and an invalid size.
+
+### Reading a native table by path
+
+**2026-12-29 UTC · [TLogFS change](https://github.com/jmacd/watertown/commit/bbc5d9d89f14a40af9ee27cdaa40bd9decb8e908).**
+The [pressure hook](../../../crates/steward/src/guard/series_identity/tests/pre_commit.rs)
+uses `read_table_as_batch` for the sample. On a cache miss the
+[raw reader](../../../crates/tlogfs/src/persistence.rs) used to load every
+revision's contents and keep the first record with a positive stored
+size, ordered by decreasing version and then modification time.
+
+The reader now applies `size > 0` while locating the revision and again
+when fetching its payload. An empty override cannot establish a useful
+minimum. The [file statistics](../../../crates/tlogfs/src/persistence/metadata.rs)
+must show no missing sizes and a positive minimum size before the reader
+can skip older versions. Without that evidence it searches all eligible
+revisions. A closed pending append above the allocator's committed
+maximum can supply the bytes directly. Other pending rows compete with
+the committed result in the same order as before.
+
+[CI at `c8f92875`](https://github.com/jmacd/watertown/actions/runs/52459866129/job/162285905891)
+confirmed that the [fixture](../../../crates/steward/src/guard/series_identity/tests.rs)
+opened one pressure file when reading `/alerts/pressure.series` by path
+in a fresh transaction at each history size. The late alarm at 500 won.
+On reopen, the hook opened one sample file and one decision file. The
+next tick opened neither. The [TLogFS cases](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+also checked a pending append with zero Delta scans, an integrity failure
+and a repeated version below empty and missing-size revisions.
+Byte series still concatenate their live contents, and all-versions SQL
+still sees the complete table history.
+
+### Explaining a cold read
+
+**2026-12-29 UTC · [TLogFS instrumentation](https://github.com/jmacd/watertown/commit/1dde4827d5500123ee63227f08365651f21574a0).**
+Start with [0110's lookup records](../0110-semantic-instrumentation/README.md#diagnostic-coverage).
+For the same file, transaction attempt and Delta snapshot,
+`watertown.oplog.table_read` distinguishes `latest_version` from `raw`.
+The [read plan](../../../crates/tlogfs/src/persistence/recording.rs)
+explains the work each requested:
+
+| `watertown.oplog.read_plan` | Meaning |
+|---|---|
+| `suffix` | Start the search at `watertown.oplog.version_floor`. Earlier covering merges remain eligible for provider selection. |
+| `unrestricted` | Search without a version floor. The raw reader still requires a positive stored size. |
+| `retry_full` | The provider found no live payload at or above the recorded floor and requested the full listing. |
+| `pending` | The pending version exceeded the known committed maximum. Skip the committed lookup. |
+| `pending_after_lookup` | The raw reader compared against the snapshot before choosing the pending version. |
+
+Both pending decisions carry `watertown.oplog.pending_version`. The
+[recording fixture](../../../crates/tlogfs/src/persistence/metadata_query_tests.rs)
+uses an empty version 4 above a payload at 3. The provider must retry
+from its floor of 4, while the raw reader can start at 3. These events
+explain the choice of search. The store meter measures files opened.
 
 ### Conditions for reusing a lookup
 
-Both [ordinary selection](../../../crates/provider/src/table_creation.rs)
+Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
 and [snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
 list every version today. Snapshot capture also reads each footer.
 Building the index there on every open would pay the discovery cost

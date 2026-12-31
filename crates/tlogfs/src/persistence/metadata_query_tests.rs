@@ -221,6 +221,114 @@ fn recording_groups_revision_and_payload_by_lookup_in_one_snapshot() {
     assert_eq!(phases[4].1, text("revision"));
 }
 
+#[test]
+fn recording_distinguishes_missing_hints_retries_and_pending_table_reads()
+-> Result<(), Box<dyn std::error::Error>> {
+    use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut logger = Logger::new(Vec::new());
+    logger.start()?;
+    let (id, missing, transaction, snapshot) = logger.with_default(|| {
+        runtime.block_on(async {
+            let (_dir, mut persistence, file) = fixture().await;
+            let series = || {
+                FileID::new_in_partition(
+                    file.part_id(),
+                    EntryType::TablePhysicalSeries,
+                    file.pond_id(),
+                )
+            };
+            let id = series();
+            let missing = series();
+            commit_rows(&mut persistence, vec![row(id, 3)]).await;
+            let empty = OplogEntry::new_small_file(id, 200, 4, Vec::new(), 2);
+            commit_rows(&mut persistence, vec![empty]).await;
+            let tx = persistence.begin_test().await?;
+            let state = tx.state()?;
+            let mut inner = state.inner.lock().await;
+            let _root = span!("read native tables").enter();
+            assert!(inner.latest_version_candidates(missing).await?.is_empty());
+            let candidates = inner.latest_version_candidates(id).await?;
+            let payload = candidates.iter().find(|v| v.size > 0).expect("payload");
+            assert_eq!(payload.version, 3);
+
+            // An imported row needs a comparison until the allocator knows the snapshot maximum.
+            inner.records.push(row(id, 5));
+            let imported = inner.latest_table_content(id).await?.expect("import");
+            assert_eq!(imported.version, 5);
+            let next = inner.allocate_version_for_write(id).await?;
+            inner.records.push(row(id, next));
+            let appended = inner.latest_table_content(id).await?.expect("append");
+            assert_eq!(appended.version, 6);
+            Ok::<_, Box<dyn std::error::Error>>((
+                id,
+                missing,
+                inner.txn_id,
+                inner.table.version().expect("snapshot"),
+            ))
+        })
+    })?;
+
+    let text = |s: &str| Argument::String(s.into());
+    let number = |n| Some(Argument::Unsigned(n));
+    let mut reader = Renderer::default();
+    let mut plans = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>() {
+        let event = event?;
+        _ = reader.render(&event)?;
+        let statement = reader
+            .statement(event.attrs["log.statement"])
+            .expect("statement");
+        let field = |key: &str| {
+            statement.refs.iter().find_map(|refs| {
+                refs.get(key)
+                    .map(|binding| event.args[binding.argument].clone())
+            })
+        };
+        let Some(plan) = field("watertown.oplog.read_plan") else {
+            continue;
+        };
+        assert_eq!(
+            field("watertown.oplog.transaction_id"),
+            Some(text(&transaction.to_string()))
+        );
+        assert_eq!(
+            field("watertown.oplog.snapshot"),
+            Some(text(&snapshot.to_string()))
+        );
+        let expected = if plan == text("unrestricted") {
+            missing
+        } else {
+            id
+        };
+        assert_eq!(
+            field("watertown.file.id"),
+            Some(text(&expected.to_string()))
+        );
+        plans.push((
+            field("watertown.oplog.table_read").expect("read kind"),
+            plan,
+            field("watertown.oplog.version_floor"),
+            field("watertown.oplog.pending_version"),
+        ));
+    }
+    assert_eq!(
+        plans,
+        [
+            (text("latest_version"), text("unrestricted"), None, None),
+            (text("latest_version"), text("suffix"), number(4), None),
+            (text("latest_version"), text("retry_full"), number(4), None),
+            (text("raw"), text("suffix"), number(3), None),
+            (text("raw"), text("pending_after_lookup"), None, number(5)),
+            (text("raw"), text("pending"), None, number(6)),
+        ]
+    );
+    Ok(())
+}
+
 async fn append_metadata(
     table: &mut DeltaTable,
     info: HashMap<String, serde_json::Value>,
@@ -434,6 +542,11 @@ async fn latest_version_floor_uses_only_live_files_of_the_requested_node() -> Re
     commit_rows(&mut persistence, vec![row(id, 11)]).await;
     assert_eq!(floor(&prior)?, Some(3));
     assert_eq!(floor(persistence.table())?, Some(11));
+    for (snapshot, expected) in [(&prior, 3), (persistence.table(), 11)] {
+        let floors = latest_version_floors(snapshot, &pond, &part)?;
+        assert_eq!(floors[&node], expected);
+        assert_eq!(floors[&sibling.node_id().to_string()], 90);
+    }
     Ok(())
 }
 
@@ -3036,6 +3149,207 @@ async fn batched_version_listing_matches_per_file_listing_in_one_scan_per_partit
         2,
         "one metadata scan per partition"
     );
+}
+
+#[tokio::test]
+async fn raw_table_read_skips_empty_tips_and_fetches_only_the_winning_revision()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let winner = OplogEntry::new_small_file(id, 100, 3, b"winner".to_vec(), 2);
+    let earlier = OplogEntry::new_small_file(id, 90, 3, b"earlier".to_vec(), 2);
+    commit_rows(&mut persistence, vec![earlier, winner]).await;
+    let empty = OplogEntry::new_small_file(id, 200, 4, Vec::new(), 2);
+    let mut unknown = row(id, 5);
+    unknown.size = None;
+    commit_rows(&mut persistence, vec![empty, unknown]).await;
+
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let mut bytes = Vec::new();
+    _ = state
+        .async_file_reader(id)
+        .await?
+        .read_to_end(&mut bytes)
+        .await?;
+    assert_eq!(bytes, b"winner");
+    {
+        let scans = scans.lock().expect("scans");
+        assert_eq!(scans.len(), 2, "{scans:?}");
+        assert!(!scans[0].columns.iter().any(|c| c == "content"));
+        assert!(
+            scans[0].filters.contains("version >= Int64(3)"),
+            "{scans:?}"
+        );
+        assert!(scans[1].filters.contains("version = Int64(3)"), "{scans:?}");
+    }
+
+    // Imported pending rows can tie or precede a committed version.
+    let tie = OplogEntry::new_small_file(id, 100, 3, b"tie".to_vec(), 2);
+    let foreign = row(id.with_pond_id(uuid7::uuid7()), 9);
+    state
+        .inner
+        .lock()
+        .await
+        .records
+        .extend([row(id, 2), tie, foreign]);
+    bytes.clear();
+    _ = state
+        .async_file_reader(id)
+        .await?
+        .read_to_end(&mut bytes)
+        .await?;
+    assert_eq!(bytes, b"winner");
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_table_candidates_keep_occurrences_and_closed_pending_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    // The empty occurrence still participates in naming the payload.
+    let empty = OplogEntry::new_small_file(id, 10, 7, Vec::new(), 2);
+    let mut legacy = row(id, 7);
+    legacy.size = None;
+    commit_rows(&mut persistence, vec![empty, legacy]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let candidates = state.latest_version_candidates(id).await?;
+    let names = |rows: &[FileVersionInfo]| {
+        rows.iter()
+            .map(FileVersionInfo::record_name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&candidates),
+        names(&state.list_file_versions(id).await?[1..])
+    );
+    let payload = candidates.iter().find(|v| v.size > 0).expect("payload");
+    assert_eq!(
+        payload.record_name(),
+        RecordName {
+            version: 7,
+            occurrence: 1
+        }
+    );
+    assert_eq!(
+        state.read_file_version(id, payload.record_name()).await?,
+        vec![7; 4096]
+    );
+
+    let bytes = utilities::test_helpers::generate_parquet_with_timestamps(vec![(500, 10.0)])?;
+    _ = state
+        .store_file_series_from_parquet(id, &bytes, None)
+        .await?;
+    let candidates = state.latest_version_candidates(id).await?;
+    assert_eq!(
+        names(&candidates),
+        names(&state.list_file_versions(id).await?[1..])
+    );
+    let pending = candidates.last().expect("pending append");
+    assert_eq!(pending.version, 8);
+    assert_eq!(
+        state.read_file_version(id, pending.record_name()).await?,
+        bytes
+    );
+    let scans = record_scans(&state).await;
+    let mut raw = Vec::new();
+    _ = tokio::io::AsyncReadExt::read_to_end(&mut state.async_file_reader(id).await?, &mut raw)
+        .await?;
+    assert_eq!(raw, bytes);
+    assert!(scans.lock().expect("scans").is_empty());
+    state
+        .inner
+        .lock()
+        .await
+        .records
+        .last_mut()
+        .expect("pending")
+        .blake3 = Some("wrong".into());
+    assert!(matches!(
+        state.async_file_reader(id).await,
+        Err(TLogFSError::ContentIntegrityError { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_table_candidates_recover_below_empty_and_superseded_tips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    // The lower-numbered merge covers v7, but the loose v3 is still live.
+    let mut merge = row(id, 2);
+    merge.collapsed_from = Some(4);
+    merge.collapsed_through = Some(7);
+    commit_rows(&mut persistence, vec![merge, row(id, 3)]).await;
+    for tip in [
+        row(id, 7),
+        OplogEntry::new_small_file(id, 1, 8, Vec::new(), 2),
+    ] {
+        commit_rows(&mut persistence, vec![tip]).await;
+        let tx = persistence.begin_test().await?;
+        let state = tx.state()?;
+        let candidates = state.latest_version_candidates(id).await?;
+        let winner = candidates
+            .iter()
+            .filter(|v| v.size > 0)
+            .map(|v| v.version)
+            .max();
+        assert_eq!(winner, Some(3));
+        tx.commit_test().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_table_candidates_propagate_invalid_tip_metadata()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, mut persistence, file) = fixture().await;
+    let id = FileID::new_in_partition(
+        file.part_id(),
+        EntryType::TablePhysicalSeries,
+        file.pond_id(),
+    );
+    commit_rows(&mut persistence, vec![row(id, 1)]).await;
+    let mut invalid = row(id, 2);
+    invalid.size = Some(-1);
+    commit_rows(&mut persistence, vec![invalid]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let error = state
+        .latest_version_candidates(id)
+        .await
+        .expect_err("invalid size");
+    assert!(
+        error.to_string().contains("invalid logical size"),
+        "{error}"
+    );
+    assert_eq!(
+        scans.lock().expect("scans").len(),
+        1,
+        "must not retry a failed read"
+    );
+    Ok(())
 }
 
 #[tokio::test]

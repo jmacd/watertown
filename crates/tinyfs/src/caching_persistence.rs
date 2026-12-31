@@ -261,6 +261,10 @@ impl<P: PersistenceLayer + Send + Sync + 'static> PersistenceLayer for CachingPe
         self.inner.list_file_versions(id).await
     }
 
+    async fn latest_version_candidates(&self, id: FileID) -> Result<Vec<FileVersionInfo>> {
+        self.inner.latest_version_candidates(id).await
+    }
+
     async fn list_files_versions(&self, ids: &[FileID]) -> Result<Vec<Vec<FileVersionInfo>>> {
         self.inner.list_files_versions(ids).await
     }
