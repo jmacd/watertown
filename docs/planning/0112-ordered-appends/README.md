@@ -8,6 +8,12 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2027-01-01 UTC · [Selecting logical leaves](#selecting-logical-leaves).**
+The development branch replaces the one-commit rule with a check of
+each selected leaf in the reader's transaction. The [direct latest
+read](#reading-the-range-index-after-reopen) can skip whole pages of
+the saved index. A full snapshot still describes every occurrence.
+
 **2026-12-31 UTC · [One commit after capture](#one-commit-after-capture).**
 The adapter can carry saved footers across an unrelated commit or
 extend them after a verified append. It checks local record names
@@ -778,7 +784,7 @@ and building the range index still take work proportional to membership.
 ### One commit after capture
 
 **2026-12-31 UTC · [Provider change](https://github.com/jmacd/watertown/commit/c0be5338af3146c0e51c3109d215a5100caddd6a).**
-When the physical snapshot changes, [TLogFS](../../../crates/tlogfs/src/persistence/layout.rs)
+When the physical snapshot changes, [TLogFS at this revision](https://github.com/jmacd/watertown/blob/d033391bd5b23d2cb3cc86d5e651143588bd5566/crates/tlogfs/src/persistence/layout.rs)
 checks the pinned Delta commit and its immediate predecessor against
 the current and saved snapshot identities. It accepts a local append
 only when the actions establish that the old record names still refer
@@ -801,6 +807,58 @@ append, and both files after two intervening commits. The late row at
 500 should win through that cutoff, while the row at 2,000 remains
 latest overall. These counts exclude local Delta JSON reads and rewriting
 the summary. Reuse over longer gaps and automatic SQL planning remain open.
+
+### Selecting logical leaves
+
+**2027-01-01 UTC.** [The adjacent-commit comparison](https://github.com/jmacd/watertown/actions/runs/53007427183/job/164128519185)
+confirmed the cost of skipping a read: two unrelated commits caused
+both pressure files to reopen. Neither pressure observation changed.
+
+[Two identical appends](https://github.com/jmacd/watertown/commit/63e3878372d1983def20de1db8b496a387bc2242)
+have the same [0097](../0097-logical-series/README.md) leaf hash and
+different positions. The hash identifies the content. The position
+identifies its occurrence and orders ties. Previously, snapshot
+validation rejected the second append.
+
+[The replacement](https://github.com/jmacd/watertown/commit/a44a26239c5d7ce7ec2e54a240a3f476772dec66)
+checks the ordered leaf hashes against the committed manifest before
+saving ranges. The same series and time column can reuse them across
+any number of sibling commits. On a change, Steward tries the same
+[suffix proof](#extending-a-saved-result) used for saved answers.
+Pending writes to this series bypass the summary.
+
+After pruning, [TinyFS](../../../crates/tinyfs/src/persistence.rs)
+checks the selected leaf hash at its saved record name. An absent or
+different record triggers one shared listing in live order. The reader
+checks the leaf at the requested position and reports a disagreement.
+If equivalent rows have different physical bytes, the adapter rechecks
+the selected Parquet footer and encoding policy. Read failures propagate.
+
+### Reading the range index after reopen
+
+**2027-01-01 UTC · [Paged index](https://github.com/jmacd/watertown/commit/9f34f2af1acca0d48a60fb0a32c1d42ecfc9d7a2).**
+[`latest_tinyfs_by_event_time`](../../../crates/provider/src/query_foundation_adapter.rs)
+reads a preserve-all series directly. Every 64 leaves complete an
+[immutable page](../../../crates/provider/src/query_foundation_adapter/pages.rs).
+Pairs of equal-sized trees form a parent. The checksummed summary holds
+the roots, unfinished page, distinct schemas and a suffix seek hint.
+After reopen the reader checks all distinct schemas and opens only
+pages that can still contribute. Unknown ranges stay eligible. The
+[resident and paged searches](../../../crates/query-foundation/src/statistics/range_index.rs)
+share the cutoff rule, row filter and tie handling.
+
+The [129-append comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+damages the first completed page and adds two commits. The unrestricted
+read should return both occurrences of 128 without reading the damaged
+page. A query for 64 should report the checksum error. Removing the page
+should trigger reconstruction and recover both occurrences of 64.
+Sprintr records `watertown.snapshot.range_pages` and
+`watertown.snapshot.candidates` separately from Delta file opens.
+These are branch targets pending CI.
+
+Cold discovery still reads every footer. Full snapshot capture still
+enumerates membership, and broad or unknown ranges may require every
+page. Automatic SQL selection and reclaiming unused cache pages remain open.
 
 ## Six heads after reopen
 
@@ -1064,9 +1122,9 @@ explain the choice of search. The store meter measures files opened.
 Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
 and a [cold snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
 list every version. Cold capture also reads each footer. The
-[saved evidence](#reusing-footer-evidence-after-reopen) avoids those
-reads on an exact match. [One adjacent commit](#one-commit-after-capture)
-can also preserve the prior records.
+[saved evidence](#selecting-logical-leaves) follows the committed series
+identity. A [direct latest read](#reading-the-range-index-after-reopen)
+can also skip irrelevant pages of membership.
 
 Share the read-only part of Steward's sparse lookup with the query
 path. Steward should supply the root for the caller's snapshot; TinyFS
