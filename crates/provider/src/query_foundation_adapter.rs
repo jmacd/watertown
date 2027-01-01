@@ -28,12 +28,12 @@ use query_foundation::materialize::{
 };
 use query_foundation::overlap::OverlapPolicy;
 use query_foundation::snapshot::{
-    ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor,
+    ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor, ObjectResolver,
 };
 use query_foundation::statistics::TimeInterval;
 use serde::{Deserialize, Serialize};
 use tinyfs::arrow::parquet::StreamingSeriesWriter;
-use tinyfs::persistence::TableLayoutChange;
+use tinyfs::persistence::TableLeafResolver;
 use tinyfs::{
     CoherenceState, EntryType, FileID, FileVersionInfo, PersistenceLayer, ProviderContext,
     RecordName, ResultExt, WD,
@@ -307,8 +307,8 @@ fn materialization_attributes(
     tinyfs::LogicalAttributes::from_value(serde_json::json!(attributes)).map_err(external_error)
 }
 
-/// Capture exact live TinyFS Parquet versions. Reuse validated footer evidence
-/// only when both logical membership and local record names are proven.
+/// Capture logical membership in one generation. Only selected leaves need
+/// their saved record hints resolved against the current storage layout.
 pub async fn capture_tinyfs_snapshot(
     context: &ProviderContext,
     file_id: FileID,
@@ -323,40 +323,35 @@ pub async fn capture_tinyfs_snapshot(
         state.ensure_open().map_err(external_error)?;
     }
     let mut source = "footers";
-    // The series manifest identifies logical rows, not local record names.
-    // Require the backend's physical identity as well before reusing a listing.
     let footers = if let Some(contract) = &event_time
         && file_id.entry_type() == EntryType::TablePhysicalSeries
         && context.cache_dir().is_some()
         && coherence.is_some()
-        && let Some(physical) = context
-            .persistence
-            .snapshot_identity()
-            .await
-            .map_err(external_error)?
     {
         source = "summary";
-        crate::version_cache::table_record_summary::<Footers>(
+        crate::version_cache::table_leaf_summary::<Footers>(
             context,
             file_id,
             "event-time-footers",
-            &(2, contract.column()),
-            &physical,
+            &(3, contract.column()),
             async |previous, current| {
-                if let (Some(saved), Some(identity)) = (previous, current) {
-                    if let Some((updated, reuse)) =
-                        Footers::resume(saved, context, file_id, contract, &physical, identity)
+                if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
+                    if let Some(last) = saved.members.last()
+                        && let Some(versions) = context
+                            .verified_table_suffix(file_id, &prior, last.hint.version, identity)
                             .await?
                     {
-                        source = reuse;
-                        return Ok(updated);
+                        saved
+                            .extend(context, file_id, Some(contract), versions)
+                            .await
+                            .map_other_context(format!("extend footers for {file_id}"))?;
+                        source = "verified_suffix";
+                        return Ok(saved);
                     }
-                    log::info!(
-                        "Cannot verify the saved table layout for {file_id}; reading all footers"
-                    );
+                    log::info!("Cannot verify the saved prefix for {file_id}; reading all footers");
                 }
                 source = "footers";
-                capture_footers(context, file_id, Some(contract))
+                capture_footers(context, file_id, Some(contract), current)
                     .await
                     .map_other_context(format!("capture footers for {file_id}"))
             },
@@ -364,9 +359,9 @@ pub async fn capture_tinyfs_snapshot(
         .await
         .map_err(external_error)?
     } else {
-        capture_footers(context, file_id, event_time.as_ref()).await?
+        capture_footers(context, file_id, event_time.as_ref(), None).await?
     };
-    let chunks = footers.into_chunks(file_id)?;
+    let chunks = footers.into_chunks(context, file_id, event_time.as_ref())?;
     if let (Some(state), Some(generation)) = (&coherence, generation) {
         state
             .ensure_generation(generation)
@@ -398,59 +393,87 @@ pub async fn capture_tinyfs_snapshot(
 struct Footers {
     schemas: Vec<SchemaRef>,
     members: Vec<Member>,
-    appendable: bool,
+    #[serde(skip)]
+    fresh: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Member {
     chunk_id: String,
-    version: u64,
-    occurrence: u32,
     schema: usize,
     rows: u64,
     range: Option<(i64, i64)>,
+    hint: RecordHint,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RecordHint {
+    version: u64,
+    occurrence: u32,
+    blob: Option<String>,
+}
+
+impl RecordHint {
+    fn name(&self) -> RecordName {
+        RecordName {
+            version: self.version,
+            occurrence: self.occurrence,
+        }
+    }
+}
+
+struct StoredLeaves {
+    file_id: FileID,
+    persistence: Arc<dyn PersistenceLayer>,
+    records: TableLeafResolver,
+    hints: Vec<RecordHint>,
+    event_time: Option<EventTimeContract>,
+}
+
+#[async_trait]
+impl ObjectResolver for StoredLeaves {
+    async fn resolve(&self, chunk: &ChunkDescriptor) -> Result<ListingTableUrl> {
+        let position = chunk.sequence() as usize;
+        let hint = self.hints.get(position).ok_or_else(|| {
+            DataFusionError::Execution(format!("missing hint for {} leaf {position}", self.file_id))
+        })?;
+        let version = self
+            .records
+            .resolve(position, chunk.chunk_id(), hint.name())
+            .await
+            .map_err(external_error)?;
+        let _ = logical_chunk_id(&version, self.file_id, chunk.logical_count())?;
+        // Logical equality permits re-encoding, but the physical Parquet
+        // policy and schema must still hold for the object we actually open.
+        if hint.blob.is_none() || hint.blob != version.blake3 {
+            let (schema, rows, range) = version_footer(
+                self.persistence.clone(),
+                self.file_id,
+                &version,
+                self.event_time.as_ref(),
+            )
+            .await?;
+            if &schema != chunk.schema()
+                || rows != chunk.logical_count()
+                || range
+                    .zip(chunk.event_time_bounds())
+                    .is_some_and(|(new, old)| new != old)
+            {
+                return Err(DataFusionError::Execution(format!(
+                    "Parquet metadata disagrees with {} leaf {position}",
+                    self.file_id
+                )));
+            }
+        }
+        ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
+            &self.file_id,
+            version.record_name(),
+        ))
+    }
 }
 
 impl Footers {
-    async fn resume(
-        saved: crate::version_cache::SavedRecords<Self>,
-        context: &ProviderContext,
-        file_id: FileID,
-        contract: &EventTimeContract,
-        physical: &str,
-        identity: &str,
-    ) -> tinyfs::Result<Option<(Self, &'static str)>> {
-        let mut footers = saved.value;
-        let Some(last) = footers.members.last() else {
-            return Ok(None);
-        };
-        let through = last.version;
-        let change = context
-            .persistence
-            .table_layout_change(file_id, &saved.physical, physical, through)
-            .await?;
-        match change {
-            TableLayoutChange::Unchanged if saved.series == identity => {
-                Ok(Some((footers, "unchanged_records")))
-            }
-            TableLayoutChange::Appended if footers.appendable && saved.series != identity => {
-                let Some(versions) = context
-                    .verified_table_suffix(file_id, &saved.series, through, identity)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                footers
-                    .extend(context, file_id, Some(contract), versions)
-                    .await
-                    .map_other_context(format!("extend footers for {file_id}"))?;
-                Ok(Some((footers, "verified_suffix")))
-            }
-            _ => Ok(None),
-        }
-    }
-
     async fn extend(
         &mut self,
         context: &ProviderContext,
@@ -479,48 +502,65 @@ impl Footers {
                 self.schemas.push(schema);
                 index
             });
-            // Only native loose records can be extended without reconsidering
-            // whether an earlier merge covers the appended versions.
-            self.appendable &= version.occurrence == 0
-                && version.extended_metadata.as_ref().is_some_and(|m| {
-                    m.logical_leaf_hash.is_some()
-                        && m.collapsed_from.is_none()
-                        && m.collapsed_through.is_none()
-                });
             self.members.push(Member {
                 chunk_id: logical_chunk_id(&version, file_id, rows)?,
-                version: version.version,
-                occurrence: version.occurrence,
+                hint: RecordHint {
+                    version: version.version,
+                    occurrence: version.occurrence,
+                    blob: version.blake3,
+                },
                 schema,
                 rows,
                 range: range.map(|r| (r.min(), r.max())),
             });
+            self.fresh += 1;
         }
         Ok(())
     }
 
-    fn into_chunks(self, file_id: FileID) -> Result<Vec<ChunkDescriptor>> {
+    fn into_chunks(
+        self,
+        context: &ProviderContext,
+        file_id: FileID,
+        event_time: Option<&EventTimeContract>,
+    ) -> Result<Vec<ChunkDescriptor>> {
+        let saved = self.members.len() - self.fresh;
+        let resolver = if saved > 0 {
+            Some(ObjectDescriptor::Deferred(Arc::new(StoredLeaves {
+                file_id,
+                persistence: context.persistence.clone(),
+                records: TableLeafResolver::new(context.persistence.clone(), file_id)
+                    .map_err(external_error)?,
+                hints: self.members[..saved]
+                    .iter()
+                    .map(|m| m.hint.clone())
+                    .collect(),
+                event_time: event_time.cloned(),
+            })))
+        } else {
+            None
+        };
         self.members
             .into_iter()
             .enumerate()
             .map(|(position, member)| {
                 let schema = self.schemas.get(member.schema).ok_or_else(|| {
                     DataFusionError::Execution(format!(
-                        "Missing footer schema {} for {file_id} version {}",
-                        member.schema, member.version
+                        "Missing footer schema {} for {file_id} leaf {position}",
+                        member.schema
                     ))
                 })?;
-                let record = RecordName {
-                    version: member.version,
-                    occurrence: member.occurrence,
+                let object = if position < saved {
+                    resolver.as_ref().expect("saved mapping").clone()
+                } else {
+                    ObjectDescriptor::new(ListingTableUrl::parse(
+                        TinyFsPathBuilder::url_specific_version(&file_id, member.hint.name()),
+                    )?)
                 };
-                let url = ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
-                    &file_id, record,
-                ))?;
                 Ok(ChunkDescriptor::new(
                     member.chunk_id,
                     position as u64,
-                    ObjectDescriptor::new(url),
+                    object,
                     Arc::clone(schema),
                     member.rows,
                     member
@@ -537,16 +577,22 @@ async fn capture_footers(
     context: &ProviderContext,
     file_id: FileID,
     event_time: Option<&EventTimeContract>,
+    identity: Option<&str>,
 ) -> Result<Footers> {
     let versions = context
         .persistence
         .list_file_versions(file_id)
         .await
         .map_err(external_error)?;
+    if let Some(identity) = identity {
+        context
+            .verify_table_members(file_id, identity, &versions)
+            .map_err(external_error)?;
+    }
     let mut footers = Footers {
         schemas: Vec::new(),
         members: Vec::new(),
-        appendable: true,
+        fresh: 0,
     };
     footers
         .extend(context, file_id, event_time, versions)

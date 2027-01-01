@@ -147,8 +147,8 @@ async fn captures_exact_versions_and_rejects_stale_generation_execution() -> Res
     );
     assert!(
         first.snapshot().chunks()[0]
-            .object()
-            .url()
+            .object_url()
+            .await?
             .to_string()
             .ends_with("/version/1.parquet")
     );

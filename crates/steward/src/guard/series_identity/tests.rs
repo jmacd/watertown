@@ -690,7 +690,7 @@ async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
 }
 
 #[tokio::test]
-async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow::Result<()> {
+async fn saved_ranges_follow_logical_membership_and_time_column() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("pond");
     let mut ship = Ship::create_pond(&path, "footer-reuse").await?;
@@ -748,7 +748,6 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     _ = tx.commit().await?;
     drop(ship);
 
-    // A proven sibling-only commit leaves the old record mapping intact.
     let mut ship = Ship::open_pond(&path).await?;
     let tx = ship.begin_write(&meta).await?;
     tx.root()
@@ -762,6 +761,12 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     let refreshed = capture(&tx.provider_context()?, "timestamp").await?;
     assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 0);
     assert_eq!(refreshed.latest_by_event_time(None).await?, first.batch());
+    _ = tx.commit().await?;
+    let tx = ship.begin_write(&meta).await?;
+    tx.root()
+        .await?
+        .write_file_path_from_slice("/before-late", b"new")
+        .await?;
     _ = tx.commit().await?;
     drop(ship);
 
@@ -791,7 +796,6 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     _ = tx.commit().await?;
     drop(ship);
 
-    // The proof covers just one intervening commit. A gap needs the full listing.
     let mut ship = Ship::open_pond(&path).await?;
     for sibling in ["/other-a", "/other-b"] {
         let tx = ship.begin_write(&meta).await?;
@@ -804,13 +808,16 @@ async fn saved_footers_follow_the_physical_snapshot_and_time_column() -> anyhow:
     let metrics = ship.meter_data_reads().await?;
     let tx = ship.begin_read(&meta).await?;
     metrics.reset();
-    let full = capture(&tx.provider_context()?, "timestamp").await?;
-    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 2);
-    assert_eq!(full.latest_by_event_time(None).await?, first.batch());
+    let reused = capture(&tx.provider_context()?, "timestamp").await?;
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 0);
+    assert_eq!(reused.latest_by_event_time(None).await?, first.batch());
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 1);
+    metrics.reset();
     assert_eq!(
-        full.latest_by_event_time(Some(through_late)).await?,
+        reused.latest_by_event_time(Some(through_late)).await?,
         late.batch()
     );
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 1);
 
     let isolated = tempfile::tempdir()?;
     let context = tx

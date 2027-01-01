@@ -273,16 +273,12 @@ impl<P: PersistenceLayer + Send + Sync + 'static> PersistenceLayer for CachingPe
         self.inner.snapshot_identity().await
     }
 
-    async fn table_layout_change(
+    async fn file_version_info(
         &self,
         id: FileID,
-        previous: &str,
-        current: &str,
-        through: u64,
-    ) -> Result<crate::persistence::TableLayoutChange> {
-        self.inner
-            .table_layout_change(id, previous, current, through)
-            .await
+        record: crate::RecordName,
+    ) -> Result<Option<FileVersionInfo>> {
+        self.inner.file_version_info(id, record).await
     }
 
     async fn resolve_file_version(

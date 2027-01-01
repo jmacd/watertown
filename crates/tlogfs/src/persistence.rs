@@ -4,7 +4,6 @@
 
 mod collapse;
 mod commit;
-mod layout;
 mod metadata;
 mod recording;
 mod startup;
@@ -1527,29 +1526,42 @@ impl PersistenceLayer for State {
     }
 
     async fn snapshot_identity(&self) -> TinyFSResult<Option<String>> {
-        let Some((path, version)) = self.stable_snapshot().await? else {
-            return Ok(None);
+        self.coherence.ensure_open()?;
+        let (path, version) = {
+            let inner = self.inner.lock().await;
+            let has_pending = !inner.records.is_empty()
+                || !inner.pending_files.is_empty()
+                || !inner.pending_mtimes.is_empty()
+                || inner.versions.values().any(|v| v.pending_or_reserved > 0)
+                || !inner.external_add_actions.is_empty()
+                || inner
+                    .directories
+                    .values()
+                    .any(|directory| directory.modified);
+            if has_pending {
+                return Ok(None);
+            }
+            let Some(version) = inner.table.version() else {
+                return Ok(None);
+            };
+            (inner.path.clone(), version)
         };
-        Ok(layout::snapshot_commit(&path, version)
-            .await?
-            .map(|(token, _)| token))
-    }
-
-    async fn table_layout_change(
-        &self,
-        id: FileID,
-        previous: &str,
-        current: &str,
-        through: u64,
-    ) -> TinyFSResult<tinyfs::persistence::TableLayoutChange> {
-        let generation = self.coherence.generation();
-        let Some((path, version)) = self.stable_snapshot().await? else {
-            return Ok(tinyfs::persistence::TableLayoutChange::Unknown);
+        let commit_path = path.join("_delta_log").join(format!("{version:020}.json"));
+        let commit = match tokio::fs::read(&commit_path).await {
+            Ok(commit) => commit,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).map_other_context(format!(
+                    "read Delta snapshot identity '{}'",
+                    commit_path.display()
+                ));
+            }
         };
-        let change =
-            layout::adjacent_table_change(&path, version, id, previous, current, through).await?;
-        self.coherence.ensure_generation(generation)?;
-        Ok(change)
+        Ok(Some(format!(
+            "tlogfs:{}:{version}:{}",
+            path.display(),
+            blake3::hash(&commit).to_hex()
+        )))
     }
 
     async fn file_version_info(

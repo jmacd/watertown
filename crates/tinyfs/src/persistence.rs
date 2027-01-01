@@ -34,13 +34,74 @@ pub struct FileVersionInfo {
     pub occurrence: u32,
 }
 
-/// Evidence about local table record names between committed snapshots.
-/// An append preserves the prefix but still needs logical verification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableLayoutChange {
-    Unchanged,
-    Appended,
-    Unknown,
+/// Translate verified logical membership to records in one open generation.
+/// Rebuild a stale mapping once, in live order, even if several leaves moved.
+pub struct TableLeafResolver {
+    persistence: Arc<dyn PersistenceLayer>,
+    id: FileID,
+    coherence: Arc<crate::CoherenceState>,
+    generation: u64,
+    live: tokio::sync::OnceCell<Vec<FileVersionInfo>>,
+}
+
+impl TableLeafResolver {
+    pub fn new(persistence: Arc<dyn PersistenceLayer>, id: FileID) -> Result<Self> {
+        let coherence = persistence.coherence_state().ok_or_else(|| {
+            crate::Error::Other(format!(
+                "resolving table leaves requires a pinned snapshot for {id}"
+            ))
+        })?;
+        Ok(Self {
+            persistence,
+            id,
+            generation: coherence.generation(),
+            coherence,
+            live: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub async fn resolve(
+        &self,
+        position: usize,
+        hash: &str,
+        hint: RecordName,
+    ) -> Result<FileVersionInfo> {
+        let matches = |info: &FileVersionInfo| {
+            info.entry_type == EntryType::TablePhysicalSeries
+                && info
+                    .extended_metadata
+                    .as_ref()
+                    .is_some_and(|m| m.logical_leaf_hash.as_deref() == Some(hash))
+        };
+        let _query = self.coherence.begin_query(self.generation)?;
+        if self.live.get().is_none()
+            && let Some(info) = self.persistence.file_version_info(self.id, hint).await?
+            && matches(&info)
+        {
+            self.coherence.ensure_generation(self.generation)?;
+            return Ok(info);
+        }
+        let live = self
+            .live
+            .get_or_try_init(|| async {
+                log::info!(
+                    "Rebuilding {}: record {hint} no longer supplies leaf {position}",
+                    self.id
+                );
+                self.persistence.list_file_versions(self.id).await
+            })
+            .await?;
+        self.coherence.ensure_generation(self.generation)?;
+        live.get(position)
+            .filter(|info| matches(info))
+            .cloned()
+            .ok_or_else(|| {
+                crate::Error::Other(format!(
+                    "live table {} disagrees with committed leaf {position} ({hash})",
+                    self.id
+                ))
+            })
+    }
 }
 
 impl FileVersionInfo {
@@ -349,18 +410,6 @@ pub trait PersistenceLayer: Send + Sync {
     /// conservatively.
     async fn snapshot_identity(&self) -> Result<Option<String>> {
         Ok(None)
-    }
-
-    /// Prove that the local records through `through` from `previous` still
-    /// address the same data at `current`. Both tokens come from `snapshot_identity`.
-    async fn table_layout_change(
-        &self,
-        _id: FileID,
-        _previous: &str,
-        _current: &str,
-        _through: u64,
-    ) -> Result<TableLayoutChange> {
-        Ok(TableLayoutChange::Unknown)
     }
 
     /// Point-read metadata for one exact immutable file version.

@@ -7,7 +7,9 @@
 use crate::{StewardError, content_tree, local_content::LocalContentStore};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use sync_store::content::{Commit, ManifestMapEditor, ObjectHash, PayloadKind, SeriesManifest};
+use sync_store::content::{
+    Commit, ManifestMapEditor, MerkleFrontier, ObjectHash, PayloadKind, SeriesManifest,
+};
 use tinyfs::{EntryType, FileID, ResultExt};
 use tlogfs::persistence::State;
 
@@ -113,6 +115,22 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
         Ok(Some(record.entry.child_hash.to_hex()))
     }
 
+    fn verify_members(
+        &self,
+        id: FileID,
+        current: &str,
+        versions: &[tinyfs::FileVersionInfo],
+    ) -> tinyfs::Result<()> {
+        let target = self.table_manifest(id, current)?;
+        let frontier = extend_frontier(id, MerkleFrontier::empty(), versions)?;
+        if frontier != *target.merkle_frontier() {
+            return Err(tinyfs::Error::Other(format!(
+                "live members for {id} disagree with series manifest {current}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn verified_suffix(
         &self,
         id: FileID,
@@ -127,9 +145,6 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
             return Ok(None);
         }
         let store = LocalContentStore::new(&self.pond_path);
-        let read_manifest = |key: &str, bytes: &[u8]| {
-            SeriesManifest::decode(bytes).map_other_context(format!("decode series {key} for {id}"))
-        };
         // A cache copied from another physical layout can refer to a
         // historical manifest that was never installed here.
         let Some(bytes) = store
@@ -138,13 +153,10 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
         else {
             return Ok(None);
         };
-        let base = read_manifest(prior, &bytes)?;
-        let bytes = store
-            .read(ObjectHash::from_hex(current).map_other()?)
-            .map_other()?;
-        let target = read_manifest(current, &bytes)?;
-        if base.payload_kind() != PayloadKind::Table || target.payload_kind() != PayloadKind::Table
-        {
+        let base = SeriesManifest::decode(&bytes)
+            .map_other_context(format!("decode series {prior} for {id}"))?;
+        let target = self.table_manifest(id, current)?;
+        if base.payload_kind() != PayloadKind::Table {
             return Err(tinyfs::Error::Other(format!(
                 "expected table manifests for {id}"
             )));
@@ -155,29 +167,53 @@ impl tinyfs::context::TableSeriesIdentity for Lookup {
         let Some(versions) = self.state.committed_table_suffix(id, after).await? else {
             return Ok(None);
         };
-        let mut frontier = base.merkle_frontier().clone();
-        for version in &versions {
-            let hash = version
-                .extended_metadata
-                .as_ref()
-                .and_then(|m| m.logical_leaf_hash.as_deref());
-            match (version.size, hash) {
-                (0, None) => continue,
-                (0, Some(_)) | (_, None) => {
-                    return Err(tinyfs::Error::Other(format!(
-                        "table {id} version {} has inconsistent size and logical leaf identity",
-                        version.version
-                    )));
-                }
-                (_, Some(hash)) => frontier
-                    .append(ObjectHash::from_hex(hash).map_other_context(format!(
-                        "decode leaf for {id} version {}",
-                        version.version
-                    ))?)
-                    .map_other_context(format!("extend table prefix for {id}"))?,
-            }
-        }
+        let frontier = extend_frontier(id, base.merkle_frontier().clone(), &versions)?;
         coherence.ensure_generation(generation)?;
         Ok((frontier == *target.merkle_frontier()).then_some(versions))
     }
+}
+
+impl Lookup {
+    fn table_manifest(&self, id: FileID, key: &str) -> tinyfs::Result<SeriesManifest> {
+        let bytes = LocalContentStore::new(&self.pond_path)
+            .read(ObjectHash::from_hex(key).map_other()?)
+            .map_other()?;
+        let manifest = SeriesManifest::decode(&bytes)
+            .map_other_context(format!("decode series {key} for {id}"))?;
+        if manifest.payload_kind() != PayloadKind::Table {
+            return Err(tinyfs::Error::Other(format!(
+                "expected table manifest for {id}"
+            )));
+        }
+        Ok(manifest)
+    }
+}
+
+fn extend_frontier(
+    id: FileID,
+    mut frontier: MerkleFrontier,
+    versions: &[tinyfs::FileVersionInfo],
+) -> tinyfs::Result<MerkleFrontier> {
+    for version in versions {
+        let hash = version
+            .extended_metadata
+            .as_ref()
+            .and_then(|m| m.logical_leaf_hash.as_deref());
+        match (version.size, hash) {
+            (0, None) => continue,
+            (0, Some(_)) | (_, None) => {
+                return Err(tinyfs::Error::Other(format!(
+                    "table {id} version {} has inconsistent size and logical leaf identity",
+                    version.version
+                )));
+            }
+            (_, Some(hash)) => frontier
+                .append(ObjectHash::from_hex(hash).map_other_context(format!(
+                    "decode leaf for {id} version {}",
+                    version.version
+                ))?)
+                .map_other_context(format!("extend table prefix for {id}"))?,
+        }
+    }
+    Ok(frontier)
 }

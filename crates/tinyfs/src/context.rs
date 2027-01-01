@@ -36,6 +36,14 @@ pub type Result<T> = std::result::Result<T, crate::Error>;
 pub trait TableSeriesIdentity: Send + Sync {
     async fn lookup(&self, id: FileID) -> Result<Option<String>>;
 
+    /// Check a full listing before publishing derived evidence under `current`.
+    fn verify_members(
+        &self,
+        id: FileID,
+        current: &str,
+        versions: &[crate::FileVersionInfo],
+    ) -> Result<()>;
+
     /// Return exact additional records only if they extend `prior` to
     /// `current`. The local version number is a seek hint, not a proof.
     async fn verified_suffix(
@@ -214,6 +222,18 @@ impl ProviderContext {
             Some(lookup) => lookup.lookup(id).await,
             None => Ok(None),
         }
+    }
+
+    pub fn verify_table_members(
+        &self,
+        id: FileID,
+        current: &str,
+        versions: &[crate::FileVersionInfo],
+    ) -> Result<()> {
+        self.series_identity
+            .as_ref()
+            .ok_or_else(|| crate::Error::Other(format!("missing identity lookup for {id}")))?
+            .verify_members(id, current, versions)
     }
 
     pub async fn verified_table_suffix(

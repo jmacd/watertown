@@ -519,65 +519,9 @@ async fn ordinary_append_preserves_expired_commit_history_after_a_checkpoint()
 }
 
 #[tokio::test]
-async fn local_table_mapping_requires_an_adjacent_append_above_the_saved_versions()
+async fn selected_table_leaves_verify_hints_and_recover_live_positions_once()
 -> Result<(), Box<dyn std::error::Error>> {
-    use tinyfs::persistence::TableLayoutChange::{Appended, Unchanged, Unknown};
-
-    let (_dir, mut persistence, sibling) = fixture().await;
-    let id = FileID::new_in_partition(
-        sibling.part_id(),
-        EntryType::TablePhysicalSeries,
-        sibling.pond_id(),
-    );
-    commit_rows(&mut persistence, vec![row(id, 3)]).await;
-    let tx = persistence.begin_test().await?;
-    let first = tx.state()?.snapshot_identity().await?.expect("seed");
-    tx.commit_test().await?;
-
-    let mut covering = row(id, 9);
-    covering.collapsed_from = Some(1);
-    covering.collapsed_through = Some(7);
-    let mut previous = first.clone();
-    for (record, through, expected) in [
-        (row(sibling, 2), 3, Unchanged),
-        (row(id, 7), 3, Appended),
-        (row(id, 7), 7, Unknown),
-        (covering, 7, Unknown),
-    ] {
-        commit_rows(&mut persistence, vec![record]).await;
-        let tx = persistence.begin_test().await?;
-        let state = tx.state()?;
-        let current = state.snapshot_identity().await?.expect("tip");
-        assert_eq!(
-            state
-                .table_layout_change(id, &previous, &current, through)
-                .await?,
-            expected
-        );
-        assert_eq!(
-            state
-                .table_layout_change(id, &previous, &first, through)
-                .await?,
-            Unknown
-        );
-        if previous != first {
-            assert_eq!(
-                state
-                    .table_layout_change(id, &first, &current, through)
-                    .await?,
-                Unknown
-            );
-        }
-        tx.commit_test().await?;
-        previous = current;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn table_layout_distinguishes_retired_commit_from_a_read_failure()
--> Result<(), Box<dyn std::error::Error>> {
-    use tinyfs::persistence::TableLayoutChange;
+    use tinyfs::persistence::TableLeafResolver;
 
     let (_dir, mut persistence, file) = fixture().await;
     let id = FileID::new_in_partition(
@@ -585,33 +529,69 @@ async fn table_layout_distinguishes_retired_commit_from_a_read_failure()
         EntryType::TablePhysicalSeries,
         file.pond_id(),
     );
-    commit_rows(&mut persistence, vec![row(id, 1)]).await;
-    let tx = persistence.begin_test().await?;
-    let base = tx.state()?.snapshot_identity().await?.expect("seed");
-    let version = tx.persistence().table().version().expect("seed version");
-    let commit = tx
-        .persistence()
-        .store_path()
-        .join("_delta_log")
-        .join(format!("{version:020}.json"));
-    tx.commit_test().await?;
-    commit_rows(&mut persistence, vec![row(id, 2)]).await;
+    let rows = [(3, "a"), (7, "b"), (11, "a")].map(|(version, hash)| {
+        let mut entry = row(id, version);
+        entry.logical_leaf_hash = Some(hash.to_owned());
+        entry.logical_count = Some(1);
+        entry
+    });
+    commit_rows(&mut persistence, rows.to_vec()).await;
     let tx = persistence.begin_test().await?;
     let state = tx.state()?;
-    let tip = state.snapshot_identity().await?.expect("tip");
-    std::fs::remove_file(&commit)?;
+    let scans = record_scans(&state).await;
+    let cached = Arc::new(tinyfs::CachingPersistence::new(state.clone()));
+    let lookup = TableLeafResolver::new(cached.clone(), id)?;
     assert_eq!(
-        state.table_layout_change(id, &base, &tip, 1).await?,
-        TableLayoutChange::Unknown
+        lookup.resolve(1, "b", RecordName::first(7)).await?.version,
+        7
     );
-    std::fs::create_dir(&commit)?;
-    let error = state
-        .table_layout_change(id, &base, &tip, 1)
+    {
+        let mut scans = scans.lock().expect("scans");
+        assert_eq!(scans.len(), 1, "{scans:?}");
+        assert!(scans[0].filters.contains("version"), "{scans:?}");
+        scans.clear();
+    }
+    for hint in [3, 99] {
+        let lookup = TableLeafResolver::new(cached.clone(), id)?;
+        assert_eq!(
+            lookup
+                .resolve(1, "b", RecordName::first(hint))
+                .await?
+                .version,
+            7
+        );
+        assert_eq!(
+            lookup.resolve(2, "a", RecordName::first(1)).await?.version,
+            11
+        );
+        assert!(
+            lookup
+                .resolve(0, "wrong", RecordName::first(3))
+                .await
+                .is_err()
+        );
+        let mut scans = scans.lock().expect("scans");
+        assert_eq!(scans.len(), 2, "one hint and one shared listing: {scans:?}");
+        scans.clear();
+    }
+    tx.commit_test().await?;
+    assert!(lookup.resolve(1, "b", RecordName::first(7)).await.is_err());
+    let mut invalid = row(id, 14);
+    invalid.size = Some(-1);
+    commit_rows(&mut persistence, vec![invalid]).await;
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let scans = record_scans(&state).await;
+    let lookup = TableLeafResolver::new(Arc::new(state), id)?;
+    let error = lookup
+        .resolve(1, "b", RecordName::first(14))
         .await
-        .expect_err("unreadable Delta commit");
-    assert!(
-        error.to_string().contains(&commit.display().to_string()),
-        "{error}"
+        .unwrap_err();
+    assert!(error.to_string().contains("size"), "{error}");
+    assert_eq!(
+        scans.lock().expect("scans").len(),
+        1,
+        "failed read must not retry"
     );
     Ok(())
 }

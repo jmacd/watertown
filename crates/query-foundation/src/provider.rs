@@ -96,10 +96,12 @@ impl TableProvider for ChunkTableProvider {
                 .await;
         }
 
+        let mut objects = Vec::with_capacity(selected.len());
         for chunk in &selected {
-            let object = chunk.object().url();
+            let object = chunk.object_url().await?;
             let store = state.runtime_env().object_store(object.object_store())?;
             _ = store.head(object.prefix()).await?;
+            objects.push(object);
         }
 
         let format = ParquetFormat::default().with_enable_pruning(true);
@@ -107,10 +109,6 @@ impl TableProvider for ChunkTableProvider {
         if let Some(ordering) = common_ordering(&self.snapshot, &selected) {
             options = options.with_file_sort_order(vec![ordering]);
         }
-        let objects = selected
-            .iter()
-            .map(|chunk| chunk.object().url().clone())
-            .collect();
         let config = ListingTableConfig::new_with_multi_paths(objects)
             .with_listing_options(options)
             .with_schema(self.schema());

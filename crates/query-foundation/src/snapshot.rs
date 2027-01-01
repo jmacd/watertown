@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::{DataFusionError, Result};
@@ -41,23 +42,33 @@ impl EventTimeContract {
     }
 }
 
-/// Physical object referenced by an immutable chunk.
-#[derive(Clone, Debug)]
-pub struct ObjectDescriptor {
-    url: ListingTableUrl,
+/// Resolve a selected occurrence in the snapshot that supplied its metadata.
+#[async_trait]
+pub trait ObjectResolver: Send + Sync {
+    async fn resolve(&self, chunk: &ChunkDescriptor) -> Result<ListingTableUrl>;
+}
+
+/// An exact object or a snapshot-scoped resolver shared by its logical chunks.
+#[derive(Clone)]
+pub enum ObjectDescriptor {
+    Exact(Arc<ListingTableUrl>),
+    Deferred(Arc<dyn ObjectResolver>),
+}
+
+impl std::fmt::Debug for ObjectDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(url) => url.fmt(f),
+            Self::Deferred(_) => f.write_str("Deferred"),
+        }
+    }
 }
 
 impl ObjectDescriptor {
     /// Construct an object descriptor from an exact URL.
     #[must_use]
     pub fn new(url: ListingTableUrl) -> Self {
-        Self { url }
-    }
-
-    /// Exact object URL.
-    #[must_use]
-    pub fn url(&self) -> &ListingTableUrl {
-        &self.url
+        Self::Exact(Arc::new(url))
     }
 }
 
@@ -114,10 +125,26 @@ impl ChunkDescriptor {
         self.sequence
     }
 
-    /// Physical object descriptor.
-    #[must_use]
-    pub fn object(&self) -> &ObjectDescriptor {
-        &self.object
+    /// Resolve the exact object only after this occurrence survives pruning.
+    pub async fn object_url(&self) -> Result<ListingTableUrl> {
+        match &self.object {
+            ObjectDescriptor::Exact(url) => Ok(url.as_ref().clone()),
+            ObjectDescriptor::Deferred(resolver) => {
+                let url = resolver.resolve(self).await?;
+                self.validate_url(&url)?;
+                Ok(url)
+            }
+        }
+    }
+
+    fn validate_url(&self, url: &ListingTableUrl) -> Result<()> {
+        if url.is_collection() {
+            return Err(DataFusionError::Plan(format!(
+                "chunk '{}' must reference an exact object, not collection URL {url}",
+                self.chunk_id()
+            )));
+        }
+        Ok(())
     }
 
     /// Schema stored in this physical chunk.
@@ -307,12 +334,8 @@ fn validate_chunks(
             )));
         }
         previous_sequence = Some(chunk.sequence());
-        if chunk.object().url().is_collection() {
-            return Err(DataFusionError::Plan(format!(
-                "chunk '{}' must reference an exact object, not collection URL {}",
-                chunk.chunk_id(),
-                chunk.object().url()
-            )));
+        if let ObjectDescriptor::Exact(url) = &chunk.object {
+            chunk.validate_url(url)?;
         }
         if chunk.logical_count() == 0 && chunk.event_time_bounds().is_some() {
             return Err(DataFusionError::Plan(format!(
