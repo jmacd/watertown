@@ -8,6 +8,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 
 mod range_index;
+pub use range_index::LatestRows;
 pub(crate) use range_index::RangeIndex;
 
 /// Inclusive minimum and maximum event time for one immutable chunk.

@@ -124,7 +124,7 @@ pub async fn table_summary<T: Serialize + DeserializeOwned>(
     recipe: &impl Serialize,
     fold: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
-    cached_summary(context, id, name, recipe, |_, _| async move {
+    cached_summary(context, id, name, recipe, false, |_, _| async move {
         Ok((fold().await?, None))
     })
     .await
@@ -138,17 +138,25 @@ pub(crate) async fn table_leaf_summary<T: Serialize + DeserializeOwned>(
     id: FileID,
     name: &str,
     recipe: &impl Serialize,
+    rebuild: bool,
     refresh: impl AsyncFnOnce(Option<(T, String)>, Option<&str>) -> Result<T>,
 ) -> Result<T> {
-    cached_summary(context, id, name, recipe, |identity, saved| async move {
-        let previous = match saved {
-            Some((value, Prefix::Leaves { identity })) => Some((value, identity)),
-            _ => None,
-        };
-        let value = refresh(previous, identity.as_deref()).await?;
-        let prefix = identity.map(|identity| Prefix::Leaves { identity });
-        Ok((value, prefix))
-    })
+    cached_summary(
+        context,
+        id,
+        name,
+        recipe,
+        rebuild,
+        |identity, saved| async move {
+            let previous = match saved {
+                Some((value, Prefix::Leaves { identity })) => Some((value, identity)),
+                _ => None,
+            };
+            let value = refresh(previous, identity.as_deref()).await?;
+            let prefix = identity.map(|identity| Prefix::Leaves { identity });
+            Ok((value, prefix))
+        },
+    )
     .await
     .map(|(value, _)| value)
 }
@@ -185,8 +193,13 @@ where
 {
     let mut work = SummaryWork::default();
     let stats = &mut work;
-    let (result, elapsed) =
-        cached_summary(context, id, name, recipe, |identity, saved| async move {
+    let (result, elapsed) = cached_summary(
+        context,
+        id,
+        name,
+        recipe,
+        false,
+        |identity, saved| async move {
             if let (Some(identity), Some((prior, Prefix::Rows(prefix)))) =
                 (identity.as_deref(), saved)
             {
@@ -221,8 +234,9 @@ where
                     "table summary {name} for {id} requested replay of a full scan"
                 ))),
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     work.identity_elapsed = elapsed;
     Ok((result, work))
 }
@@ -243,6 +257,7 @@ async fn cached_summary<T: Serialize + DeserializeOwned, F>(
     id: FileID,
     name: &str,
     recipe: &impl Serialize,
+    rebuild: bool,
     fold: impl FnOnce(Option<String>, Option<(T, Prefix)>) -> F,
 ) -> Result<(T, Duration)>
 where
@@ -269,7 +284,9 @@ where
     };
     let input = key(&identity)?;
     let mut prior = None;
-    if let Some(mut saved) = Checkpoint::read(&path).await? {
+    if let Some(mut saved) = Checkpoint::read(&path).await?
+        && !rebuild
+    {
         if saved.input == input {
             coherence.ensure_generation(generation)?;
             return Ok((saved.decode(&path)?, elapsed));

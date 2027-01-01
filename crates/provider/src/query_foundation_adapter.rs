@@ -41,6 +41,9 @@ use tinyfs::{
 
 use crate::TinyFsPathBuilder;
 
+mod pages;
+use pages::Page;
+
 /// Exact TinyFS membership captured in one persistence generation.
 #[derive(Clone)]
 pub struct TinyFsDatasetSnapshot {
@@ -322,64 +325,18 @@ pub async fn capture_tinyfs_snapshot(
     if let Some(state) = &coherence {
         state.ensure_open().map_err(external_error)?;
     }
-    let mut source = "footers";
-    let footers = if let Some(contract) = &event_time
-        && file_id.entry_type() == EntryType::TablePhysicalSeries
-        && context.cache_dir().is_some()
-        && coherence.is_some()
-    {
-        source = "summary";
-        crate::version_cache::table_leaf_summary::<Footers>(
-            context,
-            file_id,
-            "event-time-footers",
-            &(3, contract.column()),
-            async |previous, current| {
-                if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
-                    if let Some(last) = saved.members.last()
-                        && let Some(versions) = context
-                            .verified_table_suffix(file_id, &prior, last.hint.version, identity)
-                            .await?
-                    {
-                        saved
-                            .extend(context, file_id, Some(contract), versions)
-                            .await
-                            .map_other_context(format!("extend footers for {file_id}"))?;
-                        source = "verified_suffix";
-                        return Ok(saved);
-                    }
-                    log::info!("Cannot verify the saved prefix for {file_id}; reading all footers");
-                }
-                source = "footers";
-                capture_footers(context, file_id, Some(contract), current)
-                    .await
-                    .map_other_context(format!("capture footers for {file_id}"))
-            },
-        )
-        .await
-        .map_err(external_error)?
-    } else {
-        capture_footers(context, file_id, event_time.as_ref(), None).await?
-    };
-    let chunks = footers.into_chunks(context, file_id, event_time.as_ref())?;
+    let chunks = with_index(context, file_id, event_time.as_ref(), async |index| {
+        index
+            .all_chunks(context, file_id, event_time.as_ref())
+            .await
+    })
+    .await?;
     if let (Some(state), Some(generation)) = (&coherence, generation) {
         state
             .ensure_generation(generation)
             .map_err(external_error)?;
     }
     let snapshot = DatasetSnapshot::try_new(snapshot_id, schema, chunks, event_time, overlap)?;
-    utilities::sprintr::attributes! {
-        /// Source of validated per-version evidence for this snapshot
-        evidence: str = "watertown.snapshot.evidence";
-        /// Number of live chunks in the validated snapshot
-        members: u64 = "watertown.snapshot.chunks";
-    }
-    utilities::pond_trace_event!(
-        "captured {} from {} ({} chunks)",
-        utilities::recording::file = file_id.to_string(),
-        evidence = source,
-        members = snapshot.chunks().len() as u64
-    );
     Ok(TinyFsDatasetSnapshot {
         snapshot,
         session: Arc::clone(&context.datafusion_session),
@@ -388,11 +345,120 @@ pub async fn capture_tinyfs_snapshot(
     })
 }
 
-#[derive(Serialize, Deserialize)]
+/// Read every tied latest row without materializing a full snapshot. This
+/// path preserves all occurrences; windows use inclusive native column units.
+pub async fn latest_tinyfs_by_event_time(
+    context: &ProviderContext,
+    file_id: FileID,
+    schema: SchemaRef,
+    event_time: EventTimeContract,
+    window: Option<TimeInterval>,
+) -> Result<RecordBatch> {
+    let coherence = context.persistence.coherence_state();
+    let current = coherence.as_ref().map(|state| (state, state.generation()));
+    let _query = current
+        .map(|(state, generation)| state.begin_query(generation))
+        .transpose()
+        .map_err(external_error)?;
+    let rows = with_index(context, file_id, Some(&event_time), async |index| {
+        index
+            .latest(context, file_id, schema.clone(), &event_time, window)
+            .await
+    })
+    .await?;
+    if let Some((state, generation)) = current {
+        state
+            .ensure_generation(generation)
+            .map_err(external_error)?;
+    }
+    Ok(rows)
+}
+
+async fn with_index<T>(
+    context: &ProviderContext,
+    file_id: FileID,
+    event_time: Option<&EventTimeContract>,
+    mut read: impl AsyncFnMut(Footers) -> Result<Option<T>>,
+) -> Result<T> {
+    for rebuild in [false, true] {
+        let mut source = "footers";
+        let footers = if let Some(contract) = event_time
+            && file_id.entry_type() == EntryType::TablePhysicalSeries
+            && context.cache_dir().is_some()
+            && context.persistence.coherence_state().is_some()
+        {
+            source = "summary";
+            crate::version_cache::table_leaf_summary::<Footers>(
+                context,
+                file_id,
+                "event-time-footers",
+                &(4, contract.column()),
+                rebuild,
+                async |previous, current| {
+                    if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
+                        if let Some(through) = saved.through
+                            && let Some(versions) = context
+                                .verified_table_suffix(file_id, &prior, through, identity)
+                                .await?
+                        {
+                            saved
+                                .extend(
+                                    context,
+                                    file_id,
+                                    Some(contract),
+                                    versions,
+                                    context.cache_dir(),
+                                )
+                                .await
+                                .map_other_context(format!("extend footers for {file_id}"))?;
+                            source = "verified_suffix";
+                            return Ok(saved);
+                        }
+                        log::info!(
+                            "Cannot verify the saved prefix for {file_id}; reading all footers"
+                        );
+                    }
+                    source = "footers";
+                    capture_footers(context, file_id, Some(contract), current)
+                        .await
+                        .map_other_context(format!("capture footers for {file_id}"))
+                },
+            )
+            .await
+            .map_err(external_error)?
+        } else {
+            capture_footers(context, file_id, event_time, None).await?
+        };
+        let count = footers.len();
+        if let Some(value) = read(footers).await? {
+            utilities::sprintr::attributes! {
+                /// Source of validated per-version evidence for this snapshot
+                evidence: str = "watertown.snapshot.evidence";
+                /// Number of live chunks in the validated snapshot
+                members: u64 = "watertown.snapshot.chunks";
+            }
+            utilities::pond_trace_event!(
+                "captured {} from {} ({} chunks)",
+                utilities::recording::file = file_id.to_string(),
+                evidence = source,
+                members = count as u64
+            );
+            return Ok(value);
+        }
+        log::warn!("Missing range page for {file_id}; rebuilding from live versions");
+    }
+    Err(DataFusionError::Execution(format!(
+        "range page missing after rebuilding {file_id}"
+    )))
+}
+
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Footers {
     schemas: Vec<SchemaRef>,
+    roots: Vec<Page>,
     members: Vec<Member>,
+    through: Option<u64>,
     #[serde(skip)]
     fresh: usize,
 }
@@ -407,7 +473,7 @@ struct Member {
     hint: RecordHint,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RecordHint {
     version: u64,
     occurrence: u32,
@@ -427,31 +493,34 @@ struct StoredLeaves {
     file_id: FileID,
     persistence: Arc<dyn PersistenceLayer>,
     records: TableLeafResolver,
-    hints: Vec<RecordHint>,
     event_time: Option<EventTimeContract>,
 }
 
+struct StoredLeaf {
+    series: Arc<StoredLeaves>,
+    hint: RecordHint,
+}
+
 #[async_trait]
-impl ObjectResolver for StoredLeaves {
+impl ObjectResolver for StoredLeaf {
     async fn resolve(&self, chunk: &ChunkDescriptor) -> Result<ListingTableUrl> {
         let position = chunk.sequence() as usize;
-        let hint = self.hints.get(position).ok_or_else(|| {
-            DataFusionError::Execution(format!("missing hint for {} leaf {position}", self.file_id))
-        })?;
-        let version = self
+        let hint = &self.hint;
+        let series = &self.series;
+        let version = series
             .records
             .resolve(position, chunk.chunk_id(), hint.name())
             .await
             .map_err(external_error)?;
-        let _ = logical_chunk_id(&version, self.file_id, chunk.logical_count())?;
+        let _ = logical_chunk_id(&version, series.file_id, chunk.logical_count())?;
         // Logical equality permits re-encoding, but the physical Parquet
         // policy and schema must still hold for the object we actually open.
         if hint.blob.is_none() || hint.blob != version.blake3 {
             let (schema, rows, range) = version_footer(
-                self.persistence.clone(),
-                self.file_id,
+                series.persistence.clone(),
+                series.file_id,
                 &version,
-                self.event_time.as_ref(),
+                series.event_time.as_ref(),
             )
             .await?;
             if &schema != chunk.schema()
@@ -462,12 +531,12 @@ impl ObjectResolver for StoredLeaves {
             {
                 return Err(DataFusionError::Execution(format!(
                     "Parquet metadata disagrees with {} leaf {position}",
-                    self.file_id
+                    series.file_id
                 )));
             }
         }
         ListingTableUrl::parse(TinyFsPathBuilder::url_specific_version(
-            &self.file_id,
+            &series.file_id,
             version.record_name(),
         ))
     }
@@ -480,6 +549,7 @@ impl Footers {
         file_id: FileID,
         event_time: Option<&EventTimeContract>,
         versions: Vec<FileVersionInfo>,
+        cache: Option<&std::path::Path>,
     ) -> Result<()> {
         let mut indices: HashMap<_, _> = self
             .schemas
@@ -488,7 +558,6 @@ impl Footers {
             .enumerate()
             .map(|(index, schema)| (schema, index))
             .collect();
-        self.members.reserve(versions.len());
         for version in versions {
             let (schema, rows, range) = version_footer(
                 Arc::clone(&context.persistence),
@@ -514,62 +583,68 @@ impl Footers {
                 range: range.map(|r| (r.min(), r.max())),
             });
             self.fresh += 1;
+            self.through = Some(version.version);
+            if let Some(dir) = cache {
+                self.seal_page(dir).await?;
+            }
         }
         Ok(())
     }
 
-    fn into_chunks(
-        self,
+    fn resolver(
+        &self,
         context: &ProviderContext,
         file_id: FileID,
         event_time: Option<&EventTimeContract>,
-    ) -> Result<Vec<ChunkDescriptor>> {
-        let saved = self.members.len() - self.fresh;
-        let resolver = if saved > 0 {
-            Some(ObjectDescriptor::Deferred(Arc::new(StoredLeaves {
+    ) -> Result<Option<Arc<StoredLeaves>>> {
+        if self.len() > self.fresh {
+            Ok(Some(Arc::new(StoredLeaves {
                 file_id,
                 persistence: context.persistence.clone(),
                 records: TableLeafResolver::new(context.persistence.clone(), file_id)
                     .map_err(external_error)?,
-                hints: self.members[..saved]
-                    .iter()
-                    .map(|m| m.hint.clone())
-                    .collect(),
                 event_time: event_time.cloned(),
             })))
         } else {
-            None
+            Ok(None)
+        }
+    }
+}
+
+impl Member {
+    fn chunk(
+        self,
+        file_id: FileID,
+        schemas: &[SchemaRef],
+        position: usize,
+        resolver: Option<&Arc<StoredLeaves>>,
+    ) -> Result<ChunkDescriptor> {
+        let schema = schemas.get(self.schema).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Missing footer schema {} for {file_id} leaf {position}",
+                self.schema
+            ))
+        })?;
+        let object = if let Some(series) = resolver {
+            ObjectDescriptor::Deferred(Arc::new(StoredLeaf {
+                series: series.clone(),
+                hint: self.hint,
+            }))
+        } else {
+            ObjectDescriptor::new(ListingTableUrl::parse(
+                TinyFsPathBuilder::url_specific_version(&file_id, self.hint.name()),
+            )?)
         };
-        self.members
-            .into_iter()
-            .enumerate()
-            .map(|(position, member)| {
-                let schema = self.schemas.get(member.schema).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Missing footer schema {} for {file_id} leaf {position}",
-                        member.schema
-                    ))
-                })?;
-                let object = if position < saved {
-                    resolver.as_ref().expect("saved mapping").clone()
-                } else {
-                    ObjectDescriptor::new(ListingTableUrl::parse(
-                        TinyFsPathBuilder::url_specific_version(&file_id, member.hint.name()),
-                    )?)
-                };
-                Ok(ChunkDescriptor::new(
-                    member.chunk_id,
-                    position as u64,
-                    object,
-                    Arc::clone(schema),
-                    member.rows,
-                    member
-                        .range
-                        .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
-                        .transpose()?,
-                ))
-            })
-            .collect()
+        Ok(ChunkDescriptor::new(
+            self.chunk_id,
+            position as u64,
+            object,
+            Arc::clone(schema),
+            self.rows,
+            self.range
+                .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
+                .transpose()?,
+        ))
     }
 }
 
@@ -589,13 +664,15 @@ async fn capture_footers(
             .verify_table_members(file_id, identity, &versions)
             .map_err(external_error)?;
     }
-    let mut footers = Footers {
-        schemas: Vec::new(),
-        members: Vec::new(),
-        fresh: 0,
-    };
+    let mut footers = Footers::default();
     footers
-        .extend(context, file_id, event_time, versions)
+        .extend(
+            context,
+            file_id,
+            event_time,
+            versions,
+            identity.and(context.cache_dir()),
+        )
         .await?;
     Ok(footers)
 }

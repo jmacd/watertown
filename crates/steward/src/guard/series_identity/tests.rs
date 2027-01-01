@@ -4,7 +4,7 @@
 
 use crate::{PondUserMetadata, Ship, StewardTransactionGuard};
 use arrow_array::{RecordBatch, record_batch};
-use provider::query_foundation_adapter::capture_tinyfs_snapshot;
+use provider::query_foundation_adapter::{capture_tinyfs_snapshot, latest_tinyfs_by_event_time};
 use query_foundation::metrics::{ObjectStoreMetrics, ObjectStoreMetricsSnapshot};
 use query_foundation::overlap::OverlapPolicy;
 use query_foundation::snapshot::EventTimeContract;
@@ -650,6 +650,20 @@ async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
                 expected_files,
                 "{label}: {work:?}"
             );
+            metrics.reset();
+            let direct = latest_tinyfs_by_event_time(
+                &context,
+                id,
+                batch(1, 100).schema(),
+                EventTimeContract::new("timestamp"),
+                Some(window),
+            )
+            .await?;
+            assert_eq!(direct, actual);
+            assert_eq!(
+                files_read(&metrics.snapshot(), id.node_id()),
+                expected_files
+            );
             answers.push((label, through, actual));
         }
         _ = tx.commit().await?;
@@ -685,6 +699,103 @@ async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
         });
         assert_eq!(actual, full.slice(start, tied), "{label} through {through}");
     }
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_skips_a_damaged_old_page_until_the_window_needs_it() -> anyhow::Result<()> {
+    use query_foundation::statistics::TimeInterval;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let cache = temp.path().join("cache");
+    let mut ship = Ship::create_pond(&path, "range-pages").await?;
+    let meta = PondUserMetadata::new(vec!["range-pages".into()]);
+    let name = "/pressure.series";
+    let batch = |seq| {
+        Decision {
+            producer_seq: seq,
+            timestamp: match seq {
+                65 => 64,
+                129 => 128,
+                _ => seq,
+            },
+            active: false,
+        }
+        .batch()
+    };
+    let tx = ship.begin_write(&meta).await?;
+    let root = tx.root().await?;
+    _ = root.write_series_from_batch(name, &batch(1), None).await?;
+    let id = root.get_node_path(name).await?.id();
+    for seq in 2..=64 {
+        _ = tx
+            .state()?
+            .store_file_series_from_parquet(id, &generate_parquet_from_batch(batch(seq))?, None)
+            .await?;
+    }
+    _ = tx.commit().await?;
+    let latest = async |context: &tinyfs::ProviderContext, window| {
+        latest_tinyfs_by_event_time(
+            context,
+            id,
+            batch(1).schema(),
+            EventTimeContract::new("timestamp"),
+            window,
+        )
+        .await
+    };
+    let tx = ship.begin_read(&meta).await?;
+    let context = tx.provider_context()?.with_cache_dir(cache.clone());
+    assert_eq!(latest(&context, None).await?, batch(64));
+    _ = tx.commit().await?;
+    let mut pages = std::fs::read_dir(cache.join("event-time"))?;
+    let old = pages.next().expect("completed page")?.path();
+    assert!(pages.next().is_none());
+    std::fs::write(&old, b"damaged")?;
+
+    for group in [65..=128, 129..=129] {
+        let tx = ship.begin_write(&meta).await?;
+        let state = tx.state()?;
+        for seq in group {
+            _ = state
+                .store_file_series_from_parquet(id, &generate_parquet_from_batch(batch(seq))?, None)
+                .await?;
+        }
+        _ = tx.commit().await?;
+    }
+    drop(ship);
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let metrics = ship.meter_data_reads().await?;
+    let tx = ship.begin_read(&meta).await?;
+    let context = tx.provider_context()?.with_cache_dir(cache);
+    let tied = |a, b| arrow::compute::concat_batches(&batch(1).schema(), [&batch(a), &batch(b)]);
+    for _ in 0..2 {
+        metrics.reset();
+        assert_eq!(latest(&context, None).await?, tied(128, 129)?);
+        assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 2);
+    }
+    let window = Some(TimeInterval::try_new(64, 64)?);
+    let error = latest(&context, window)
+        .await
+        .expect_err("corrupt selected page");
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    std::fs::remove_file(&old)?;
+    assert_eq!(latest(&context, window).await?, tied(64, 65)?);
+    assert!(old.is_file(), "missing page must be rebuilt");
+    let full = capture_tinyfs_snapshot(
+        &context,
+        id,
+        "recovered",
+        batch(1).schema(),
+        Some(EventTimeContract::new("timestamp")),
+        OverlapPolicy::PreserveAll,
+    )
+    .await?;
+    assert_eq!(full.snapshot().chunks().len(), 129);
+    assert_eq!(full.latest_by_event_time(window).await?, tied(64, 65)?);
     _ = tx.commit().await?;
     Ok(())
 }

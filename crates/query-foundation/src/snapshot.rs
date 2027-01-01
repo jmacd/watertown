@@ -270,7 +270,7 @@ impl DatasetSnapshot {
         }
         self.ranges
             .get_or_init(|| RangeIndex::new(self.chunks()))
-            .latest_rows(self, session, contract.column(), window)
+            .latest_rows(self, session, contract, window)
             .await
     }
 
@@ -292,7 +292,10 @@ impl DatasetSnapshot {
     }
 }
 
-fn validate_event_time(schema: &SchemaRef, event_time: Option<&EventTimeContract>) -> Result<()> {
+pub(crate) fn validate_event_time(
+    schema: &SchemaRef,
+    event_time: Option<&EventTimeContract>,
+) -> Result<()> {
     let Some(event_time) = event_time else {
         return Ok(());
     };
@@ -349,28 +352,42 @@ fn validate_chunks(
                 chunk.chunk_id()
             )));
         }
-        validate_chunk_schema(schema, chunk, event_time)?;
+        validate_chunk_schema(schema, chunk.schema(), chunk.chunk_id(), event_time)?;
+        for sort in chunk.ordering() {
+            let Some(column) = sort.expr.try_as_col() else {
+                return Err(DataFusionError::Plan(format!(
+                    "chunk '{}' ordering must use direct column expressions",
+                    chunk.chunk_id()
+                )));
+            };
+            if chunk.schema().field_with_name(&column.name).is_err() {
+                return Err(DataFusionError::Plan(format!(
+                    "chunk '{}' ordering references missing column '{}'",
+                    chunk.chunk_id(),
+                    column.name
+                )));
+            }
+        }
     }
     Ok(())
 }
 
-fn validate_chunk_schema(
+pub(crate) fn validate_chunk_schema(
     schema: &SchemaRef,
-    chunk: &ChunkDescriptor,
+    fields: &SchemaRef,
+    id: &str,
     event_time: Option<&EventTimeContract>,
 ) -> Result<()> {
-    for field in chunk.schema().fields() {
+    for field in fields.fields() {
         let snapshot_field = schema.field_with_name(field.name()).map_err(|_| {
             DataFusionError::Plan(format!(
-                "chunk '{}' contains undeclared column '{}'",
-                chunk.chunk_id(),
+                "chunk '{id}' contains undeclared column '{}'",
                 field.name()
             ))
         })?;
         if snapshot_field.data_type() != field.data_type() {
             return Err(DataFusionError::Plan(format!(
-                "chunk '{}' column '{}' has type {}, expected {}",
-                chunk.chunk_id(),
+                "chunk '{id}' column '{}' has type {}, expected {}",
                 field.name(),
                 field.data_type(),
                 snapshot_field.data_type()
@@ -378,44 +395,26 @@ fn validate_chunk_schema(
         }
         if field.is_nullable() && !snapshot_field.is_nullable() {
             return Err(DataFusionError::Plan(format!(
-                "chunk '{}' column '{}' is nullable but the snapshot field is required",
-                chunk.chunk_id(),
+                "chunk '{id}' column '{}' is nullable but the snapshot field is required",
                 field.name()
             )));
         }
     }
     for field in schema.fields() {
-        if chunk.schema().field_with_name(field.name()).is_err() && !field.is_nullable() {
+        if fields.field_with_name(field.name()).is_err() && !field.is_nullable() {
             return Err(DataFusionError::Plan(format!(
-                "chunk '{}' is missing required column '{}'",
-                chunk.chunk_id(),
+                "chunk '{id}' is missing required column '{}'",
                 field.name()
             )));
         }
     }
     if let Some(event_time) = event_time
-        && chunk.schema().field_with_name(event_time.column()).is_err()
+        && fields.field_with_name(event_time.column()).is_err()
     {
         return Err(DataFusionError::Plan(format!(
-            "chunk '{}' is missing event-time column '{}'",
-            chunk.chunk_id(),
+            "chunk '{id}' is missing event-time column '{}'",
             event_time.column()
         )));
-    }
-    for sort in chunk.ordering() {
-        let Some(column) = sort.expr.try_as_col() else {
-            return Err(DataFusionError::Plan(format!(
-                "chunk '{}' ordering must use direct column expressions",
-                chunk.chunk_id()
-            )));
-        };
-        if chunk.schema().field_with_name(&column.name).is_err() {
-            return Err(DataFusionError::Plan(format!(
-                "chunk '{}' ordering references missing column '{}'",
-                chunk.chunk_id(),
-                column.name
-            )));
-        }
     }
     Ok(())
 }

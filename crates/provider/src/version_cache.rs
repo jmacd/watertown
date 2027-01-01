@@ -634,6 +634,10 @@ pub(crate) async fn write_cache_json(path: &Path, value: &impl Serialize) -> Res
     let bytes = serde_json::to_vec(value).map_err(|error| {
         crate::error::Error::Arrow(format!("Serialize cache '{}': {error}", path.display()))
     })?;
+    write_cache_bytes(path, &bytes).await
+}
+
+pub(crate) async fn write_cache_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }

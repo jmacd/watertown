@@ -6,10 +6,12 @@
 
 use super::{Bound, QueryBounds, TimeInterval};
 use crate::plans::join::exact_event_time_filter;
-use crate::snapshot::{ChunkDescriptor, DatasetSnapshot};
+use crate::snapshot::{
+    ChunkDescriptor, DatasetSnapshot, EventTimeContract, validate_chunk_schema, validate_event_time,
+};
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::compute::{cast, concat_batches, filter_record_batch, kernels::cmp::eq, max};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
@@ -79,9 +81,7 @@ impl RangeIndex {
         let mut search = Search {
             nodes: &self.nodes,
             chunks,
-            bounds,
-            candidates: BinaryHeap::new(),
-            summaries_examined: 0,
+            queue: RangeQueue::new(bounds),
         };
         for &root in self.roots.iter().flatten() {
             search.consider(root);
@@ -93,45 +93,39 @@ impl RangeIndex {
         &self,
         snapshot: &DatasetSnapshot,
         session: &SessionContext,
-        column: &str,
+        contract: &EventTimeContract,
         window: Option<TimeInterval>,
     ) -> Result<RecordBatch> {
-        let inclusive = |value| {
-            Some(Bound {
-                value,
-                inclusive: true,
-            })
-        };
-        let bounds = window.map_or_else(QueryBounds::default, |range| QueryBounds {
-            lower: inclusive(range.min()),
-            upper: inclusive(range.max()),
-        });
+        let bounds = QueryBounds::inclusive(window);
         let (_, winners) = self
             .search(snapshot.chunks(), bounds)
-            .latest(async |chunk| read_latest(snapshot, session, column, window, chunk).await)
+            .latest(async |chunk| {
+                read_latest(snapshot.schema(), session, contract, window, chunk).await
+            })
             .await?;
         Ok(concat_batches(snapshot.schema(), winners.iter().flatten())?)
     }
 }
 
 async fn read_latest(
-    snapshot: &DatasetSnapshot,
+    schema: &SchemaRef,
     session: &SessionContext,
-    column: &str,
+    contract: &EventTimeContract,
     window: Option<TimeInterval>,
     chunk: &ChunkDescriptor,
 ) -> Result<Option<(i64, Vec<RecordBatch>)>> {
+    let column = contract.column();
     // Keep the logical schema even if the winning chunk predates some columns.
     let single = DatasetSnapshot::try_new(
         chunk.chunk_id(),
-        Arc::clone(snapshot.schema()),
+        Arc::clone(schema),
         vec![chunk.clone()],
-        snapshot.event_time().cloned(),
-        snapshot.overlap().clone(),
+        Some(contract.clone()),
+        crate::overlap::OverlapPolicy::PreserveAll,
     )?;
     let mut frame = session.read_table(single.table_provider()?)?;
     if let Some(range) = window {
-        let field = snapshot.schema().field_with_name(column)?;
+        let field = schema.field_with_name(column)?;
         frame = exact_event_time_filter(frame, column, range, field.data_type())?;
     }
     let mut stream = frame.execute_stream().await?;
@@ -160,29 +154,184 @@ async fn read_latest(
     Ok(best.map(|time| (time, rows)))
 }
 
-struct Search<'a> {
-    nodes: &'a [Node],
-    chunks: &'a [ChunkDescriptor],
+impl QueryBounds {
+    fn inclusive(window: Option<TimeInterval>) -> Self {
+        let inclusive = |value| {
+            Some(Bound {
+                value,
+                inclusive: true,
+            })
+        };
+        window.map_or_else(Self::default, |range| Self {
+            lower: inclusive(range.min()),
+            upper: inclusive(range.max()),
+        })
+    }
+}
+
+/// Best-first traversal shared by resident and paged range trees.
+struct RangeQueue {
     bounds: QueryBounds,
     candidates: BinaryHeap<(i64, usize)>,
     summaries_examined: usize,
 }
 
-impl<'a> Search<'a> {
-    fn consider(&mut self, index: usize) {
-        self.summaries_examined += 1;
-        let range = self.nodes[index].range;
-        if range.is_none_or(|r| self.bounds.retains(r)) {
-            self.candidates
-                .push((range.map_or(i64::MAX, TimeInterval::max), index));
+impl RangeQueue {
+    fn new(bounds: QueryBounds) -> Self {
+        Self {
+            bounds,
+            candidates: BinaryHeap::new(),
+            summaries_examined: 0,
         }
     }
 
+    fn consider(&mut self, index: usize, range: Option<TimeInterval>) -> bool {
+        self.summaries_examined += 1;
+        if range.is_some_and(|r| !self.bounds.retains(r)) {
+            return false;
+        }
+        self.candidates
+            .push((range.map_or(i64::MAX, TimeInterval::max), index));
+        true
+    }
+
+    /// Only a matching row may establish a cutoff. Keep every possible tie.
+    fn next_candidate(&mut self, best: Option<i64>) -> Option<usize> {
+        let (upper, index) = self.candidates.pop()?;
+        best.is_none_or(|time| upper >= time).then_some(index)
+    }
+}
+
+struct Winners<T> {
+    best: Option<i64>,
+    versions: Vec<(u64, T)>,
+}
+
+impl<T> Winners<T> {
+    fn new() -> Self {
+        Self {
+            best: None,
+            versions: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        bounds: QueryBounds,
+        chunk: &ChunkDescriptor,
+        time: i64,
+        value: T,
+    ) -> Result<()> {
+        let sequence = chunk.sequence();
+        if chunk
+            .event_time_bounds()
+            .is_some_and(|r| time < r.min() || time > r.max())
+            || !bounds.retains(TimeInterval::try_new(time, time)?)
+        {
+            return Err(DataFusionError::Execution(format!(
+                "version {sequence} returned time {time} outside its candidate range"
+            )));
+        }
+        if self.best.is_none_or(|prior| time > prior) {
+            self.versions.clear();
+            self.best = Some(time);
+        }
+        if self.best == Some(time) {
+            self.versions.push((sequence, value));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> (Option<i64>, Vec<T>) {
+        self.versions
+            .sort_unstable_by_key(|(sequence, _)| *sequence);
+        (
+            self.best,
+            self.versions.into_iter().map(|(_, value)| value).collect(),
+        )
+    }
+}
+
+/// Drive a preserve-all query over a paged index. The caller supplies ranges
+/// and expands candidates; only reading a row can advance the cutoff.
+pub struct LatestRows<'a, T> {
+    schema: SchemaRef,
+    contract: EventTimeContract,
+    session: &'a SessionContext,
+    window: Option<TimeInterval>,
+    queue: RangeQueue,
+    entries: Vec<Option<T>>,
+    winners: Winners<Vec<RecordBatch>>,
+}
+
+impl<'a, T> LatestRows<'a, T> {
+    pub fn new(
+        session: &'a SessionContext,
+        schema: SchemaRef,
+        contract: EventTimeContract,
+        member_schemas: &[SchemaRef],
+        window: Option<TimeInterval>,
+    ) -> Result<Self> {
+        validate_event_time(&schema, Some(&contract))?;
+        for (index, fields) in member_schemas.iter().enumerate() {
+            validate_chunk_schema(&schema, fields, &format!("schema {index}"), Some(&contract))?;
+        }
+        Ok(Self {
+            schema,
+            contract,
+            session,
+            window,
+            queue: RangeQueue::new(QueryBounds::inclusive(window)),
+            entries: Vec::new(),
+            winners: Winners::new(),
+        })
+    }
+
+    pub fn consider(&mut self, entry: T, range: Option<TimeInterval>) {
+        if self.queue.consider(self.entries.len(), range) {
+            self.entries.push(Some(entry));
+        }
+    }
+
+    pub fn next_candidate(&mut self) -> Option<T> {
+        let index = self.queue.next_candidate(self.winners.best)?;
+        Some(self.entries[index].take().expect("queued once"))
+    }
+
+    pub async fn read(&mut self, chunk: &ChunkDescriptor) -> Result<()> {
+        if let Some((time, rows)) = read_latest(
+            &self.schema,
+            self.session,
+            &self.contract,
+            self.window,
+            chunk,
+        )
+        .await?
+        {
+            self.winners.record(self.queue.bounds, chunk, time, rows)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<RecordBatch> {
+        let (_, winners) = self.winners.finish();
+        Ok(concat_batches(&self.schema, winners.iter().flatten())?)
+    }
+}
+
+struct Search<'a> {
+    nodes: &'a [Node],
+    chunks: &'a [ChunkDescriptor],
+    queue: RangeQueue,
+}
+
+impl<'a> Search<'a> {
+    fn consider(&mut self, index: usize) {
+        _ = self.queue.consider(index, self.nodes[index].range);
+    }
+
     fn next_candidate(&mut self, best: Option<i64>) -> Option<&'a ChunkDescriptor> {
-        while let Some((upper, index)) = self.candidates.pop() {
-            if best.is_some_and(|time| upper < time) {
-                return None;
-            }
+        while let Some(index) = self.queue.next_candidate(best) {
             let node = &self.nodes[index];
             match node.entry {
                 Entry::Version(position) => return Some(&self.chunks[position]),
@@ -201,32 +350,14 @@ impl<'a> Search<'a> {
         &mut self,
         mut read: impl AsyncFnMut(&'a ChunkDescriptor) -> Result<Option<(i64, T)>>,
     ) -> Result<(Option<i64>, Vec<T>)> {
-        let mut best = None;
-        let mut versions = Vec::new();
-        while let Some(chunk) = self.next_candidate(best) {
+        let mut winners = Winners::new();
+        while let Some(chunk) = self.next_candidate(winners.best) {
             let Some((time, value)) = read(chunk).await? else {
                 continue;
             };
-            let sequence = chunk.sequence();
-            if chunk
-                .event_time_bounds()
-                .is_some_and(|r| time < r.min() || time > r.max())
-                || !self.bounds.retains(TimeInterval::try_new(time, time)?)
-            {
-                return Err(DataFusionError::Execution(format!(
-                    "version {sequence} returned time {time} outside its candidate range"
-                )));
-            }
-            if best.is_none_or(|prior| time > prior) {
-                versions.clear();
-                best = Some(time);
-            }
-            if best == Some(time) {
-                versions.push((sequence, value));
-            }
+            winners.record(self.queue.bounds, chunk, time, value)?;
         }
-        versions.sort_unstable_by_key(|(sequence, _)| *sequence);
-        Ok((best, versions.into_iter().map(|(_, value)| value).collect()))
+        Ok(winners.finish())
     }
 
     // Candidates arrive by descending upper endpoint. A gap below the
@@ -563,7 +694,7 @@ mod tests {
                 (Some(0), vec![count as u64 - 1], 1)
             );
             let budget = 3 * (count.ilog2() as usize + 1);
-            assert!(search.summaries_examined <= budget);
+            assert!(search.queue.summaries_examined <= budget);
             let bounds =
                 event_time_bounds(&[col("ts").gt_eq(lit(-1_i64))], "ts").expect("lower bound");
             let mut tail = index.search(snapshot.chunks(), bounds);
@@ -571,7 +702,7 @@ mod tests {
                 tail.merge_groups(),
                 [vec![count as u64 - 2], vec![count as u64 - 1]]
             );
-            assert!(tail.summaries_examined <= budget);
+            assert!(tail.queue.summaries_examined <= budget);
         }
         Ok(())
     }
