@@ -502,7 +502,8 @@ impl Footers {
     fn into_chunks(self, file_id: FileID) -> Result<Vec<ChunkDescriptor>> {
         self.members
             .into_iter()
-            .map(|member| {
+            .enumerate()
+            .map(|(position, member)| {
                 let schema = self.schemas.get(member.schema).ok_or_else(|| {
                     DataFusionError::Execution(format!(
                         "Missing footer schema {} for {file_id} version {}",
@@ -518,7 +519,7 @@ impl Footers {
                 ))?;
                 Ok(ChunkDescriptor::new(
                     member.chunk_id,
-                    member.version,
+                    position as u64,
                     ObjectDescriptor::new(url),
                     Arc::clone(schema),
                     member.rows,

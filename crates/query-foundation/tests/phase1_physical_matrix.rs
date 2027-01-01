@@ -183,12 +183,12 @@ fn invalid_snapshot_metadata_fails_before_planning() -> Result<()> {
     let error = DatasetSnapshot::try_new(
         "snapshot-invalid",
         base_schema(),
-        vec![chunk("duplicate", 0)?, chunk("duplicate", 1)?],
+        vec![chunk("first", 0)?, chunk("second", 0)?],
         None,
         OverlapPolicy::PreserveAll,
     )
-    .expect_err("duplicate chunk identity must fail");
-    assert!(error.to_string().contains("duplicate chunk identity"));
+    .expect_err("duplicate publication position must fail");
+    assert!(error.to_string().contains("not strictly greater"));
 
     let error = DatasetSnapshot::try_new(
         "snapshot-invalid",

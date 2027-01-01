@@ -532,6 +532,56 @@ async fn six_series_share_one_manifest_walk_as_one_history_grows() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn identical_appends_contribute_twice_to_the_latest_observation() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut ship = Ship::create_pond(temp.path().join("pond"), "repeated").await?;
+    let meta = PondUserMetadata::new(vec!["repeated".into()]);
+    let name = "/pressure.series";
+    let batch = Decision {
+        producer_seq: 1,
+        timestamp: 2000,
+        active: true,
+    }
+    .batch();
+    for _ in 0..2 {
+        let tx = ship.begin_write(&meta).await?;
+        _ = tx
+            .root()
+            .await?
+            .write_series_from_batch(name, &batch, None)
+            .await?;
+        _ = tx.commit().await?;
+    }
+    let tx = ship.begin_read(&meta).await?;
+    let context = tx.provider_context()?;
+    let id = tx.root().await?.get_node_path(name).await?.id();
+    let snapshot = capture_tinyfs_snapshot(
+        &context,
+        id,
+        "repeated",
+        batch.schema(),
+        Some(EventTimeContract::new("timestamp")),
+        OverlapPolicy::PreserveAll,
+    )
+    .await?;
+    let [first, second] = snapshot.snapshot().chunks() else {
+        anyhow::bail!("expected both appends");
+    };
+    assert_eq!(first.chunk_id(), second.chunk_id());
+    assert!(first.sequence() < second.sequence());
+    let expected = arrow::compute::concat_batches(&batch.schema(), [&batch, &batch])?;
+    assert_eq!(snapshot.latest_by_event_time(None).await?, expected);
+    let rows = context
+        .datafusion_session
+        .read_table(snapshot.table_provider()?)?
+        .count()
+        .await?;
+    assert_eq!(rows, 2);
+    _ = tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
 -> anyhow::Result<()> {
     use datafusion::prelude::col;

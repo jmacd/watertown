@@ -4,7 +4,6 @@
 
 //! Immutable query snapshot membership.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{DataType, SchemaRef};
@@ -103,13 +102,13 @@ impl ChunkDescriptor {
         self
     }
 
-    /// Stable logical chunk identity.
+    /// Logical content identity. Identical appends share this ID.
     #[must_use]
     pub fn chunk_id(&self) -> &str {
         &self.chunk_id
     }
 
-    /// Deterministic publication sequence.
+    /// Unique occurrence in this snapshot's publication order.
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -294,19 +293,12 @@ fn validate_chunks(
     chunks: &[ChunkDescriptor],
     event_time: Option<&EventTimeContract>,
 ) -> Result<()> {
-    let mut chunk_ids = BTreeSet::new();
     let mut previous_sequence = None;
     for chunk in chunks {
         if chunk.chunk_id().is_empty() {
             return Err(DataFusionError::Plan(
                 "chunk identity must not be empty".to_owned(),
             ));
-        }
-        if !chunk_ids.insert(chunk.chunk_id()) {
-            return Err(DataFusionError::Plan(format!(
-                "duplicate chunk identity '{}'",
-                chunk.chunk_id()
-            )));
         }
         if previous_sequence.is_some_and(|sequence| chunk.sequence() <= sequence) {
             return Err(DataFusionError::Plan(format!(
