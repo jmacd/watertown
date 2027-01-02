@@ -10,7 +10,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use query_foundation::snapshot::{ChunkDescriptor, EventTimeContract};
-use query_foundation::statistics::{LatestRows, RangeNode, TimeInterval};
+use query_foundation::statistics::{LatestRows, QueryBounds, RangeNode, TimeInterval};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tinyfs::{FileID, ProviderContext};
@@ -113,32 +113,41 @@ impl Footers {
         Ok(())
     }
 
-    pub(super) async fn all_chunks(
+    pub(super) async fn chunks(
         self,
         context: &ProviderContext,
         id: FileID,
         contract: Option<&EventTimeContract>,
+        bounds: QueryBounds,
     ) -> Result<Option<Vec<ChunkDescriptor>>> {
         let resolver = self.resolver(context, id, contract)?;
         let saved = self.len() - self.fresh;
-        let mut chunks = Vec::with_capacity(self.len());
+        let tail = self.completed();
+        let mut chunks = Vec::new();
         let mut stack: Vec<_> = self.tree.into_roots().into_iter().rev().collect();
-        let mut append = |members: Vec<Member>| -> Result<()> {
-            for member in members {
-                let position = chunks.len();
+        let mut append = |start: usize, members: Vec<Member>| -> Result<()> {
+            for (offset, member) in members.into_iter().enumerate() {
+                if !bounds.may_match(member.leaf.range) {
+                    continue;
+                }
+                // A pruned page still occupies its positions in the manifest.
+                let position = start + offset;
                 let lookup = resolver.as_ref().filter(|_| position < saved);
                 chunks.push(member.chunk(id, &self.schemas, position, lookup)?);
             }
             Ok(())
         };
         while let Some(page) = stack.pop() {
+            if !bounds.may_match(page.range) {
+                continue;
+            }
             match page.address.read(context).await? {
                 None => return Ok(None),
                 Some(Contents::Children(children)) => stack.extend(children.into_iter().rev()),
-                Some(Contents::Leaves(members)) => append(members)?,
+                Some(Contents::Leaves(members)) => append(page.address.start, members)?,
             }
         }
-        append(self.members)?;
+        append(tail, self.members)?;
         Ok(Some(chunks))
     }
 

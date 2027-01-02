@@ -704,6 +704,70 @@ async fn latest_event_time_after_reopen_counts_capture_separately_from_queries()
 }
 
 #[tokio::test]
+async fn sql_time_windows_keep_ties_filters_and_projection() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("pond");
+    let mut ship = Ship::create_pond(&path, "sql-windows").await?;
+    let meta = PondUserMetadata::new(vec!["sql-windows".into()]);
+    let name = "/pressure.series";
+    for (seq, timestamp) in [(1, 100), (2, 2000), (3, 2000), (4, 500)] {
+        let tx = ship.begin_write(&meta).await?;
+        let batch = Decision {
+            producer_seq: seq,
+            timestamp,
+            active: seq == 3,
+        }
+        .batch();
+        _ = tx
+            .root()
+            .await?
+            .write_series_from_batch(name, &batch, None)
+            .await?;
+        _ = tx.commit().await?;
+    }
+    drop(ship);
+
+    for cold in [true, false] {
+        let mut ship = Ship::open_pond(&path).await?;
+        let metrics = ship.meter_data_reads().await?;
+        let tx = ship.begin_read(&meta).await?;
+        let id = tx.root().await?.get_node_path(name).await?.id();
+        let context = tx.provider_context()?;
+        let table = provider::create_listing_table_provider(id, &context).await?;
+        let session = &context.datafusion_session;
+        let binding = provider::TemporaryTable::register(session, "pressure", table)?;
+        let query = async {
+            for (predicate, expected, files) in [
+                ("timestamp = 2000", vec![2, 3], if cold {4} else {2}),
+                ("timestamp >= 500 AND timestamp < 2000", vec![4], 1),
+                ("timestamp BETWEEN 101 AND 499", vec![], 0),
+                ("2000 <= timestamp AND active", vec![3], 2),
+            ] {
+                metrics.reset();
+                let sql = format!("SELECT producer_seq FROM pressure WHERE {predicate} ORDER BY producer_seq");
+                let batches = session.sql(&sql).await?.collect().await?;
+                let actual = batches.iter().flat_map(|batch| {
+                    batch.column(0).as_any().downcast_ref::<arrow_array::Int64Array>()
+                        .expect("producer sequence").values().iter().copied()
+                }).collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{predicate}");
+                let work = metrics.snapshot();
+                assert_eq!(files_read(&work, id.node_id()), files, "{predicate}: {work:?}");
+            }
+            let batches = session.sql(
+                "SELECT producer_seq FROM pressure WHERE timestamp = 100 OR active ORDER BY producer_seq"
+            ).await?.collect().await?;
+            let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+            assert_eq!(batch.column(0).as_ref(), &arrow_array::Int64Array::from(vec![1, 3]));
+            Ok::<_, datafusion::error::DataFusionError>(())
+        }.await;
+        binding.finish_with(query, datafusion::error::DataFusionError::Execution)?;
+        _ = tx.commit().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn latest_skips_a_damaged_old_page_until_the_window_needs_it() -> anyhow::Result<()> {
     use query_foundation::statistics::TimeInterval;
 
@@ -777,6 +841,22 @@ async fn latest_skips_a_damaged_old_page_until_the_window_needs_it() -> anyhow::
         assert_eq!(latest(&context, None).await?, tied(128, 129)?);
         assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 2);
     }
+    let table = provider::create_listing_table_provider(id, &context).await?;
+    let filtered = |time| -> datafusion::error::Result<_> {
+        use datafusion::prelude::{col, lit};
+        context
+            .datafusion_session
+            .read_table(table.clone())?
+            .filter(col("timestamp").eq(lit(time)))
+    };
+    metrics.reset();
+    assert_eq!(filtered(128_i64)?.count().await?, 2);
+    assert_eq!(files_read(&metrics.snapshot(), id.node_id()), 2);
+    let error = filtered(64_i64)?
+        .collect()
+        .await
+        .expect_err("SQL needs the damaged page");
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
     let window = Some(TimeInterval::try_new(64, 64)?);
     let error = latest(&context, window)
         .await

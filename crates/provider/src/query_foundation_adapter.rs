@@ -31,7 +31,7 @@ use query_foundation::snapshot::{
     ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor, ObjectResolver,
     QueryLeaf,
 };
-use query_foundation::statistics::{RangeTree, TimeInterval};
+use query_foundation::statistics::{QueryBounds, RangeTree, TimeInterval};
 use serde::{Deserialize, Serialize};
 use tinyfs::arrow::parquet::StreamingSeriesWriter;
 use tinyfs::persistence::TableLeafResolver;
@@ -44,7 +44,9 @@ use crate::TinyFsPathBuilder;
 use crate::cache_identity::Recipe;
 
 mod pages;
+mod sql;
 use pages::Page;
+pub(crate) use sql::WindowTable;
 
 /// Exact TinyFS membership captured in one persistence generation.
 #[derive(Clone)]
@@ -327,10 +329,13 @@ pub async fn capture_tinyfs_snapshot(
     if let Some(state) = &coherence {
         state.ensure_open().map_err(external_error)?;
     }
-    let chunks = with_index(context, file_id, event_time.as_ref(), async |index| {
-        index
-            .all_chunks(context, file_id, event_time.as_ref())
-            .await
+    let chunks = with_index(context, file_id, event_time.as_ref(), |index| {
+        index.chunks(
+            context,
+            file_id,
+            event_time.as_ref(),
+            QueryBounds::default(),
+        )
     })
     .await?;
     if let (Some(state), Some(generation)) = (&coherence, generation) {
@@ -362,10 +367,8 @@ pub async fn latest_tinyfs_by_event_time(
         .map(|(state, generation)| state.begin_query(generation))
         .transpose()
         .map_err(external_error)?;
-    let rows = with_index(context, file_id, Some(&event_time), async |index| {
-        index
-            .latest(context, file_id, schema.clone(), &event_time, window)
-            .await
+    let rows = with_index(context, file_id, Some(&event_time), |index| {
+        index.latest(context, file_id, schema.clone(), &event_time, window)
     })
     .await?;
     if let Some((state, generation)) = current {
@@ -376,11 +379,11 @@ pub async fn latest_tinyfs_by_event_time(
     Ok(rows)
 }
 
-async fn with_index<T>(
+async fn with_index<T, F: Future<Output = Result<Option<T>>>>(
     context: &ProviderContext,
     file_id: FileID,
     event_time: Option<&EventTimeContract>,
-    mut read: impl AsyncFnMut(Footers) -> Result<Option<T>>,
+    mut read: impl FnMut(Footers) -> F,
 ) -> Result<T> {
     for rebuild in [false, true] {
         let mut source = "footers";
@@ -820,7 +823,7 @@ mod tests {
             let index =
                 capture_footers(&context, id, Some(&EventTimeContract::new(column)), None).await?;
             let chunks = index
-                .all_chunks(&context, id, None)
+                .chunks(&context, id, None, QueryBounds::default())
                 .await?
                 .expect("resident");
             let chunk = &chunks[0];

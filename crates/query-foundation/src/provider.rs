@@ -91,29 +91,52 @@ impl TableProvider for ChunkTableProvider {
             missing_statistics,
         );
 
-        if selected.is_empty() {
-            return datafusion::datasource::empty::EmptyTable::new(self.schema())
-                .scan(state, projection, filters, limit)
-                .await;
-        }
-
-        let mut objects = Vec::with_capacity(selected.len());
-        for chunk in &selected {
-            objects.push(chunk.scan_url(state).await?);
-        }
-
-        let format = ParquetFormat::default().with_enable_pruning(true);
-        let mut options = ListingOptions::new(Arc::new(format));
-        if let Some(ordering) = common_ordering(&self.snapshot, &selected) {
-            options = options.with_file_sort_order(vec![ordering]);
-        }
-        let config = ListingTableConfig::new_with_multi_paths(objects)
-            .with_listing_options(options)
-            .with_schema(self.schema());
-        ListingTable::try_new(config)?
-            .scan(state, projection, filters, limit)
-            .await
+        let ordering = common_ordering(&self.snapshot, &selected);
+        scan_chunks(
+            state,
+            self.schema(),
+            &selected,
+            ordering,
+            projection,
+            filters,
+            limit,
+        )
+        .await
     }
+}
+
+/// Scan selected objects using the schema of the full input. Pruning never
+/// changes the projection or substitutes for applying the original filters.
+pub async fn scan_chunks(
+    state: &dyn Session,
+    schema: SchemaRef,
+    selected: &[&ChunkDescriptor],
+    ordering: Option<Vec<SortExpr>>,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if selected.is_empty() {
+        return datafusion::datasource::empty::EmptyTable::new(schema)
+            .scan(state, projection, filters, limit)
+            .await;
+    }
+
+    let mut objects = Vec::with_capacity(selected.len());
+    for chunk in selected {
+        objects.push(chunk.scan_url(state).await?);
+    }
+    let format = ParquetFormat::default().with_enable_pruning(true);
+    let mut options = ListingOptions::new(Arc::new(format));
+    if let Some(ordering) = ordering {
+        options = options.with_file_sort_order(vec![ordering]);
+    }
+    let config = ListingTableConfig::new_with_multi_paths(objects)
+        .with_listing_options(options)
+        .with_schema(schema);
+    ListingTable::try_new(config)?
+        .scan(state, projection, filters, limit)
+        .await
 }
 
 fn common_ordering(

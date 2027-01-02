@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tinyfs::{FileID, ProviderContext};
 
 use crate::Result;
+use crate::query_foundation_adapter::WindowTable;
 use crate::recording_io::StoreTrace;
 use crate::version_cache::LiveVersions;
 use crate::{TableProviderKey, TableProviderOptions, VersionSelection};
@@ -273,6 +274,7 @@ async fn create_provider(
         debug!("CACHE BYPASS: explicit inputs, creating fresh TableProvider");
     }
 
+    let mut event_time = None;
     let selected_versions = if options.additional_urls.is_empty() {
         let live;
         let latest;
@@ -287,6 +289,14 @@ async fn create_provider(
             }
             None => {
                 live = LiveVersions::load(context, file_id).await?;
+                if file_id.entry_type() == tinyfs::EntryType::TablePhysicalSeries
+                    && options.version_selection == VersionSelection::AllVersions
+                    && options.bounds == tinyfs::SeriesReadBounds::NONE
+                    && context.cache_dir().is_some()
+                    && coherence.is_some()
+                {
+                    event_time = WindowTable::common_axis(live.as_slice());
+                }
                 live.as_slice()
             }
         };
@@ -375,11 +385,13 @@ async fn create_provider(
         coherence.ensure_generation(generation)?;
     }
 
-    let table_provider: Arc<dyn TableProvider> = tinyfs::coherent_table_provider(
-        Arc::new(ListingTable::try_new(config_with_schema)?),
-        coherence,
-        provider_generation,
-    );
+    let mut table_provider: Arc<dyn TableProvider> =
+        Arc::new(ListingTable::try_new(config_with_schema)?);
+    if let Some(contract) = event_time {
+        table_provider = WindowTable::wrap(file_id, context, contract, table_provider);
+    }
+    let table_provider =
+        tinyfs::coherent_table_provider(table_provider, coherence, provider_generation);
     let table_provider = utilities::recording::resolved_provider(
         table_provider,
         &file_id,
