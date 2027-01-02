@@ -211,6 +211,8 @@ November's work made it cheaper to find series that needed packing. December's m
 
 **2027-01-02 UTC · [Factory invocation spans](0110-semantic-instrumentation/README.md#which-factory-made-the-decision).** Two automatic writers shared a single span in fixture 056. The development branch gives each invocation its own span and links the start to the owning transaction attempt. Verification against a fresh suite recording remains open.
 
+**2027-01-02 UTC · [Log verification work](0110-semantic-instrumentation/README.md#what-did-log-verification-cost).** The development branch measures bytes read and hashed per comparison. Fixtures 632 and 633 distinguish a full reread, a resumed check and a rotation candidate with an unprocessed tail.
+
 For [`pond cat` lookups](https://github.com/jmacd/watertown/issues/253), the revision and payload scans now share a request reference. This lets a reader distinguish the two steps of one lookup from a second request for the same node in the same snapshot.
 
 At the other end of `pond cat`, the formatter records how many rows and batches it consumed and whether it finished. The [CSV fixtures](https://github.com/jmacd/watertown/issues/264) check the returned values independently.

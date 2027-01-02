@@ -13,6 +13,8 @@ opaque root causes fell from 74 to one across the same 77 failed commands.
 All 17 failed factory runs linked the same exception from the run and
 the command. [Factory invocation spans](#which-factory-made-the-decision)
 on the development branch link work to the exact transaction attempt.
+[Log verification spans](#what-did-log-verification-cost) separate the
+bytes read and hashed from the bytes appended.
 
 ## Progress and next steps
 
@@ -832,6 +834,29 @@ In the next recording, follow each decision's span ancestry to
 distinct child begins sharing one parent, even if both children proposed
 the same sequence. An explicit reference on a decision remains a separate
 fact from the transaction that owns the work.
+
+### What did log verification cost?
+
+**2027-01-02 UTC.** In [the same container job](https://github.com/jmacd/watertown/actions/runs/52895938538/job/163759002366),
+fixture 632, execution `8ac85b8659cb411cb1dbea52f716ba84`, thread 314,
+record 523 selected a 7,600-byte append at offset 12,850,060. The
+automatic child reported `skip_same_size` at 1302. That decision says
+how much it wrote, not what it read.
+
+[The verification spans](https://github.com/jmacd/watertown/commit/e514f7c305a50e8065ad8a1166d12f335f76059d)
+give each comparison a duration and separate byte counts. Check these
+predictions against fresh recordings:
+
+- **632:** With the [saved frontier](../0085-logfile-prefix/README.md),
+  the active check and append guard should each read and hash 5,004 bytes
+  (the prior offset modulo 16,384). The child's full check should read
+  and hash 12,857,660 bytes.
+- **633:** The last rotation candidate should read 45,200 bytes but hash
+  only the 41,400-byte prefix. The remaining 3,800 bytes belong to the
+  later `rotation_tail` append.
+
+These are application bytes. Measuring [archive verification on staging](https://github.com/jmacd/watertown/issues/275)
+still requires a recording from that deployment.
 
 ## Original documents
 
