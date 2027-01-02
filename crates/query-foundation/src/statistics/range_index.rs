@@ -216,7 +216,7 @@ impl RangeQueue {
 
     fn consider(&mut self, index: usize, range: Option<TimeInterval>) -> bool {
         self.summaries_examined += 1;
-        if range.is_some_and(|r| !self.bounds.retains(r)) {
+        if !self.bounds.may_match(range) {
             return false;
         }
         self.candidates

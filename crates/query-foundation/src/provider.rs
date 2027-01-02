@@ -18,7 +18,7 @@ use datafusion::physical_plan::ExecutionPlan;
 
 use crate::metrics::ChunkPruningMetrics;
 use crate::snapshot::{ChunkDescriptor, DatasetSnapshot};
-use crate::statistics::event_time_bounds;
+use crate::statistics::QueryBounds;
 
 /// Provider that prunes exact snapshot membership using conservative metadata.
 #[derive(Debug)]
@@ -68,7 +68,9 @@ impl TableProvider for ChunkTableProvider {
         let query_bounds = self
             .snapshot
             .event_time()
-            .and_then(|contract| event_time_bounds(filters, contract.column()));
+            .map(|contract| self.snapshot.schema().field_with_name(contract.column()))
+            .transpose()?
+            .and_then(|field| QueryBounds::for_field(filters, field));
         let mut missing_statistics = 0_u64;
         let selected = self
             .snapshot

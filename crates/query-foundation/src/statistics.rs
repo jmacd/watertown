@@ -4,6 +4,7 @@
 
 //! Conservative event-time statistics and filter-bound extraction.
 
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 
@@ -91,7 +92,7 @@ struct Bound {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct QueryBounds {
+pub struct QueryBounds {
     lower: Option<Bound>,
     upper: Option<Bound>,
 }
@@ -104,24 +105,38 @@ impl QueryBounds {
         }
     }
 
-    pub(crate) fn retains(self, interval: TimeInterval) -> bool {
+    /// Extract only comparisons in the column's native units. DataFusion
+    /// still evaluates the original predicate, including residual terms.
+    #[must_use]
+    pub fn for_field(filters: &[Expr], field: &Field) -> Option<Self> {
+        filters
+            .iter()
+            .filter_map(|filter| expression_bounds(filter, field))
+            .reduce(Self::intersect)
+    }
+
+    #[must_use]
+    pub fn retains(self, interval: TimeInterval) -> bool {
         interval.can_intersect(self)
+    }
+
+    #[must_use]
+    pub fn may_match(self, range: Option<TimeInterval>) -> bool {
+        range.is_none_or(|interval| self.retains(interval))
     }
 }
 
-pub(crate) fn event_time_bounds(filters: &[Expr], column: &str) -> Option<QueryBounds> {
-    filters
-        .iter()
-        .filter_map(|filter| expression_bounds(filter, column))
-        .reduce(QueryBounds::intersect)
+#[cfg(test)]
+fn event_time_bounds(filters: &[Expr], column: &str) -> Option<QueryBounds> {
+    QueryBounds::for_field(filters, &Field::new(column, DataType::Int64, false))
 }
 
-fn expression_bounds(expression: &Expr, column: &str) -> Option<QueryBounds> {
+fn expression_bounds(expression: &Expr, field: &Field) -> Option<QueryBounds> {
     match expression {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             match (
-                expression_bounds(&binary.left, column),
-                expression_bounds(&binary.right, column),
+                expression_bounds(&binary.left, field),
+                expression_bounds(&binary.right, field),
             ) {
                 (Some(left), Some(right)) => Some(left.intersect(right)),
                 (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
@@ -129,15 +144,15 @@ fn expression_bounds(expression: &Expr, column: &str) -> Option<QueryBounds> {
             }
         }
         Expr::BinaryExpr(binary) => {
-            comparison_bounds(&binary.left, binary.op, &binary.right, column)
+            comparison_bounds(&binary.left, binary.op, &binary.right, field)
         }
-        Expr::Between(between) if !between.negated && is_column(&between.expr, column) => {
+        Expr::Between(between) if !between.negated && is_column(&between.expr, field.name()) => {
             Some(QueryBounds {
-                lower: scalar_i64(&between.low).map(|value| Bound {
+                lower: scalar_i64(&between.low, field.data_type()).map(|value| Bound {
                     value,
                     inclusive: true,
                 }),
-                upper: scalar_i64(&between.high).map(|value| Bound {
+                upper: scalar_i64(&between.high, field.data_type()).map(|value| Bound {
                     value,
                     inclusive: true,
                 }),
@@ -152,13 +167,13 @@ fn comparison_bounds(
     left: &Expr,
     operator: Operator,
     right: &Expr,
-    column: &str,
+    field: &Field,
 ) -> Option<QueryBounds> {
-    if is_column(left, column) {
-        return bound_for_operator(operator, scalar_i64(right)?);
+    if is_column(left, field.name()) {
+        return bound_for_operator(operator, scalar_i64(right, field.data_type())?);
     }
-    if is_column(right, column) {
-        return bound_for_operator(reverse(operator)?, scalar_i64(left)?);
+    if is_column(right, field.name()) {
+        return bound_for_operator(reverse(operator)?, scalar_i64(left, field.data_type())?);
     }
     None
 }
@@ -199,10 +214,13 @@ fn is_column(expression: &Expr, name: &str) -> bool {
         .is_some_and(|column| column.name == name)
 }
 
-fn scalar_i64(expression: &Expr) -> Option<i64> {
+fn scalar_i64(expression: &Expr, data_type: &DataType) -> Option<i64> {
     let Expr::Literal(value, _) = expression else {
         return None;
     };
+    if &value.data_type() != data_type {
+        return None;
+    }
     match value {
         ScalarValue::Int64(value)
         | ScalarValue::Date64(value)
@@ -243,6 +261,23 @@ mod tests {
     use datafusion::logical_expr::{col, lit};
 
     use super::{TimeInterval, event_time_bounds};
+
+    #[test]
+    fn only_matching_timestamp_units_can_prune() {
+        use arrow::datatypes::{DataType, Field, TimeUnit};
+        use datafusion::common::ScalarValue;
+
+        let field = Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false);
+        let millis = lit(ScalarValue::TimestampMillisecond(Some(1), None));
+        let nanos = lit(ScalarValue::TimestampNanosecond(Some(10), None));
+        let mixed = col("ts").lt(millis);
+        assert!(super::QueryBounds::for_field(std::slice::from_ref(&mixed), &field).is_none());
+        let bounds =
+            super::QueryBounds::for_field(&[mixed.and(col("ts").gt(nanos))], &field).unwrap();
+        assert!(bounds.may_match(Some(TimeInterval::try_new(11, 11).unwrap())));
+        assert!(!bounds.may_match(Some(TimeInterval::try_new(0, 10).unwrap())));
+        assert!(bounds.may_match(None));
+    }
 
     #[test]
     fn honors_inclusive_and_exclusive_edges() {
