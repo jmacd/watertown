@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2027-01-02 UTC · [Shared series structures](#shared-series-structures).**
+The development branch uses one leaf representation and one append
+frontier across storage, replication and queries. Complete listings are
+shared across readers in one transaction generation.
+
 **2027-01-01 UTC · [Selecting logical leaves](#selecting-logical-leaves).**
 The development branch replaces the one-commit rule with a check of
 each selected leaf in the reader's transaction. The [direct latest
@@ -859,6 +864,35 @@ These are branch targets pending CI.
 Cold discovery still reads every footer. Full snapshot capture still
 enumerates membership, and broad or unknown ranges may require every
 page. Automatic SQL selection and reclaiming unused cache pages remain open.
+
+### Shared series structures
+
+**2027-01-02 UTC.** [CI at `851f9af1`](https://github.com/jmacd/watertown/actions/runs/53108975020/job/164458419218)
+confirmed the 129-append page comparison, the repeated-append case and
+reuse after unrelated commits. These results precede the consolidation.
+
+The [architecture chapter](../../manual/guides/incremental-storage.md#what-the-implementations-share)
+describes the common model. [One frontier](https://github.com/jmacd/watertown/commit/0bd28e953e370b32b1b2a143122b168693d1f3f2)
+owns the order of joins for Merkle peaks, resident ranges and pages.
+[One leaf](https://github.com/jmacd/watertown/commit/2551592839ae9bbb8afae189dabce4bef1573e6f)
+carries identity, count, schema and time evidence. Manifest folds, pack
+validation and pull planning aggregate the writer's known endpoints.
+Range pruning requires complete coverage. The full and incremental
+manifest folds remain separate comparisons.
+
+[Shared membership](https://github.com/jmacd/watertown/commit/0379208161e72258ea1767b3922d821d86b2bcfb)
+lets SQL, source discovery, summaries and snapshots reuse the complete
+listing. The [presence check](https://github.com/jmacd/watertown/commit/ec3b10e6258a8ec0c1ebbdbde07f1a2af211e463)
+accepts a verified record instead of issuing a second explicit HEAD.
+The [recipe correction](https://github.com/jmacd/watertown/commit/b3f31c82b6a1902671e5acea88cbfb370feed24e)
+extends [0107's golden-output rule](../0107-cleanup-dec-2026/debt-ledger.md#3-persisted-formats-versioned-by-hand)
+to event-time evidence and alert state. Old derived answers need a fresh
+read. The committed series and pack formats are unchanged.
+
+The new comparisons count complete listings across a pending mutation
+and presence checks before a scan. General SQL still plans its own
+filters and ordering. Sharing discovery does not turn `LIMIT 1` into
+a query for every tie at the latest time.
 
 ## Six heads after reopen
 

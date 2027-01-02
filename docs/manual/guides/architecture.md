@@ -323,6 +323,7 @@ checkout when working on another revision.
 
 | Responsibility | Implementation entry points |
 |---|---|
+| [Shared leaves and append trees](incremental-storage.md#what-the-implementations-share) | [series-core](https://github.com/jmacd/watertown/blob/main/crates/series-core/src/lib.rs), [range index](https://github.com/jmacd/watertown/blob/main/crates/query-foundation/src/statistics/range_index.rs), [Merkle frontier](https://github.com/jmacd/watertown/blob/main/crates/sync-store/src/content/series_merkle.rs) |
 | Directory partitions and exact node reads | [tlogfs directory](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/directory.rs), [persistence](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/persistence.rs) |
 | Version discovery and table selection | [TLogFS metadata](https://github.com/jmacd/watertown/blob/main/crates/tlogfs/src/persistence/metadata.rs), [table provider](https://github.com/jmacd/watertown/blob/main/crates/provider/src/table_creation.rs) |
 | Commit roots and series appends | [reserved nodes](https://github.com/jmacd/watertown/blob/main/crates/steward/src/guard/reserved_nodes.rs), [incremental update](https://github.com/jmacd/watertown/blob/main/crates/steward/src/content_tree/incremental.rs), [series manifests and segments](https://github.com/jmacd/watertown/blob/main/crates/steward/src/content_tree/series.rs) |

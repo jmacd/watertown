@@ -143,6 +143,33 @@ index. A reader can rebuild the range index from the committed series.
 The manifest's aggregate maximum covers only leaves with known endpoints.
 A leaf without a maximum might still contain the latest observation.
 
+### What the implementations share
+
+Start with two structures in `series-core`: **a leaf describes one
+contribution, and a frontier describes an ordered prefix**.
+
+```text
+Leaf = identity + count + schema + time evidence
+
+Seven appends:   [ A B C D ] [ E F ] [ G ]
+Append H:        [ A B C D ] [ E F ] [ G H ]
+                 [ A B C D ] [ E F G H ]
+                 [ A B C D E F G H ]
+```
+
+`Frontier` owns the order of those joins. The caller supplies the meaning
+of a join. `MerkleFrontier` combines child hashes. `RangeTree` combines
+child intervals and records where to find the children. Its addresses
+can point into memory or to immutable pages on disk. In the paged tree
+each letter above represents a completed page.
+
+`RecordedLeaf` carries the writer's fingerprint and independently optional
+time endpoints. `QueryLeaf` carries an Arrow schema or its index, and a
+complete interval for the requested column in its native units. This
+distinction matters for a missing endpoint: the manifest can summarize
+the known values, while the reader must keep the unknown range eligible.
+Neither representation uses a local record number as content identity.
+
 ## Incremental writes
 
 ### How a commit reuses history
@@ -231,6 +258,13 @@ that version), TLogFS can read a record directly. Finding the right
 record depends on the question. Batching a listing across several files
 saves separate queries but can still return their entire histories.
 
+When they need a complete listing, ordinary SQL, snapshot capture, saved
+answers and source discovery share `LiveVersions` for the file in the
+current transaction generation. A mutation invalidates that listing.
+A latest-version probe or a verified suffix answers a narrower question
+and never replaces the full membership. A format projection separately
+records whether it prepared the required sidecars.
+
 **Last append.** `VersionSelection::LatestVersion` selects the highest
 live version with a nonempty payload. TLogFS can use a version minimum
 from Delta statistics, check covering merges and include closed pending
@@ -291,6 +325,12 @@ still evaluates today's readings and their freshness. A summary hit
 requires the same committed input and computation. Extending a summary
 also requires that processing just the new rows gives the same answer as
 replaying the whole series.
+
+The event-time index and the alert ledger fold each have a `Recipe`.
+The recipe identifies the computation by the hash of its output on a
+fixed example. The cache key also includes the actual inputs, such as
+the selected column or the monitor configuration. A checksum verifies
+the saved bytes; the recipe tells us what those bytes mean.
 
 ## Incremental replication
 
