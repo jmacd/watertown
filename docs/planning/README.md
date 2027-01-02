@@ -209,6 +209,8 @@ November's work made it cheaper to find series that needed packing. December's m
 
 **2026-12-29 UTC · [Following command failures](0110-semantic-instrumentation/README.md#following-command-failures).** Across the same 77 failed commands, opaque root causes fell from 74 to one. All 17 failed factory runs linked the same exception from the command and run. The remaining `apply` copy refusal has a follow-up awaiting fresh recordings.
 
+**2027-01-02 UTC · [Factory invocation spans](0110-semantic-instrumentation/README.md#which-factory-made-the-decision).** Two automatic writers shared a single span in fixture 056. The development branch gives each invocation its own span and links the start to the owning transaction attempt. Verification against a fresh suite recording remains open.
+
 For [`pond cat` lookups](https://github.com/jmacd/watertown/issues/253), the revision and payload scans now share a request reference. This lets a reader distinguish the two steps of one lookup from a second request for the same node in the same snapshot.
 
 At the other end of `pond cat`, the formatter records how many rows and batches it consumed and whether it finished. The [CSV fixtures](https://github.com/jmacd/watertown/issues/264) check the returned values independently.

@@ -11,7 +11,8 @@ merged [one level of diagnostic detail](#diagnostic-coverage) for service
 and suite recordings. In the [failure-chain comparison](#following-command-failures),
 opaque root causes fell from 74 to one across the same 77 failed commands.
 All 17 failed factory runs linked the same exception from the run and
-the command.
+the command. [Factory invocation spans](#which-factory-made-the-decision)
+on the development branch link work to the exact transaction attempt.
 
 ## Progress and next steps
 
@@ -814,6 +815,23 @@ explains how to join these records. Check coverage before comparing
 work: [case 065](../0112-ordered-appends/README.md#measuring-delta-reads)
 also runs `pre-commit-fixture`, which does not start the `pond` CLI
 recorder. Its own counters cover the hook and Delta probe.
+
+### Which factory made the decision?
+
+**2027-01-02 UTC.** In [main's container recordings](https://github.com/jmacd/watertown/actions/runs/52895938538/artifacts/18302498929),
+fixture 056, execution `98d217ab59444b188ee1e6327b7eb1c6`, thread 330,
+two automatic writes began at records 982 and 1279. Their outcomes at
+1274 and 1492 named the correct attempts. Both `skip_same_size` decisions
+(1272 and 1490) shared the `finish transaction` span at 413. The span
+alone could not distinguish the two invocations.
+
+[The producer change](https://github.com/jmacd/watertown/commit/f0b35c819511a014d51c6256b541aa5392264588)
+records `watertown.transaction` once on each pond factory span start.
+In the next recording, follow each decision's span ancestry to
+`watertown.run.factory`, then follow its transaction link. Expect two
+distinct child begins sharing one parent, even if both children proposed
+the same sequence. An explicit reference on a decision remains a separate
+fact from the transaction that owns the work.
 
 ## Original documents
 
