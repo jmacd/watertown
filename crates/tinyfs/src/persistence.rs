@@ -146,7 +146,9 @@ impl FileVersionInfo {
 /// Records equal in all three hold the same bytes. Written `N` for the first
 /// record of version `N` and `N_k` for the others. `_` is a character
 /// object-store paths and URLs carry without percent-encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct RecordName {
     pub version: u64,
     pub occurrence: u32,

@@ -437,16 +437,9 @@ pub(crate) fn verify_series_extension(
             pack.logical_count()
         )));
     }
-    let (suffix_min, suffix_max) = descriptor_bounds(pack.leaf_descriptors());
-    let expected_min = match (parent.min_event_time(), suffix_min) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    };
-    let expected_max = match (parent.max_event_time(), suffix_max) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (left, right) => left.or(right),
-    };
-    if expected_min != manifest.min_event_time() || expected_max != manifest.max_event_time() {
+    let mut expected = parent.recorded_range();
+    expected.include(PackLeafDescriptor::recorded_range(pack.leaf_descriptors()));
+    if expected != manifest.recorded_range() {
         return Err(StewardError::Content(format!(
             "series {series_hash} aggregate bounds do not equal parent {parent_hash} plus suffix"
         )));
@@ -470,18 +463,4 @@ pub(crate) fn verify_series_extension(
         )));
     }
     Ok(())
-}
-
-fn descriptor_bounds(descriptors: &[PackLeafDescriptor]) -> (Option<i64>, Option<i64>) {
-    let mut min: Option<i64> = None;
-    let mut max: Option<i64> = None;
-    for descriptor in descriptors {
-        if let Some(value) = descriptor.min_event_time() {
-            min = Some(min.map_or(value, |current| current.min(value)));
-        }
-        if let Some(value) = descriptor.max_event_time() {
-            max = Some(max.map_or(value, |current| current.max(value)));
-        }
-    }
-    (min, max)
 }

@@ -6,6 +6,51 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// One logical contribution. Position and storage address belong to the
+/// enclosing sequence, so identical leaves may occur more than once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leaf<Id, Schema, Range> {
+    pub id: Id,
+    pub count: u64,
+    pub schema: Schema,
+    pub range: Range,
+}
+
+impl<I, S, R> Leaf<I, S, R> {
+    pub fn map_schema<T>(self, map: impl FnOnce(S) -> T) -> Leaf<I, T, R> {
+        Leaf {
+            id: self.id,
+            count: self.count,
+            schema: map(self.schema),
+            range: self.range,
+        }
+    }
+}
+
+/// The writer can record either endpoint independently. Aggregating the
+/// known endpoints is distinct from proving coverage for query pruning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordedRange {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+}
+
+impl RecordedRange {
+    pub fn include(&mut self, other: Self) {
+        if let Some(lo) = other.min {
+            self.min = Some(self.min.map_or(lo, |prior| prior.min(lo)));
+        }
+        if let Some(hi) = other.max {
+            self.max = Some(self.max.map_or(hi, |prior| prior.max(hi)));
+        }
+    }
+}
+
+/// Persisted content hash, row/byte count, optional table fingerprint and
+/// writer-supplied endpoints. The hash representation belongs to the codec.
+pub type RecordedLeaf<H> = Leaf<H, Option<H>, RecordedRange>;
+
 /// The complete subtrees of an append-only sequence, largest first. The set
 /// bits of `count` give their sizes. Each consumer defines how to join two
 /// subtrees; only the frontier decides which ones to join and in what order.

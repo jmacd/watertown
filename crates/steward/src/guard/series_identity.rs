@@ -195,11 +195,7 @@ fn extend_frontier(
     versions: &[tinyfs::FileVersionInfo],
 ) -> tinyfs::Result<MerkleFrontier> {
     for version in versions {
-        let hash = version
-            .extended_metadata
-            .as_ref()
-            .and_then(|m| m.logical_leaf_hash.as_deref());
-        match (version.size, hash) {
+        match (version.size, version.table_leaf(id)?) {
             (0, None) => continue,
             (0, Some(_)) | (_, None) => {
                 return Err(tinyfs::Error::Other(format!(
@@ -207,8 +203,8 @@ fn extend_frontier(
                     version.version
                 )));
             }
-            (_, Some(hash)) => frontier
-                .append(ObjectHash::from_hex(hash).map_other_context(format!(
+            (_, Some(leaf)) => frontier
+                .append(ObjectHash::from_hex(leaf.id).map_other_context(format!(
                     "decode leaf for {id} version {}",
                     version.version
                 ))?)

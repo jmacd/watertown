@@ -72,15 +72,16 @@ impl ObjectDescriptor {
     }
 }
 
+/// A query uses an Arrow schema (or its index) and complete, native-unit
+/// statistics for the requested column. A missing interval stays eligible.
+pub type QueryLeaf<S = SchemaRef> = series_core::Leaf<Arc<str>, S, Option<TimeInterval>>;
+
 /// Immutable logical chunk and its conservative metadata.
 #[derive(Clone, Debug)]
 pub struct ChunkDescriptor {
-    chunk_id: Arc<str>,
+    leaf: QueryLeaf,
     sequence: u64,
     object: ObjectDescriptor,
-    schema: SchemaRef,
-    logical_count: u64,
-    event_time_bounds: Option<TimeInterval>,
     ordering: Vec<SortExpr>,
 }
 
@@ -95,13 +96,24 @@ impl ChunkDescriptor {
         logical_count: u64,
         event_time_bounds: Option<TimeInterval>,
     ) -> Self {
-        Self {
-            chunk_id: chunk_id.into(),
+        Self::from_leaf(
+            QueryLeaf {
+                id: chunk_id.into(),
+                count: logical_count,
+                schema,
+                range: event_time_bounds,
+            },
             sequence,
             object,
-            schema,
-            logical_count,
-            event_time_bounds,
+        )
+    }
+
+    #[must_use]
+    pub fn from_leaf(leaf: QueryLeaf, sequence: u64, object: ObjectDescriptor) -> Self {
+        Self {
+            leaf,
+            sequence,
+            object,
             ordering: Vec::new(),
         }
     }
@@ -116,7 +128,7 @@ impl ChunkDescriptor {
     /// Logical content identity. Identical appends share this ID.
     #[must_use]
     pub fn chunk_id(&self) -> &str {
-        &self.chunk_id
+        &self.leaf.id
     }
 
     /// Unique occurrence in this snapshot's publication order.
@@ -150,19 +162,19 @@ impl ChunkDescriptor {
     /// Schema stored in this physical chunk.
     #[must_use]
     pub fn schema(&self) -> &SchemaRef {
-        &self.schema
+        &self.leaf.schema
     }
 
     /// Logical rows represented by this chunk.
     #[must_use]
     pub fn logical_count(&self) -> u64 {
-        self.logical_count
+        self.leaf.count
     }
 
     /// Inclusive event-time statistics, when known.
     #[must_use]
     pub fn event_time_bounds(&self) -> Option<TimeInterval> {
-        self.event_time_bounds
+        self.leaf.range
     }
 
     /// Physical ordering proven for this chunk.

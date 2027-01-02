@@ -900,14 +900,11 @@ fn plan_series_v2_leaves(
             .base_manifest
             .as_ref()
             .map_or(0, SeriesManifest::logical_count);
-        let mut min_event_time = series
+        let mut range = series
             .base_manifest
             .as_ref()
-            .and_then(SeriesManifest::min_event_time);
-        let mut max_event_time = series
-            .base_manifest
-            .as_ref()
-            .and_then(SeriesManifest::max_event_time);
+            .map(SeriesManifest::recorded_range)
+            .unwrap_or_default();
         let mut logical_attributes = series
             .base_manifest
             .as_ref()
@@ -926,17 +923,11 @@ fn plan_series_v2_leaves(
                         "series retained-prefix logical count overflows u64".to_string(),
                     )
                 })?;
-            if let Some(value) = descriptor.min_event_time() {
-                min_event_time = Some(min_event_time.map_or(value, |current| current.min(value)));
-            }
-            if let Some(value) = descriptor.max_event_time() {
-                max_event_time = Some(max_event_time.map_or(value, |current| current.max(value)));
-            }
+            range.include(descriptor.leaf().range);
             logical_attributes = descriptor.logical_attributes().map(<[u8]>::to_vec);
         }
         if held_manifest.logical_count() != logical_count
-            || held_manifest.min_event_time() != min_event_time
-            || held_manifest.max_event_time() != max_event_time
+            || held_manifest.recorded_range() != range
             || held_manifest.logical_attributes() != logical_attributes.as_deref()
         {
             return Err(StewardError::Content(format!(

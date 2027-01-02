@@ -21,27 +21,25 @@ struct RowPrefix {
 impl RowPrefix {
     // A suffix provider sees only the added files. Use it only when it
     // exposes the same schema as a full read, including older columns.
-    fn capture(identity: &str, versions: &[FileVersionInfo]) -> Option<Self> {
+    fn capture(id: FileID, identity: &str, versions: &[FileVersionInfo]) -> Result<Option<Self>> {
         let mut schema = None;
         let mut through = 0;
         for v in versions.iter().filter(|v| v.size > 0) {
-            let fingerprint = v
-                .extended_metadata
-                .as_ref()?
-                .series_schema_fingerprint
-                .as_ref()?;
+            let Some(fingerprint) = v.table_leaf(id)?.and_then(|leaf| leaf.schema) else {
+                return Ok(None);
+            };
             if schema.is_some_and(|s| s != fingerprint) || v.version <= through || v.occurrence != 0
             {
-                return None;
+                return Ok(None);
             }
             schema = Some(fingerprint);
             through = v.version;
         }
-        Some(Self {
+        Ok(schema.map(|schema| Self {
             identity: identity.to_owned(),
             through,
-            schema: schema?.clone(),
-        })
+            schema: schema.to_owned(),
+        }))
     }
 }
 
@@ -208,7 +206,7 @@ where
                     .await?
                 {
                     stats.versions += versions.len();
-                    if let Some(next) = RowPrefix::capture(identity, &versions)
+                    if let Some(next) = RowPrefix::capture(id, identity, &versions)?
                         && next.schema == prefix.schema
                         && let Fold::Complete(value) =
                             fold(Some(prior), frame(context, id, &versions).await?).await?
@@ -223,10 +221,10 @@ where
             }
             let versions = context.persistence.list_file_versions(id).await?;
             stats.versions += versions.len();
-            let prefix = identity
-                .as_deref()
-                .and_then(|key| RowPrefix::capture(key, &versions))
-                .map(Prefix::Rows);
+            let prefix = match identity.as_deref() {
+                Some(key) => RowPrefix::capture(id, key, &versions)?.map(Prefix::Rows),
+                None => None,
+            };
             let frame = frame(context, id, &versions).await?;
             match fold(None, frame).await? {
                 Fold::Complete(value) => Ok((value, prefix)),

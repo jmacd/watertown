@@ -29,6 +29,7 @@ use query_foundation::materialize::{
 use query_foundation::overlap::OverlapPolicy;
 use query_foundation::snapshot::{
     ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor, ObjectResolver,
+    QueryLeaf,
 };
 use query_foundation::statistics::{RangeTree, TimeInterval};
 use serde::{Deserialize, Serialize};
@@ -393,7 +394,11 @@ async fn with_index<T>(
                 context,
                 file_id,
                 Recipe::EventTimeIndex.name(),
-                &(Recipe::EventTimeIndex.identity(), contract.column()),
+                &(
+                    Recipe::EventTimeIndex.identity(),
+                    pages::PAGE_SIZE,
+                    contract.column(),
+                ),
                 rebuild,
                 async |previous, current| {
                     if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
@@ -467,27 +472,14 @@ struct Footers {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Member {
-    chunk_id: String,
-    schema: usize,
-    rows: u64,
-    range: Option<TimeInterval>,
+    leaf: QueryLeaf<usize>,
     hint: RecordHint,
 }
 
 #[derive(Serialize, Deserialize)]
 struct RecordHint {
-    version: u64,
-    occurrence: u32,
+    record: RecordName,
     blob: Option<String>,
-}
-
-impl RecordHint {
-    fn name(&self) -> RecordName {
-        RecordName {
-            version: self.version,
-            occurrence: self.occurrence,
-        }
-    }
 }
 
 struct StoredLeaves {
@@ -510,10 +502,10 @@ impl ObjectResolver for StoredLeaf {
         let series = &self.series;
         let version = series
             .records
-            .resolve(position, chunk.chunk_id(), hint.name())
+            .resolve(position, chunk.chunk_id(), hint.record)
             .await
             .map_err(external_error)?;
-        let _ = logical_chunk_id(&version, series.file_id, chunk.logical_count())?;
+        _ = check_leaf(&version, series.file_id, chunk.logical_count())?;
         // Logical equality permits re-encoding, but the physical Parquet
         // policy and schema must still hold for the object we actually open.
         if hint.blob.is_none() || hint.blob != version.blake3 {
@@ -572,16 +564,21 @@ impl Footers {
                 self.schemas.push(schema);
                 index
             });
+            let identity = check_leaf(&version, file_id, rows)?.map_or_else(
+                || Arc::from(format!("legacy:{file_id}@{}", version.record_name())),
+                Arc::from,
+            );
             self.members.push(Member {
-                chunk_id: logical_chunk_id(&version, file_id, rows)?,
+                leaf: QueryLeaf {
+                    id: identity,
+                    schema,
+                    count: rows,
+                    range,
+                },
                 hint: RecordHint {
-                    version: version.version,
-                    occurrence: version.occurrence,
+                    record: version.record_name(),
                     blob: version.blake3,
                 },
-                schema,
-                rows,
-                range,
             });
             self.fresh += 1;
             self.through = Some(version.version);
@@ -620,10 +617,10 @@ impl Member {
         position: usize,
         resolver: Option<&Arc<StoredLeaves>>,
     ) -> Result<ChunkDescriptor> {
-        let schema = schemas.get(self.schema).ok_or_else(|| {
+        let schema = schemas.get(self.leaf.schema).ok_or_else(|| {
             DataFusionError::Execution(format!(
                 "Missing footer schema {} for {file_id} leaf {position}",
-                self.schema
+                self.leaf.schema
             ))
         })?;
         let object = if let Some(series) = resolver {
@@ -633,16 +630,13 @@ impl Member {
             }))
         } else {
             ObjectDescriptor::new(ListingTableUrl::parse(
-                TinyFsPathBuilder::url_specific_version(&file_id, self.hint.name()),
+                TinyFsPathBuilder::url_specific_version(&file_id, self.hint.record),
             )?)
         };
-        Ok(ChunkDescriptor::new(
-            self.chunk_id,
+        Ok(ChunkDescriptor::from_leaf(
+            self.leaf.map_schema(|_| Arc::clone(schema)),
             position as u64,
             object,
-            Arc::clone(schema),
-            self.rows,
-            self.range,
         ))
     }
 }
@@ -714,52 +708,22 @@ async fn version_footer(
     Ok((arrow_schema, logical_count, event_time_bounds))
 }
 
-fn logical_chunk_id(
+fn check_leaf(
     version: &FileVersionInfo,
     file_id: FileID,
     footer_count: u64,
-) -> Result<String> {
-    let metadata = version.extended_metadata.as_ref();
-    let hash = metadata.and_then(|m| m.logical_leaf_hash.as_ref());
-    let count = metadata.and_then(|m| m.logical_count);
-    let fingerprint = metadata.and_then(|m| m.series_schema_fingerprint.as_ref());
-    match (hash, count, fingerprint) {
-        (Some(hash), Some(count), Some(fingerprint)) => {
-            if !is_blake3_hex(hash) {
-                return Err(DataFusionError::Plan(format!(
-                    "TinyFS version {} for {file_id} has invalid logical leaf hash {hash:?}",
-                    version.version
-                )));
-            }
-            if !is_blake3_hex(fingerprint) {
-                return Err(DataFusionError::Plan(format!(
-                    "TinyFS version {} for {file_id} has invalid series schema fingerprint \
-                     {fingerprint:?}",
-                    version.version
-                )));
-            }
-            if count != footer_count {
-                return Err(DataFusionError::Plan(format!(
-                    "TinyFS version {} for {file_id} declares logical count {count}, but its \
-                     Parquet footer contains {footer_count} rows",
-                    version.version
-                )));
-            }
-            Ok(hash.clone())
-        }
-        (None, None, None) => Ok(format!("legacy:{file_id}@{}", version.version)),
-        _ => Err(DataFusionError::Plan(format!(
-            "TinyFS version {} for {file_id} has incomplete native-v2 logical leaf metadata",
-            version.version
-        ))),
+) -> Result<Option<&str>> {
+    let Some(leaf) = version.table_leaf(file_id).map_err(external_error)? else {
+        return Ok(None);
+    };
+    if leaf.count != footer_count {
+        return Err(DataFusionError::Plan(format!(
+            "TinyFS record {} for {file_id} declares logical count {}, but its Parquet footer contains {footer_count} rows",
+            version.record_name(),
+            leaf.count
+        )));
     }
-}
-
-fn is_blake3_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    Ok(Some(leaf.id))
 }
 
 async fn read_metadata(

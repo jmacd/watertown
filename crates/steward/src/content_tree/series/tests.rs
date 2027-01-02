@@ -163,6 +163,26 @@ fn build_series_manifest_aggregation_is_deterministic_and_uses_latest_leaf_beari
     assert_eq!(meta_1.max_event_time, Some(40));
     assert_eq!(meta_1.timestamp, meta_2.timestamp);
     assert_eq!(meta_1.extended_attributes, meta_2.extended_attributes);
+
+    let mut partial = versions;
+    partial[0].meta.max_event_time = None;
+    partial[2].meta.min_event_time = None;
+    let kind = EntryType::FilePhysicalSeries;
+    let (before, meta) = build_series_manifest(kind, &partial[..1]).unwrap();
+    let (extended, _) =
+        append_series_manifest(kind, Some(&before), Some(&meta), &partial[1..]).unwrap();
+    let (full, _) = build_series_manifest(kind, &partial).unwrap();
+    assert_eq!(extended, full);
+    assert_eq!(
+        full.recorded_range(),
+        RecordedRange {
+            min: Some(10),
+            max: Some(40)
+        }
+    );
+    partial[2].logical_count = Some(0);
+    assert!(build_series_manifest(kind, &partial).is_err());
+    assert!(append_series_manifest(kind, Some(&before), Some(&meta), &partial[1..]).is_err());
 }
 
 /// A genuinely empty table series has no leaf schema to record. The v2

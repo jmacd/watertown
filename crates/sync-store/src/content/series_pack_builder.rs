@@ -439,16 +439,7 @@ fn verify_full_range_aggregate(
             manifest.logical_count()
         ));
     }
-    let mut min: Option<i64> = None;
-    let mut max: Option<i64> = None;
-    for descriptor in descriptors {
-        if let Some(v) = descriptor.min_event_time() {
-            min = Some(min.map_or(v, |cur| cur.min(v)));
-        }
-        if let Some(v) = descriptor.max_event_time() {
-            max = Some(max.map_or(v, |cur| cur.max(v)));
-        }
-    }
+    let series_core::RecordedRange { min, max } = PackLeafDescriptor::recorded_range(descriptors);
     if min != manifest.min_event_time() {
         return Err(format!(
             "full-range pack's aggregate min_event_time {min:?} does not match the manifest's {:?}",

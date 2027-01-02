@@ -173,6 +173,15 @@ impl SeriesManifest {
         self.max_event_time
     }
 
+    /// Aggregate of the endpoints that individual leaves supplied.
+    #[must_use]
+    pub fn recorded_range(&self) -> series_core::RecordedRange {
+        series_core::RecordedRange {
+            min: self.min_event_time,
+            max: self.max_event_time,
+        }
+    }
+
     /// The canonical logical attributes bytes, if any were set.
     #[must_use]
     pub fn logical_attributes(&self) -> Option<&[u8]> {

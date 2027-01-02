@@ -59,6 +59,7 @@ pub use hostmount::HostmountPersistence;
 pub use memory::persistence::MemoryPersistence;
 pub use metadata::{Metadata, NodeMetadata};
 pub use persistence::{FileVersionInfo, PersistenceLayer, RecordName, ResolvedFileVersion};
+pub use series_core::{RecordedLeaf, RecordedRange};
 pub use symlink::{Handle as SymlinkHandle, Symlink};
 pub use transaction_guard::TransactionGuard;
 

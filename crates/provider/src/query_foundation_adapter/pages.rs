@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tinyfs::{FileID, ProviderContext};
 
-const PAGE_SIZE: usize = 64;
+pub(super) const PAGE_SIZE: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Page {
@@ -90,7 +90,7 @@ impl Footers {
         let entries = std::mem::take(&mut self.members);
         let range = entries
             .iter()
-            .map(|m| m.range)
+            .map(|m| m.leaf.range)
             .reduce(TimeInterval::cover)
             .flatten();
         let mut writes = Vec::new();
@@ -214,8 +214,8 @@ enum Candidate {
 
 fn enqueue_members(search: &mut LatestRows<'_, Candidate>, start: usize, members: Vec<Member>) {
     for (i, member) in members.into_iter().enumerate() {
-        if member.rows > 0 {
-            let range = member.range;
+        if member.leaf.count > 0 {
+            let range = member.leaf.range;
             search.consider(Candidate::Leaf(start + i, member), range);
         }
     }

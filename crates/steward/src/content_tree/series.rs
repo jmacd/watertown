@@ -17,7 +17,7 @@ use sync_store::content::{
     MerkleFrontier, ObjectHash, PayloadKind, SeriesManifest, VersionMeta,
     encode_canonical_attributes, generate_append_range_proof,
 };
-use tinyfs::EntryType;
+use tinyfs::{EntryType, RecordedLeaf, RecordedRange};
 use tlogfs::schema::OplogEntry;
 
 /// One v2 series node's manifest plus its ordered live versions, captured
@@ -178,6 +178,55 @@ fn series_version_data(
     })
 }
 
+impl SeriesVersionData {
+    fn leaf(&self, kind: PayloadKind) -> Result<Option<RecordedLeaf<ObjectHash>>, StewardError> {
+        let Some(id) = self.logical_leaf_hash else {
+            if self.blob_size != 0 {
+                return Err(StewardError::DeltaLake(format!(
+                    "series version at timestamp {:?} is nonempty ({} bytes) but has no \
+                     logical_leaf_hash -- corrupt row (persisted-leaf invariant violated)",
+                    self.meta.timestamp, self.blob_size
+                )));
+            }
+            return Ok(None);
+        };
+        match kind {
+            PayloadKind::Table if self.schema_fingerprint.is_none() => {
+                return Err(StewardError::DeltaLake(
+                    "leaf-bearing table series version has no series_schema_fingerprint".to_owned(),
+                ));
+            }
+            PayloadKind::File if self.schema_fingerprint.is_some() => {
+                return Err(StewardError::DeltaLake(
+                    "leaf-bearing file series version must not carry a series_schema_fingerprint"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        let count = self.logical_count.ok_or_else(|| {
+            StewardError::DeltaLake(
+                "series version has a logical_leaf_hash but no logical_count".to_owned(),
+            )
+        })?;
+        if count <= 0 {
+            return Err(StewardError::DeltaLake(format!(
+                "series version {} logical_count must be positive, got {count}",
+                self.version
+            )));
+        }
+        Ok(Some(RecordedLeaf {
+            id,
+            count: count as u64,
+            schema: self.schema_fingerprint,
+            range: RecordedRange {
+                min: self.meta.min_event_time,
+                max: self.meta.max_event_time,
+            },
+        }))
+    }
+}
+
 pub(super) fn append_series_manifest(
     entry_type: EntryType,
     prior: Option<&SeriesManifest>,
@@ -206,8 +255,9 @@ pub(super) fn append_series_manifest(
         manifest.merkle_frontier().clone()
     });
     let mut logical_count = prior.map_or(0, SeriesManifest::logical_count);
-    let mut min_event_time = prior.and_then(SeriesManifest::min_event_time);
-    let mut max_event_time = prior.and_then(SeriesManifest::max_event_time);
+    let mut range = prior
+        .map(SeriesManifest::recorded_range)
+        .unwrap_or_default();
     let mut logical_attributes = prior
         .and_then(SeriesManifest::logical_attributes)
         .map(ToOwned::to_owned);
@@ -215,61 +265,23 @@ pub(super) fn append_series_manifest(
     let mut appended_leaf = false;
 
     for version in appended {
-        let Some(leaf_hash) = version.logical_leaf_hash else {
-            if version.blob_size > 0 {
-                return Err(StewardError::DeltaLake(format!(
-                    "series version at timestamp {:?} is nonempty ({} bytes) but has no \
-                     logical_leaf_hash -- corrupt row (persisted-leaf invariant violated)",
-                    version.meta.timestamp, version.blob_size
-                )));
-            }
+        let Some(leaf) = version.leaf(payload_kind)? else {
             continue;
         };
-        match payload_kind {
-            PayloadKind::Table if version.schema_fingerprint.is_none() => {
-                return Err(StewardError::DeltaLake(
-                    "leaf-bearing table series version has no series_schema_fingerprint"
-                        .to_string(),
-                ));
-            }
-            PayloadKind::File if version.schema_fingerprint.is_some() => {
-                return Err(StewardError::DeltaLake(
-                    "leaf-bearing file series version must not carry a series_schema_fingerprint"
-                        .to_string(),
-                ));
-            }
-            _ => {}
-        }
-        let count = version.logical_count.ok_or_else(|| {
-            StewardError::DeltaLake(
-                "series version has a logical_leaf_hash but no logical_count".to_string(),
-            )
-        })?;
-        let count = u64::try_from(count).map_err(|_| {
-            StewardError::DeltaLake("series version has a negative logical_count".to_string())
-        })?;
-        if count == 0 {
-            return Err(StewardError::DeltaLake(
-                "series version logical_count must be positive".to_string(),
-            ));
-        }
-        frontier
-            .append(leaf_hash)
-            .map_err(StewardError::DeltaLake)?;
-        logical_count = logical_count.checked_add(count).ok_or_else(|| {
+        frontier.append(leaf.id).map_err(StewardError::DeltaLake)?;
+        logical_count = logical_count.checked_add(leaf.count).ok_or_else(|| {
             StewardError::DeltaLake("series logical_count aggregate overflow".to_string())
         })?;
-        if let Some(min) = version.meta.min_event_time {
-            min_event_time = Some(min_event_time.map_or(min, |current| current.min(min)));
-        }
-        if let Some(max) = version.meta.max_event_time {
-            max_event_time = Some(max_event_time.map_or(max, |current| current.max(max)));
-        }
+        range.include(leaf.range);
         logical_attributes = canonical_leaf_attributes(version)?;
         latest_meta = Some(version.meta.clone());
         appended_leaf = true;
     }
 
+    let RecordedRange {
+        min: min_event_time,
+        max: max_event_time,
+    } = range;
     let manifest = SeriesManifest::new(
         payload_kind,
         logical_count,
@@ -353,66 +365,27 @@ pub(crate) fn build_series_manifest(
 
     let mut leaf_hashes: Vec<ObjectHash> = Vec::new();
     let mut logical_count: u64 = 0;
-    let mut min_event_time: Option<i64> = None;
-    let mut max_event_time: Option<i64> = None;
+    let mut range = RecordedRange::default();
     let mut latest_meta: Option<VersionMeta> = None;
     let mut latest_raw_attrs: Option<String> = None;
 
     for v in versions {
-        let Some(leaf_hash) = v.logical_leaf_hash else {
-            // A leafless live version is only legitimate when it is truly
-            // empty (zero physical bytes): a metadata-only touch that
-            // carries no content of its own. A nonempty leafless row means
-            // `stamp_logical_leaf` was bypassed or failed silently upstream
-            // -- BLOCKER 3 requires this be treated as corruption here, not
-            // silently skipped, since silently skipping it would drop a
-            // real logical leaf from the series' identity without a trace.
-            if v.blob_size > 0 {
-                return Err(StewardError::DeltaLake(format!(
-                    "series version at timestamp {:?} is nonempty ({} bytes) but has no \
-                     logical_leaf_hash -- corrupt row (persisted-leaf invariant violated)",
-                    v.meta.timestamp, v.blob_size
-                )));
-            }
+        let Some(leaf) = v.leaf(payload_kind)? else {
             continue;
         };
-        match payload_kind {
-            PayloadKind::Table if v.schema_fingerprint.is_none() => {
-                return Err(StewardError::DeltaLake(
-                    "leaf-bearing table series version has no series_schema_fingerprint"
-                        .to_string(),
-                ));
-            }
-            PayloadKind::File if v.schema_fingerprint.is_some() => {
-                return Err(StewardError::DeltaLake(
-                    "leaf-bearing file series version must not carry a series_schema_fingerprint"
-                        .to_string(),
-                ));
-            }
-            _ => {}
-        }
-        leaf_hashes.push(leaf_hash);
-        let count = v.logical_count.ok_or_else(|| {
-            StewardError::DeltaLake(
-                "series version has a logical_leaf_hash but no logical_count".to_string(),
-            )
-        })?;
-        let count = u64::try_from(count).map_err(|_| {
-            StewardError::DeltaLake("series version has a negative logical_count".to_string())
-        })?;
-        logical_count = logical_count.checked_add(count).ok_or_else(|| {
+        leaf_hashes.push(leaf.id);
+        logical_count = logical_count.checked_add(leaf.count).ok_or_else(|| {
             StewardError::DeltaLake("series logical_count aggregate overflow".to_string())
         })?;
-        if let Some(min) = v.meta.min_event_time {
-            min_event_time = Some(min_event_time.map_or(min, |cur: i64| cur.min(min)));
-        }
-        if let Some(max) = v.meta.max_event_time {
-            max_event_time = Some(max_event_time.map_or(max, |cur: i64| cur.max(max)));
-        }
+        range.include(leaf.range);
         latest_meta = Some(v.meta.clone());
         latest_raw_attrs = v.raw_extended_attributes.clone();
     }
 
+    let RecordedRange {
+        min: min_event_time,
+        max: max_event_time,
+    } = range;
     let merkle_frontier = MerkleFrontier::from_leaves(&leaf_hashes);
     let logical_attributes = match &latest_raw_attrs {
         Some(json) => Some(
@@ -541,50 +514,20 @@ pub(super) fn build_series_segment_pack(
             prefix_frontier.leaf_count()
         )));
     }
-    let leaf_versions = versions
-        .iter()
-        .filter(|version| version.logical_leaf_hash.is_some())
-        .collect::<Vec<_>>();
-    if leaf_versions.is_empty() {
-        return Err(StewardError::Content(
-            "cannot build a series segment without a logical leaf".to_string(),
-        ));
-    }
-
-    let mut range_leaf_hashes = Vec::with_capacity(leaf_versions.len());
-    let mut object_spans = Vec::with_capacity(leaf_versions.len());
-    let mut leaf_descriptors = Vec::with_capacity(leaf_versions.len());
+    let mut range_leaf_hashes = Vec::with_capacity(versions.len());
+    let mut object_spans = Vec::with_capacity(versions.len());
+    let mut leaf_descriptors = Vec::with_capacity(versions.len());
     let mut logical_cursor: u64 = 0;
     let mut physical_byte_count: u64 = 0;
-    for v in &leaf_versions {
-        let leaf_hash = v.logical_leaf_hash.ok_or_else(|| {
-            StewardError::Content(
-                "internal: a version filtered for Some(logical_leaf_hash) above lost it -- \
-                 corrupt SeriesPackMaterial"
-                    .to_string(),
-            )
-        })?;
-        let logical_count = v.logical_count.ok_or_else(|| {
-            StewardError::Content(
-                "leaf-bearing series version has a logical_leaf_hash but no logical_count"
-                    .to_string(),
-            )
-        })?;
-        let logical_count = u64::try_from(logical_count).map_err(|_| {
-            StewardError::Content("series version logical_count is negative".to_string())
-        })?;
+    for v in versions {
+        let Some(leaf) = v.leaf(manifest.payload_kind())? else {
+            continue;
+        };
         let attrs = canonical_leaf_attributes(v)?;
-        let descriptor = sync_store::content::PackLeafDescriptor::new_with_leaf_hash_and_schema(
-            leaf_hash,
-            logical_count,
-            v.schema_fingerprint,
-            v.meta.min_event_time,
-            v.meta.max_event_time,
-            attrs,
-        )
-        .map_err(StewardError::Content)?;
-        range_leaf_hashes.push(leaf_hash);
-        let logical_end = logical_cursor.checked_add(logical_count).ok_or_else(|| {
+        let descriptor = sync_store::content::PackLeafDescriptor::from_leaf(leaf, attrs)
+            .map_err(StewardError::Content)?;
+        range_leaf_hashes.push(leaf.id);
+        let logical_end = logical_cursor.checked_add(leaf.count).ok_or_else(|| {
             StewardError::Content("series logical object span overflow".to_string())
         })?;
         let physical_end = physical_byte_count
@@ -607,6 +550,11 @@ pub(super) fn build_series_segment_pack(
         leaf_descriptors.push(descriptor);
     }
 
+    if range_leaf_hashes.is_empty() {
+        return Err(StewardError::Content(
+            "cannot build a series segment without a logical leaf".to_string(),
+        ));
+    }
     let range_leaf_count = u64::try_from(range_leaf_hashes.len())
         .map_err(|_| StewardError::Content("series segment leaf count exceeds u64".to_string()))?;
     let leaf_end = leaf_start

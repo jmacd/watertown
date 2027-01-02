@@ -95,11 +95,7 @@ const OBJECT_SPAN_WIRE_BYTES: usize = 32 + 8 + 8 + 8 + 8;
 /// (via [`PackIndex::decode`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackLeafDescriptor {
-    logical_leaf_hash: ObjectHash,
-    logical_count: u64,
-    schema_fingerprint: Option<ObjectHash>,
-    min_event_time: Option<i64>,
-    max_event_time: Option<i64>,
+    leaf: series_core::RecordedLeaf<ObjectHash>,
     logical_attributes: Option<Vec<u8>>,
 }
 
@@ -118,15 +114,14 @@ impl PackLeafDescriptor {
         max_event_time: Option<i64>,
         logical_attributes: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        validate_descriptor(logical_count, &logical_attributes)?;
-        Ok(Self {
+        Self::new_with_leaf_hash_and_schema(
             logical_leaf_hash,
             logical_count,
-            schema_fingerprint: None,
+            None,
             min_event_time,
             max_event_time,
             logical_attributes,
-        })
+        )
     }
 
     /// Construct a descriptor for the v4 pack codec, carrying its logical
@@ -139,21 +134,52 @@ impl PackLeafDescriptor {
         max_event_time: Option<i64>,
         logical_attributes: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        validate_descriptor(logical_count, &logical_attributes)?;
+        Self::from_leaf(
+            series_core::RecordedLeaf {
+                id: logical_leaf_hash,
+                count: logical_count,
+                schema: schema_fingerprint,
+                range: series_core::RecordedRange {
+                    min: min_event_time,
+                    max: max_event_time,
+                },
+            },
+            logical_attributes,
+        )
+    }
+
+    /// Attach canonical attributes to the writer's recorded leaf.
+    pub fn from_leaf(
+        leaf: series_core::RecordedLeaf<ObjectHash>,
+        logical_attributes: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        validate_descriptor(leaf.count, &logical_attributes)?;
         Ok(Self {
-            logical_leaf_hash,
-            logical_count,
-            schema_fingerprint,
-            min_event_time,
-            max_event_time,
+            leaf,
             logical_attributes,
         })
+    }
+
+    /// Logical facts shared with local membership, independent of object spans.
+    #[must_use]
+    pub fn leaf(&self) -> &series_core::RecordedLeaf<ObjectHash> {
+        &self.leaf
+    }
+
+    /// Aggregate recorded endpoints, including independently missing bounds.
+    #[must_use]
+    pub fn recorded_range(descriptors: &[Self]) -> series_core::RecordedRange {
+        let mut range = series_core::RecordedRange::default();
+        for descriptor in descriptors {
+            range.include(descriptor.leaf.range);
+        }
+        range
     }
 
     /// Return a clone carrying `schema_fingerprint`.
     pub fn with_schema_fingerprint(&self, schema_fingerprint: ObjectHash) -> Self {
         let mut descriptor = self.clone();
-        descriptor.schema_fingerprint = Some(schema_fingerprint);
+        descriptor.leaf.schema = Some(schema_fingerprint);
         descriptor
     }
 
@@ -161,20 +187,20 @@ impl PackLeafDescriptor {
     #[must_use]
     pub fn with_logical_leaf_hash(&self, logical_leaf_hash: ObjectHash) -> Self {
         let mut descriptor = self.clone();
-        descriptor.logical_leaf_hash = logical_leaf_hash;
+        descriptor.leaf.id = logical_leaf_hash;
         descriptor
     }
 
     /// This leaf's logical identity hash.
     #[must_use]
     pub fn logical_leaf_hash(&self) -> ObjectHash {
-        self.logical_leaf_hash
+        self.leaf.id
     }
 
     /// This leaf's logical row (table) or byte (file) count.
     #[must_use]
     pub fn logical_count(&self) -> u64 {
-        self.logical_count
+        self.leaf.count
     }
 
     /// The schema fingerprint intrinsically carried by a v3 descriptor.
@@ -182,19 +208,19 @@ impl PackLeafDescriptor {
     /// Table descriptors carry `Some`; file descriptors carry `None`.
     #[must_use]
     pub fn schema_fingerprint(&self) -> Option<ObjectHash> {
-        self.schema_fingerprint
+        self.leaf.schema
     }
 
     /// This leaf's minimum event time, if it carried one.
     #[must_use]
     pub fn min_event_time(&self) -> Option<i64> {
-        self.min_event_time
+        self.leaf.range.min
     }
 
     /// This leaf's maximum event time, if it carried one.
     #[must_use]
     pub fn max_event_time(&self) -> Option<i64> {
-        self.max_event_time
+        self.leaf.range.max
     }
 
     /// This leaf's canonical logical attributes bytes, if any were set.
@@ -204,9 +230,9 @@ impl PackLeafDescriptor {
     }
 
     fn encode_into(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(self.logical_leaf_hash.as_bytes());
-        buf.extend_from_slice(&self.logical_count.to_le_bytes());
-        match self.schema_fingerprint {
+        buf.extend_from_slice(self.leaf.id.as_bytes());
+        buf.extend_from_slice(&self.leaf.count.to_le_bytes());
+        match self.leaf.schema {
             Some(fingerprint) => push_len_prefixed(buf, fingerprint.as_bytes()),
             None => push_len_prefixed(buf, &[]),
         }
@@ -215,17 +241,17 @@ impl PackLeafDescriptor {
 
     fn encode_bounds_and_attributes(&self, buf: &mut Vec<u8>) {
         let mut flags = 0u8;
-        if self.min_event_time.is_some() {
+        if self.leaf.range.min.is_some() {
             flags |= LEAF_HAS_MIN;
         }
-        if self.max_event_time.is_some() {
+        if self.leaf.range.max.is_some() {
             flags |= LEAF_HAS_MAX;
         }
         buf.push(flags);
-        if let Some(v) = self.min_event_time {
+        if let Some(v) = self.leaf.range.min {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        if let Some(v) = self.max_event_time {
+        if let Some(v) = self.leaf.range.max {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         match &self.logical_attributes {
@@ -1142,17 +1168,7 @@ pub fn verify_complete_pack_against_manifest(
             manifest.logical_count()
         ));
     }
-    let mut min: Option<i64> = None;
-    let mut max: Option<i64> = None;
-    for descriptor in pack.leaf_descriptors() {
-        if let Some(value) = descriptor.min_event_time() {
-            min = Some(min.map_or(value, |current| current.min(value)));
-        }
-        if let Some(value) = descriptor.max_event_time() {
-            max = Some(max.map_or(value, |current| current.max(value)));
-        }
-    }
-    if min != manifest.min_event_time() || max != manifest.max_event_time() {
+    if PackLeafDescriptor::recorded_range(pack.leaf_descriptors()) != manifest.recorded_range() {
         return Err("complete pack aggregate event bounds disagree with the manifest".to_string());
     }
     let attributes = pack

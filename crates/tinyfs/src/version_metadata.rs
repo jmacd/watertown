@@ -206,6 +206,52 @@ impl Contribution {
 }
 
 impl crate::FileVersionInfo {
+    /// A legacy table has no identity triple. A partial triple is a damaged
+    /// native record, never permission to treat the table as legacy.
+    pub fn table_leaf(&self, id: crate::FileID) -> Result<Option<crate::RecordedLeaf<&str>>> {
+        let Some(metadata) = self.extended_metadata.as_ref() else {
+            return Ok(None);
+        };
+        let (hash, count, fingerprint) = match (
+            metadata.logical_leaf_hash.as_deref(),
+            metadata.logical_count,
+            metadata.series_schema_fingerprint.as_deref(),
+        ) {
+            (None, None, None) => return Ok(None),
+            (Some(hash), Some(count), Some(schema)) if count > 0 => (hash, count, schema),
+            _ => {
+                return Err(Error::Other(format!(
+                    "table {id} record {} has incomplete native-v2 logical leaf metadata",
+                    self.record_name()
+                )));
+            }
+        };
+        for (field, value) in [
+            ("logical leaf hash", hash),
+            ("series schema fingerprint", fingerprint),
+        ] {
+            if value.len() != 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::Other(format!(
+                    "table {id} record {} has invalid {field} {value:?}",
+                    self.record_name()
+                )));
+            }
+        }
+        Ok(Some(crate::RecordedLeaf {
+            id: hash,
+            count,
+            schema: Some(fingerprint),
+            range: crate::RecordedRange {
+                min: metadata.min_event_time,
+                max: metadata.max_event_time,
+            },
+        }))
+    }
+
     /// The bounds storage recorded for this version, taken as its rows' range.
     #[must_use]
     pub fn recorded_contribution(&self) -> Contribution {
