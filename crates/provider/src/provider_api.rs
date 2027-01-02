@@ -651,6 +651,10 @@ impl Provider {
             .provider_context
             .as_ref()
             .expect("version listing requires ProviderContext");
+        let generation = context
+            .persistence
+            .coherence_state()
+            .map(|s| s.generation());
         // A listing that wrote format sidecars cannot stand in for one that
         // did not, so the key records which kind it is.
         let key = |url: &Url, node_path: &tinyfs::NodePath| {
@@ -661,9 +665,15 @@ impl Provider {
                 node_path.id()
             )
         };
+        let needs_projection = |node: &tinyfs::NodePath| {
+            format_provider.is_some() || node.id().entry_type().is_dynamic()
+        };
         let mut discovered: Vec<Option<Records>> = sources
             .iter()
             .map(|(url, node_path)| {
+                if !needs_projection(node_path) {
+                    return None;
+                }
                 context
                     .get_transaction_memo::<Records>(&key(url, node_path))
                     .map(|records| (*records).clone())
@@ -676,12 +686,11 @@ impl Provider {
             .map(|((_, node_path), _)| node_path.id())
             .filter(|id| !id.entry_type().is_dynamic())
             .collect();
-        let mut listed = self
-            .version_persistence()
-            .list_files_versions(&persisted)
+        let mut listed = crate::version_cache::LiveVersions::load_many(context, &persisted)
             .await
             .map_err(|e| Error::InvalidUrl(format!("Failed to list versions: {}", e)))?
-            .into_iter();
+            .into_iter()
+            .map(|live| Arc::unwrap_or_clone(live).into_versions());
 
         for ((url, node_path), slot) in sources.iter().zip(&mut discovered) {
             if slot.is_some() {
@@ -725,7 +734,13 @@ impl Provider {
                 }
             };
             let records = (file_id.node_id(), versions);
-            context.set_transaction_memo(key(url, node_path), Arc::new(records.clone()))?;
+            if needs_projection(node_path) {
+                context.set_transaction_memo_at(
+                    key(url, node_path),
+                    Arc::new(records.clone()),
+                    generation,
+                )?;
+            }
             *slot = Some(records);
         }
         Ok(discovered
@@ -1108,23 +1123,24 @@ impl Provider {
             } else if id.entry_type() == tinyfs::EntryType::TablePhysicalSeries
                 || (format.is_some() && id.entry_type() == tinyfs::EntryType::FilePhysicalSeries)
             {
-                let versions =
-                    context
-                        .persistence
-                        .list_file_versions(id)
-                        .await
-                        .map_err(|error| {
-                            Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
-                        })?;
+                let versions = crate::version_cache::LiveVersions::load(context, id)
+                    .await
+                    .map_err(|error| {
+                        Error::InvalidUrl(format!("Event-time metadata for {id}: {error}"))
+                    })?;
                 if crate::contribution::ContributionRule::for_scheme(url.scheme())
-                    .proves_empty_series(&versions)
+                    .proves_empty_series(versions.as_slice())
                 {
                     continue; // This file contributes no rows to the common axis.
                 }
                 let mut column = None;
-                for version in versions.into_iter().filter(|version| version.size > 0) {
+                for version in versions
+                    .as_slice()
+                    .iter()
+                    .filter(|version| version.size > 0)
+                {
                     if format.is_some()
-                        && crate::format_cache::version_max_event_time(&version).is_none()
+                        && crate::format_cache::version_max_event_time(version).is_none()
                     {
                         // Unindexed legacy versions cannot be pruned anyway.
                         continue;
@@ -1146,7 +1162,7 @@ impl Provider {
                             && let Some(hint) =
                                 crate::format::jsonlogs::legacy_bounds::candidate_column(attributes)
                         {
-                            legacy.push((hint.map(str::to_owned), version));
+                            legacy.push((hint.map(str::to_owned), version.clone()));
                             continue;
                         }
                         return Ok(None);

@@ -412,7 +412,7 @@ async fn with_index<T>(
                                     context,
                                     file_id,
                                     Some(contract),
-                                    versions,
+                                    &versions,
                                     context.cache_dir(),
                                 )
                                 .await
@@ -541,7 +541,7 @@ impl Footers {
         context: &ProviderContext,
         file_id: FileID,
         event_time: Option<&EventTimeContract>,
-        versions: Vec<FileVersionInfo>,
+        versions: &[FileVersionInfo],
         cache: Option<&std::path::Path>,
     ) -> Result<()> {
         let mut indices: HashMap<_, _> = self
@@ -555,7 +555,7 @@ impl Footers {
             let (schema, rows, range) = version_footer(
                 Arc::clone(&context.persistence),
                 file_id,
-                &version,
+                version,
                 event_time,
             )
             .await?;
@@ -564,7 +564,7 @@ impl Footers {
                 self.schemas.push(schema);
                 index
             });
-            let identity = check_leaf(&version, file_id, rows)?.map_or_else(
+            let identity = check_leaf(version, file_id, rows)?.map_or_else(
                 || Arc::from(format!("legacy:{file_id}@{}", version.record_name())),
                 Arc::from,
             );
@@ -577,7 +577,7 @@ impl Footers {
                 },
                 hint: RecordHint {
                     record: version.record_name(),
-                    blob: version.blake3,
+                    blob: version.blake3.clone(),
                 },
             });
             self.fresh += 1;
@@ -647,14 +647,13 @@ async fn capture_footers(
     event_time: Option<&EventTimeContract>,
     identity: Option<&str>,
 ) -> Result<Footers> {
-    let versions = context
-        .persistence
-        .list_file_versions(file_id)
+    let live = crate::version_cache::LiveVersions::load(context, file_id)
         .await
         .map_err(external_error)?;
+    let versions = live.as_slice();
     if let Some(identity) = identity {
         context
-            .verify_table_members(file_id, identity, &versions)
+            .verify_table_members(file_id, identity, versions)
             .map_err(external_error)?;
     }
     let mut footers = Footers::default();

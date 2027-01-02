@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use tinyfs::FileVersionInfo;
+use tinyfs::{FileID, FileVersionInfo, ProviderContext};
 
 mod summary;
 pub use crate::cache_identity::Recipe;
@@ -90,6 +90,62 @@ pub struct LiveVersions {
 }
 
 impl LiveVersions {
+    /// Complete raw membership is shared across query plans. A selected
+    /// suffix, a format projection and a latest-version probe never fill it.
+    pub(crate) async fn load(context: &ProviderContext, id: FileID) -> tinyfs::Result<Arc<Self>> {
+        Ok(Self::load_many(context, &[id]).await?.remove(0))
+    }
+
+    pub(crate) async fn load_many(
+        context: &ProviderContext,
+        ids: &[FileID],
+    ) -> tinyfs::Result<Vec<Arc<Self>>> {
+        let state = context.persistence.coherence_state();
+        let generation = state.as_ref().map(|state| state.generation());
+        let key = |id: FileID| format!("live-versions:{id}");
+        let mut found = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let std::collections::hash_map::Entry::Vacant(slot) = found.entry(id) {
+                let known = generation.and_then(|_| context.get_transaction_memo::<Self>(&key(id)));
+                if known.is_none() {
+                    missing.push(id);
+                }
+                _ = slot.insert(known);
+            }
+        }
+        let lists = match missing.as_slice() {
+            [] => Vec::new(),
+            [id] => vec![context.persistence.list_file_versions(*id).await?],
+            ids => context.persistence.list_files_versions(ids).await?,
+        };
+        if lists.len() != missing.len() {
+            return Err(tinyfs::Error::Other(format!(
+                "received {} version lists for {} files",
+                lists.len(),
+                missing.len()
+            )));
+        }
+        for (id, versions) in missing.into_iter().zip(lists) {
+            let live = Arc::new(Self::from_persistence(id.node_id(), versions));
+            if generation.is_some() {
+                context.set_transaction_memo_at(key(id), live.clone(), generation)?;
+            }
+            _ = found.insert(id, Some(live));
+        }
+        if let Some((state, generation)) = state.zip(generation) {
+            state.ensure_generation(generation)?;
+        }
+        Ok(ids
+            .iter()
+            .map(|id| found[id].as_ref().expect("listed once").clone())
+            .collect())
+    }
+
+    pub(crate) fn into_versions(self) -> Vec<FileVersionInfo> {
+        self.versions
+    }
+
     /// Build from the result of a `list_file_versions` call.
     ///
     /// For reconciliation, `versions` must include every live version that

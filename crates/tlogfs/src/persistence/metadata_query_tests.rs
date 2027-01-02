@@ -1014,6 +1014,97 @@ async fn object_store_version_reads_resolve_record_once() {
 }
 
 #[tokio::test]
+async fn sql_and_event_time_share_only_complete_live_membership()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provider::query_foundation_adapter::capture_tinyfs_snapshot;
+    use query_foundation::{overlap::OverlapPolicy, snapshot::EventTimeContract};
+    use tinyfs::arrow::ParquetExt;
+
+    let (_dir, mut persistence, _) = fixture().await;
+    let name = "/readings.series";
+    let batch = |value: i64| {
+        arrow::record_batch::RecordBatch::try_from_iter([(
+            "timestamp",
+            Arc::new(Int64Array::from(vec![value])) as arrow::array::ArrayRef,
+        )])
+    };
+    let tx = persistence.begin_test().await?;
+    let root = tx.root().await?;
+    for value in [10, 20] {
+        _ = root
+            .write_series_from_batch(name, &batch(value)?, None)
+            .await?;
+    }
+    let id = root.get_node_path(name).await?.id();
+    tx.commit_test().await?;
+
+    let tx = persistence.begin_test().await?;
+    let state = tx.state()?;
+    let context = state.as_provider_context();
+    let scans = record_scans(&state).await;
+    let latest = provider::create_latest_table_provider(id, &context).await?;
+    assert_eq!(
+        context
+            .datafusion_session
+            .read_table(latest)?
+            .count()
+            .await?,
+        1
+    );
+    scans.lock().expect("scans").clear();
+    let capture = async || {
+        capture_tinyfs_snapshot(
+            &context,
+            id,
+            "live",
+            batch(10)?.schema(),
+            Some(EventTimeContract::new("timestamp")),
+            OverlapPolicy::PreserveAll,
+        )
+        .await
+    };
+    let listings = || {
+        scans
+            .lock()
+            .expect("scans")
+            .iter()
+            .filter(|scan| {
+                scan.columns
+                    .iter()
+                    .any(|column| column == "logical_leaf_hash")
+                    && !scan.columns.iter().any(|column| column == "content")
+                    && !scan.filters.contains("version")
+            })
+            .count()
+    };
+    let first = capture().await?;
+    assert_eq!(first.snapshot().chunks().len(), 2);
+    let sql = provider::create_listing_table_provider(id, &state.as_provider_context()).await?;
+    assert_eq!(
+        context.datafusion_session.read_table(sql)?.count().await?,
+        2
+    );
+    assert_eq!(listings(), 1);
+
+    _ = tx
+        .root()
+        .await?
+        .write_series_from_batch(name, &batch(15)?, None)
+        .await?;
+    assert!(first.latest_by_event_time(None).await.is_err());
+    let sql = provider::create_listing_table_provider(id, &context).await?;
+    assert_eq!(
+        context.datafusion_session.read_table(sql)?.count().await?,
+        3
+    );
+    let second = capture().await?;
+    assert_eq!(second.snapshot().chunks().len(), 3);
+    assert_eq!(second.latest_by_event_time(None).await?, batch(20)?);
+    assert_eq!(listings(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn append_preserves_committed_parquet_footer() -> Result<(), Box<dyn std::error::Error>> {
     use datafusion::datasource::listing::ListingTableUrl;
     use object_store::{ObjectStore, ObjectStoreExt, path::Path};

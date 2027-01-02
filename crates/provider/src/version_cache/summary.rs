@@ -219,13 +219,14 @@ where
                     "table summary {name} for {id}: cannot extend the saved fold; replaying"
                 );
             }
-            let versions = context.persistence.list_file_versions(id).await?;
+            let live = super::LiveVersions::load(context, id).await?;
+            let versions = live.as_slice();
             stats.versions += versions.len();
             let prefix = match identity.as_deref() {
-                Some(key) => RowPrefix::capture(id, key, &versions)?.map(Prefix::Rows),
+                Some(key) => RowPrefix::capture(id, key, versions)?.map(Prefix::Rows),
                 None => None,
             };
-            let frame = frame(context, id, &versions).await?;
+            let frame = frame(context, id, versions).await?;
             match fold(None, frame).await? {
                 Fold::Complete(value) => Ok((value, prefix)),
                 Fold::Replay => Err(tinyfs::Error::Other(format!(

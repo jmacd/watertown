@@ -273,13 +273,28 @@ impl ProviderContext {
         key: String,
         value: Arc<T>,
     ) -> Result<()> {
+        self.set_transaction_memo_at(key, value, self.current_generation()?)
+    }
+
+    /// Publish a value under the generation that supplied its inputs, even
+    /// when the operation that produced it crossed an await.
+    pub fn set_transaction_memo_at<T: std::any::Any + Send + Sync>(
+        &self,
+        key: String,
+        value: Arc<T>,
+        generation: Option<u64>,
+    ) -> Result<()> {
         let mut memo = self
             .transaction_memo
             .lock()
             .map_other_context("transaction memo mutex poisoned")?;
         // A transaction closing concurrently must either drain this entry or
         // reject it; it must never be inserted after the memo is drained.
-        let generation = self.current_generation()?;
+        if self.current_generation()? != generation {
+            return Err(crate::Error::Other(format!(
+                "stale transaction memo for {key}"
+            )));
+        }
         _ = memo.insert(key, (generation, value));
         Ok(())
     }

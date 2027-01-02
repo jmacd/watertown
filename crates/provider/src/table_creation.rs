@@ -20,6 +20,7 @@ use tinyfs::{FileID, ProviderContext};
 
 use crate::Result;
 use crate::recording_io::StoreTrace;
+use crate::version_cache::LiveVersions;
 use crate::{TableProviderKey, TableProviderOptions, VersionSelection};
 
 /// Create a TableProvider from a FileID with configurable options
@@ -66,48 +67,20 @@ pub async fn pruned_version_urls(
     context: &ProviderContext,
     bounds: tinyfs::SeriesReadBounds,
 ) -> Result<Option<Vec<String>>> {
-    let versions = context.persistence.list_file_versions(file_id).await?;
-    let trace = StoreTrace::for_session(context);
-    if let Some(t) = &trace {
-        t.selecting(file_id, &VersionSelection::AllVersions, bounds);
-    }
-    let mut retained = HashSet::new();
-    let mut urls = Vec::new();
-    for v in &versions {
-        if bounds.retains_version(v, v.recorded_contribution()) {
-            if trace.is_some() {
-                _ = retained.insert(v.record_name());
-            }
-            urls.push(crate::TinyFsPathBuilder::url_specific_version(
-                &file_id,
-                v.record_name(),
-            ));
-        }
-    }
-    let fallback = if urls.is_empty() {
-        versions.iter().max_by_key(|v| v.version)
-    } else {
-        None
-    };
-    if let Some(newest) = fallback {
-        urls.push(crate::TinyFsPathBuilder::url_specific_version(
-            &file_id,
-            newest.record_name(),
-        ));
-    }
-    if let Some(t) = trace {
-        for v in &versions {
-            let decision = if retained.contains(&v.record_name()) {
-                "retained"
-            } else if fallback.is_some_and(|newest| newest.record_name() == v.record_name()) {
-                "fallback"
-            } else {
-                "pruned"
-            };
-            _ = t.candidate(file_id, v, decision);
-        }
-    }
+    let live = LiveVersions::load(context, file_id).await?;
+    let urls: Vec<_> =
+        selected_versions(file_id, context, live.as_slice(), Inputs::Records, bounds)
+            .into_iter()
+            .filter(|input| input.retained)
+            .map(|input| input.url)
+            .collect();
     Ok(if urls.is_empty() { None } else { Some(urls) })
+}
+
+// A record listing includes empty entries; a Parquet scan requires bytes.
+enum Inputs<'a> {
+    Records,
+    Parquet(&'a VersionSelection),
 }
 
 struct SelectedVersion {
@@ -122,14 +95,21 @@ fn selected_versions(
     file_id: FileID,
     context: &ProviderContext,
     versions: &[tinyfs::FileVersionInfo],
-    selection: &VersionSelection,
+    inputs: Inputs<'_>,
     bounds: tinyfs::SeriesReadBounds,
 ) -> Vec<SelectedVersion> {
+    let selection = match inputs {
+        Inputs::Records => &VersionSelection::AllVersions,
+        Inputs::Parquet(selection) => selection,
+    };
     let trace = StoreTrace::for_session(context);
     if let Some(t) = &trace {
         t.selecting(file_id, selection, bounds);
     }
-    let mut selected: Vec<_> = versions.iter().filter(|version| version.size > 0).collect();
+    let mut selected: Vec<_> = versions
+        .iter()
+        .filter(|version| matches!(inputs, Inputs::Records) || version.size > 0)
+        .collect();
 
     match selection {
         VersionSelection::AllVersions => {}
@@ -294,27 +274,27 @@ async fn create_provider(
     }
 
     let selected_versions = if options.additional_urls.is_empty() {
-        let listed;
+        let live;
+        let latest;
         let versions = match membership {
             Some(versions) => versions,
+            None if options.version_selection == VersionSelection::LatestVersion => {
+                latest = context
+                    .persistence
+                    .latest_version_candidates(file_id)
+                    .await?;
+                &latest
+            }
             None => {
-                listed = match options.version_selection {
-                    VersionSelection::LatestVersion => {
-                        context
-                            .persistence
-                            .latest_version_candidates(file_id)
-                            .await?
-                    }
-                    _ => context.persistence.list_file_versions(file_id).await?,
-                };
-                &listed
+                live = LiveVersions::load(context, file_id).await?;
+                live.as_slice()
             }
         };
         Some(selected_versions(
             file_id,
             context,
             versions,
-            &options.version_selection,
+            Inputs::Parquet(&options.version_selection),
             options.bounds,
         ))
     } else {
