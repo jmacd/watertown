@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = ["sprintr"]
 members = [
+"crates/series-core",
 "crates/query-foundation",
 "crates/tinyfs",
 "crates/tlogfs",
@@ -38,6 +39,7 @@ hydrovu = { path = "crates/hydrovu" }
 gitpond = { path = "crates/gitpond" }
 provider = { path = "crates/provider" }
 query-foundation = { path = "crates/query-foundation" }
+series-core = { path = "crates/series-core" }
 utilities = { path = "crates/utilities" }
 sitegen = { path = "crates/sitegen" }
 sync-store = { path = "crates/sync-store" }

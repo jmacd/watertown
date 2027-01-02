@@ -30,7 +30,7 @@ use query_foundation::overlap::OverlapPolicy;
 use query_foundation::snapshot::{
     ChunkDescriptor, DatasetSnapshot, EventTimeContract, ObjectDescriptor, ObjectResolver,
 };
-use query_foundation::statistics::TimeInterval;
+use query_foundation::statistics::{RangeTree, TimeInterval};
 use serde::{Deserialize, Serialize};
 use tinyfs::arrow::parquet::StreamingSeriesWriter;
 use tinyfs::persistence::TableLeafResolver;
@@ -457,7 +457,7 @@ async fn with_index<T>(
 #[serde(deny_unknown_fields)]
 struct Footers {
     schemas: Vec<SchemaRef>,
-    roots: Vec<Page>,
+    tree: RangeTree<Page>,
     members: Vec<Member>,
     through: Option<u64>,
     #[serde(skip)]
@@ -470,7 +470,7 @@ struct Member {
     chunk_id: String,
     schema: usize,
     rows: u64,
-    range: Option<(i64, i64)>,
+    range: Option<TimeInterval>,
     hint: RecordHint,
 }
 
@@ -581,7 +581,7 @@ impl Footers {
                 },
                 schema,
                 rows,
-                range: range.map(|r| (r.min(), r.max())),
+                range,
             });
             self.fresh += 1;
             self.through = Some(version.version);
@@ -642,9 +642,7 @@ impl Member {
             object,
             Arc::clone(schema),
             self.rows,
-            self.range
-                .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
-                .transpose()?,
+            self.range,
         ))
     }
 }

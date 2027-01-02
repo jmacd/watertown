@@ -10,31 +10,23 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use query_foundation::snapshot::{ChunkDescriptor, EventTimeContract};
-use query_foundation::statistics::{LatestRows, TimeInterval};
+use query_foundation::statistics::{LatestRows, RangeNode, TimeInterval};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tinyfs::{FileID, ProviderContext};
 
 const PAGE_SIZE: usize = 64;
-type Range = Option<(i64, i64)>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Page {
     start: usize,
-    count: usize,
-    range: Range,
     digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Contents {
     Leaves(Vec<Member>),
-    Children([Page; 2]),
-}
-
-fn union(a: Range, b: Range) -> Range {
-    a.zip(b)
-        .map(|((lo, hi), (min, max))| (lo.min(min), hi.max(max)))
+    Children([RangeNode<Page>; 2]),
 }
 
 fn page_path(dir: &Path, hash: blake3::Hash) -> PathBuf {
@@ -42,22 +34,17 @@ fn page_path(dir: &Path, hash: blake3::Hash) -> PathBuf {
 }
 
 impl Page {
-    async fn write(
-        dir: &Path,
+    fn stage(
+        writes: &mut Vec<(blake3::Hash, Vec<u8>)>,
         start: usize,
-        count: usize,
-        range: Range,
         contents: Contents,
-    ) -> Result<Self> {
-        let bytes = serde_json::to_vec(&contents).map_err(external_error)?;
+    ) -> Result<Self, String> {
+        let bytes = serde_json::to_vec(&contents)
+            .map_err(|error| format!("encode range page at {start}: {error}"))?;
         let hash = blake3::hash(&bytes);
-        crate::version_cache::write_cache_bytes(&page_path(dir, hash), &bytes)
-            .await
-            .map_err(external_error)?;
+        writes.push((hash, bytes));
         Ok(Self {
             start,
-            count,
-            range,
             digest: hash.to_hex().to_string(),
         })
     }
@@ -89,7 +76,7 @@ impl Page {
 
 impl Footers {
     fn completed(&self) -> usize {
-        self.roots.last().map_or(0, |page| page.start + page.count)
+        self.tree.count() as usize * PAGE_SIZE
     }
 
     pub(super) fn len(&self) -> usize {
@@ -101,31 +88,28 @@ impl Footers {
             return Ok(());
         }
         let entries = std::mem::take(&mut self.members);
-        let range = entries.iter().map(|m| m.range).reduce(union).flatten();
-        let mut next = Page::write(
-            dir,
-            self.completed(),
-            entries.len(),
-            range,
-            Contents::Leaves(entries),
-        )
-        .await?;
-        while self
-            .roots
-            .last()
-            .is_some_and(|page| page.count == next.count)
-        {
-            let left = self.roots.pop().expect("equal-size tree");
-            next = Page::write(
-                dir,
-                left.start,
-                left.count + next.count,
-                union(left.range, next.range),
-                Contents::Children([left, next]),
-            )
-            .await?;
+        let range = entries
+            .iter()
+            .map(|m| m.range)
+            .reduce(TimeInterval::cover)
+            .flatten();
+        let mut writes = Vec::new();
+        let address = Page::stage(&mut writes, self.completed(), Contents::Leaves(entries))
+            .map_err(DataFusionError::Execution)?;
+        self.tree
+            .append(RangeNode { range, address }, |children| {
+                Page::stage(
+                    &mut writes,
+                    children[0].address.start,
+                    Contents::Children(children),
+                )
+            })
+            .map_err(DataFusionError::Execution)?;
+        for (hash, bytes) in writes {
+            crate::version_cache::write_cache_bytes(&page_path(dir, hash), &bytes)
+                .await
+                .map_err(external_error)?;
         }
-        self.roots.push(next);
         Ok(())
     }
 
@@ -138,7 +122,7 @@ impl Footers {
         let resolver = self.resolver(context, id, contract)?;
         let saved = self.len() - self.fresh;
         let mut chunks = Vec::with_capacity(self.len());
-        let mut stack: Vec<_> = self.roots.into_iter().rev().collect();
+        let mut stack: Vec<_> = self.tree.into_roots().into_iter().rev().collect();
         let mut append = |members: Vec<Member>| -> Result<()> {
             for member in members {
                 let position = chunks.len();
@@ -148,7 +132,7 @@ impl Footers {
             Ok(())
         };
         while let Some(page) = stack.pop() {
-            match page.read(context).await? {
+            match page.address.read(context).await? {
                 None => return Ok(None),
                 Some(Contents::Children(children)) => stack.extend(children.into_iter().rev()),
                 Some(Contents::Leaves(members)) => append(members)?,
@@ -178,10 +162,10 @@ impl Footers {
         let mut pages = 0u64;
         let mut selected = 0u64;
         let start = self.completed();
-        for page in self.roots {
-            Candidate::Page(page).enqueue(&mut search)?;
+        for page in self.tree.into_roots() {
+            search.consider(Candidate::Page(page.address), page.range);
         }
-        enqueue_members(&mut search, start, self.members)?;
+        enqueue_members(&mut search, start, self.members);
         while let Some(candidate) = search.next_candidate() {
             match candidate {
                 Candidate::Page(page) => {
@@ -190,11 +174,11 @@ impl Footers {
                         None => return Ok(None),
                         Some(Contents::Children(children)) => {
                             for child in children {
-                                Candidate::Page(child).enqueue(&mut search)?;
+                                search.consider(Candidate::Page(child.address), child.range);
                             }
                         }
                         Some(Contents::Leaves(members)) => {
-                            enqueue_members(&mut search, page.start, members)?;
+                            enqueue_members(&mut search, page.start, members);
                         }
                     }
                 }
@@ -228,31 +212,11 @@ enum Candidate {
     Leaf(usize, Member),
 }
 
-fn enqueue_members(
-    search: &mut LatestRows<'_, Candidate>,
-    start: usize,
-    members: Vec<Member>,
-) -> Result<()> {
+fn enqueue_members(search: &mut LatestRows<'_, Candidate>, start: usize, members: Vec<Member>) {
     for (i, member) in members.into_iter().enumerate() {
         if member.rows > 0 {
-            Candidate::Leaf(start + i, member).enqueue(search)?;
+            let range = member.range;
+            search.consider(Candidate::Leaf(start + i, member), range);
         }
-    }
-    Ok(())
-}
-
-impl Candidate {
-    fn enqueue(self, search: &mut LatestRows<'_, Self>) -> Result<()> {
-        let range = match &self {
-            Candidate::Page(page) => page.range,
-            Candidate::Leaf(_, member) => member.range,
-        };
-        search.consider(
-            self,
-            range
-                .map(|(lo, hi)| TimeInterval::try_new(lo, hi))
-                .transpose()?,
-        );
-        Ok(())
     }
 }

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2027 Caspar Water Company
+#
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "series-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords.workspace = true
+description = "Ordered series structures shared by storage, replication and queries"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

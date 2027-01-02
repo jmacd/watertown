@@ -15,26 +15,69 @@ use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use series_core::Frontier;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-#[derive(Debug, Default)]
-pub(crate) struct RangeIndex {
-    nodes: Vec<Node>,
-    // One complete tree per occupied bit of the nonempty chunk count.
-    roots: Vec<Option<usize>>,
+/// A conservative range and the address of the subtree it describes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RangeNode<T> {
+    pub range: Option<TimeInterval>,
+    pub address: T,
 }
 
-#[derive(Debug)]
-struct Node {
-    range: Option<TimeInterval>,
-    entry: Entry,
+/// Both resident nodes and immutable pages use this tree. Only the operation
+/// that stores a pair of children depends on the representation.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RangeTree<T>(Frontier<RangeNode<T>>);
+
+impl<T> Default for RangeTree<T> {
+    fn default() -> Self {
+        Self(Frontier::default())
+    }
+}
+
+impl<T: Clone> RangeTree<T> {
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.0.count()
+    }
+
+    #[must_use]
+    pub fn roots(&self) -> &[RangeNode<T>] {
+        self.0.roots()
+    }
+
+    #[must_use]
+    pub fn into_roots(self) -> Vec<RangeNode<T>> {
+        self.0.into_roots()
+    }
+
+    pub fn append(
+        &mut self,
+        leaf: RangeNode<T>,
+        mut store: impl FnMut([RangeNode<T>; 2]) -> Result<T, String>,
+    ) -> Result<(), String> {
+        self.0.append(leaf, |left, right| {
+            Ok(RangeNode {
+                range: TimeInterval::cover(left.range, right.range),
+                address: store([left.clone(), right])?,
+            })
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RangeIndex {
+    nodes: Vec<Entry>,
+    tree: RangeTree<usize>,
 }
 
 #[derive(Debug)]
 enum Entry {
     Version(usize),
-    Children(usize, usize),
+    Children([RangeNode<usize>; 2]),
 }
 
 impl RangeIndex {
@@ -50,31 +93,17 @@ impl RangeIndex {
         if chunk.logical_count() == 0 {
             return;
         }
-        let mut right = self.nodes.len();
-        self.nodes.push(Node {
+        let leaf = RangeNode {
             range: chunk.event_time_bounds(),
-            entry: Entry::Version(position),
-        });
-        for root in &mut self.roots {
-            let Some(left) = root.take() else {
-                *root = Some(right);
-                return;
-            };
-            // An unknown child prevents pruning the parent, not its sibling.
-            let range = self.nodes[left]
-                .range
-                .zip(self.nodes[right].range)
-                .map(|(a, b)| TimeInterval {
-                    min: a.min().min(b.min()),
-                    max: a.max().max(b.max()),
-                });
-            self.nodes.push(Node {
-                range,
-                entry: Entry::Children(left, right),
-            });
-            right = self.nodes.len() - 1;
-        }
-        self.roots.push(Some(right));
+            address: self.nodes.len(),
+        };
+        self.nodes.push(Entry::Version(position));
+        self.tree
+            .append(leaf, |children| {
+                self.nodes.push(Entry::Children(children));
+                Ok(self.nodes.len() - 1)
+            })
+            .expect("a slice of chunks fits in the range frontier");
     }
 
     fn search<'a>(&'a self, chunks: &'a [ChunkDescriptor], bounds: QueryBounds) -> Search<'a> {
@@ -83,7 +112,7 @@ impl RangeIndex {
             chunks,
             queue: RangeQueue::new(bounds),
         };
-        for &root in self.roots.iter().flatten() {
+        for &root in self.tree.roots() {
             search.consider(root);
         }
         search
@@ -320,22 +349,21 @@ impl<'a, T> LatestRows<'a, T> {
 }
 
 struct Search<'a> {
-    nodes: &'a [Node],
+    nodes: &'a [Entry],
     chunks: &'a [ChunkDescriptor],
     queue: RangeQueue,
 }
 
 impl<'a> Search<'a> {
-    fn consider(&mut self, index: usize) {
-        _ = self.queue.consider(index, self.nodes[index].range);
+    fn consider(&mut self, node: RangeNode<usize>) {
+        _ = self.queue.consider(node.address, node.range);
     }
 
     fn next_candidate(&mut self, best: Option<i64>) -> Option<&'a ChunkDescriptor> {
         while let Some(index) = self.queue.next_candidate(best) {
-            let node = &self.nodes[index];
-            match node.entry {
+            match self.nodes[index] {
                 Entry::Version(position) => return Some(&self.chunks[position]),
-                Entry::Children(left, right) => {
+                Entry::Children([left, right]) => {
                     self.consider(left);
                     self.consider(right);
                 }

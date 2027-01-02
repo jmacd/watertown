@@ -119,12 +119,6 @@ fn interior_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FrontierPeak {
-    count: u64,
-    hash: ObjectHash,
-}
-
 /// Compact append frontier for an ordered logical-series Merkle tree.
 ///
 /// The peaks are the left-to-right perfect subtrees selected by the set bits
@@ -134,8 +128,7 @@ struct FrontierPeak {
 /// folding the peaks right-to-left.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MerkleFrontier {
-    leaf_count: u64,
-    peaks: Vec<FrontierPeak>,
+    tree: series_core::Frontier<ObjectHash>,
 }
 
 impl MerkleFrontier {
@@ -166,70 +159,35 @@ impl MerkleFrontier {
     /// `peak_hashes` must contain exactly one hash for every set bit in
     /// `leaf_count`, ordered by descending subtree size.
     pub fn from_peak_hashes(leaf_count: u64, peak_hashes: Vec<ObjectHash>) -> Result<Self, String> {
-        let counts = frontier_peak_counts(leaf_count);
-        if counts.len() != peak_hashes.len() {
-            return Err(format!(
-                "series Merkle frontier for {leaf_count} leaves needs {} peak(s), got {}",
-                counts.len(),
-                peak_hashes.len()
-            ));
-        }
         Ok(Self {
-            leaf_count,
-            peaks: counts
-                .into_iter()
-                .zip(peak_hashes)
-                .map(|(count, hash)| FrontierPeak { count, hash })
-                .collect(),
+            tree: series_core::Frontier::from_roots(leaf_count, peak_hashes)
+                .map_err(|error| format!("series Merkle {error}"))?,
         })
     }
 
     /// Number of logical leaves represented by this frontier.
     #[must_use]
     pub fn leaf_count(&self) -> u64 {
-        self.leaf_count
+        self.tree.count()
     }
 
     /// Canonical left-to-right peak hashes, largest subtree first.
     #[must_use]
     pub fn peak_hashes(&self) -> Vec<ObjectHash> {
-        self.peaks.iter().map(|peak| peak.hash).collect()
+        self.tree.roots().to_vec()
     }
 
     /// Append one logical leaf hash.
     pub fn append(&mut self, leaf: ObjectHash) -> Result<(), String> {
-        let next_count = self
-            .leaf_count
-            .checked_add(1)
-            .ok_or_else(|| "series Merkle frontier leaf count overflow".to_string())?;
-        let mut carry = FrontierPeak {
-            count: 1,
-            hash: ObjectHash::from_bytes(leaf_node_hash(leaf.as_bytes())),
-        };
-        while self
-            .peaks
-            .last()
-            .is_some_and(|peak| peak.count == carry.count)
-        {
-            let left = self.peaks.pop().expect("checked above");
-            carry = FrontierPeak {
-                count: carry
-                    .count
-                    .checked_mul(2)
-                    .ok_or_else(|| "series Merkle frontier peak size overflow".to_string())?,
-                hash: ObjectHash::from_bytes(interior_hash(
-                    left.hash.as_bytes(),
-                    carry.hash.as_bytes(),
-                )),
-            };
-        }
-        self.peaks.push(carry);
-        self.leaf_count = next_count;
-        debug_assert_eq!(
-            self.peaks.iter().map(|peak| peak.count).collect::<Vec<_>>(),
-            frontier_peak_counts(self.leaf_count)
-        );
-        Ok(())
+        let hash = ObjectHash::from_bytes(leaf_node_hash(leaf.as_bytes()));
+        self.tree
+            .append(hash, |left, right| {
+                Ok(ObjectHash::from_bytes(interior_hash(
+                    left.as_bytes(),
+                    right.as_bytes(),
+                )))
+            })
+            .map_err(|error| format!("series Merkle {error}"))
     }
 
     /// Return a frontier extended by `leaves`, leaving `self` unchanged.
@@ -244,25 +202,15 @@ impl MerkleFrontier {
     /// Complete RFC-6962-shaped root represented by this frontier.
     #[must_use]
     pub fn root(&self) -> ObjectHash {
-        let Some(last) = self.peaks.last() else {
+        let Some((&last, rest)) = self.tree.roots().split_last() else {
             return ObjectHash::from_bytes(empty_root());
         };
-        let mut root = last.hash;
-        for peak in self.peaks[..self.peaks.len() - 1].iter().rev() {
-            root = ObjectHash::from_bytes(interior_hash(peak.hash.as_bytes(), root.as_bytes()));
+        let mut root = last;
+        for peak in rest.iter().rev() {
+            root = ObjectHash::from_bytes(interior_hash(peak.as_bytes(), root.as_bytes()));
         }
         root
     }
-}
-
-fn frontier_peak_counts(mut leaf_count: u64) -> Vec<u64> {
-    let mut counts = Vec::with_capacity(leaf_count.count_ones() as usize);
-    while leaf_count != 0 {
-        let count = 1u64 << (63 - leaf_count.leading_zeros());
-        counts.push(count);
-        leaf_count -= count;
-    }
-    counts
 }
 
 /// The RFC 6962 split point for a node covering `n > 1` leaves: the largest
@@ -415,26 +363,22 @@ pub fn generate_append_range_proof(
     let suffix_leaf_count = u64::try_from(suffix_leaf_count)
         .map_err(|_| "append suffix leaf count exceeds u64::MAX".to_string())?;
     let total = prefix
-        .leaf_count
+        .leaf_count()
         .checked_add(suffix_leaf_count)
         .ok_or_else(|| "append range total leaf count overflow".to_string())?;
     let mut start = 0u64;
     let nodes = prefix
-        .peaks
-        .iter()
-        .map(|peak| {
-            let node = ProofNode {
-                start,
-                count: peak.count,
-                hash: peak.hash,
-            };
-            start += peak.count;
+        .tree
+        .subtrees()
+        .map(|(count, &hash)| {
+            let node = ProofNode { start, count, hash };
+            start += count;
             node
         })
         .collect::<Vec<_>>();
-    debug_assert_eq!(start, prefix.leaf_count);
+    debug_assert_eq!(start, prefix.leaf_count());
     let proof = RangeProof { nodes };
-    validate_range_proof_shape(&proof, total, prefix.leaf_count, total)?;
+    validate_range_proof_shape(&proof, total, prefix.leaf_count(), total)?;
     Ok(proof)
 }
 

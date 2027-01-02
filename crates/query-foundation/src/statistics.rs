@@ -8,17 +8,41 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 
 mod range_index;
-pub use range_index::LatestRows;
 pub(crate) use range_index::RangeIndex;
+pub use range_index::{LatestRows, RangeNode, RangeTree};
 
 /// Inclusive minimum and maximum event time for one immutable chunk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "(i64, i64)", into = "(i64, i64)")]
 pub struct TimeInterval {
     min: i64,
     max: i64,
 }
 
+impl From<TimeInterval> for (i64, i64) {
+    fn from(interval: TimeInterval) -> Self {
+        (interval.min, interval.max)
+    }
+}
+
+impl TryFrom<(i64, i64)> for TimeInterval {
+    type Error = datafusion::error::DataFusionError;
+
+    fn try_from((min, max): (i64, i64)) -> Result<Self, Self::Error> {
+        Self::try_new(min, max)
+    }
+}
+
 impl TimeInterval {
+    /// A partial range can never exclude the unknown part of a subtree.
+    #[must_use]
+    pub fn cover(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        left.zip(right).map(|(a, b)| Self {
+            min: a.min.min(b.min),
+            max: a.max.max(b.max),
+        })
+    }
+
     /// Construct a non-empty inclusive interval.
     ///
     /// # Errors
