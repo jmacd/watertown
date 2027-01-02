@@ -311,9 +311,34 @@ footer and encoding policy. DataFusion applies the exact time filter.
 
 Use `capture_tinyfs_snapshot` when the caller needs every member. It
 enumerates the full index and shares an in-memory range tree across
-latest queries on that snapshot. General SQL follows its own plan.
-`ORDER BY timestamp DESC LIMIT 1` asks for a single row, whereas the
-direct query returns both B and C.
+latest queries on that snapshot.
+
+### SQL time windows
+
+An ordinary SQL read of a committed native table series can use the same
+range tree. For example, with the four appends above, `timestamp >= 500
+AND timestamp < 2000` needs D alone. `timestamp = 2000` needs both B and
+C. The provider skips disjoint pages, then disjoint leaves, before
+resolving records. DataFusion still applies the complete predicate,
+projection, ordering and limit.
+
+The first eligible filtered read uses the table's declared time column
+and saves the full SQL schema with the index. This first capture can
+read every footer. On reopen, a matching series and recipe supply the
+schema before the provider lists any versions. A change to another
+series leaves that evidence usable. A change to this series requires
+schema discovery again, even when the range tree can extend by a
+verified suffix.
+
+Pruning requires a common time column and comparisons in its native
+units. A timestamp in milliseconds cannot be compared as a raw integer
+with a nanosecond endpoint. Unknown ranges remain eligible. Pending
+series writes, explicit version selection and queries without usable
+time comparisons retain their ordinary scan paths.
+
+`ORDER BY timestamp DESC LIMIT 1` asks for a single row. A time predicate
+can narrow its input, but the sort alone does not request the direct
+latest-observation search, which returns every tie.
 
 ### Reusing a result
 

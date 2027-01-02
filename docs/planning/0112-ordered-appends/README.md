@@ -8,6 +8,11 @@ also answer "which observation has the greatest timestamp?"
 
 ## Starting point and outcome
 
+**2027-01-02 UTC · [SQL time windows](#sql-time-windows).**
+The development branch uses the shared range tree for time predicates
+on native table series. The provider can reopen the same series from
+the saved SQL schema without listing its versions.
+
 **2027-01-02 UTC · [Shared series structures](#shared-series-structures).**
 The development branch uses one leaf representation and one append
 frontier across storage, replication and queries. Complete listings are
@@ -894,6 +899,33 @@ and presence checks before a scan. General SQL still plans its own
 filters and ordering. Sharing discovery does not turn `LIMIT 1` into
 a query for every tie at the latest time.
 
+### SQL time windows
+
+**2027-01-02 UTC.** [Typed comparisons](https://github.com/jmacd/watertown/commit/7064541a5ff73dd8e9fadfc025868be85fca8a50)
+keep literals in the column's native units. The [SQL scan](https://github.com/jmacd/watertown/commit/41ca78eaf64610adaf01fd94ef5460c91496932f)
+uses the same page walker as snapshot capture. Skipping a page preserves
+the positions of later leaves. DataFusion retains the original predicate,
+including conditions outside the time interval.
+
+[Schema reuse](https://github.com/jmacd/watertown/commit/a2edaf9973cb00f3b9069b6b03b4277752b15b4c)
+addresses a separate cost: the SQL planner asks for a schema before it
+supplies the filters. The checksummed header can also hold the column
+and full schema inferred by the ordinary provider for this exact series.
+A direct read can populate the range tree first. SQL can add its schema
+later without rebuilding the tree.
+
+The [SQL comparison](../../../crates/steward/src/guard/series_identity/tests.rs)
+targets four pressure files for cold provider discovery and zero after
+reopen following an unrelated write. It counts scans separately: two
+files for a tie, one for a half-open window and zero for an empty window
+on reuse. It also exercises a residual predicate, a disjunction, a
+pending schema change and a damaged page. These targets await CI.
+
+Changing the series still requires full SQL schema discovery. Automatic
+planning for a descending sort with a limit remains open. See the
+[manual](../../manual/guides/incremental-storage.md#sql-time-windows)
+for the eligibility rules.
+
 ## Six heads after reopen
 
 **2026-12-28 UTC · [Storage control](https://github.com/jmacd/watertown/commit/4823492211e747f8fecf1b1bede31b7a375cec13).** A head names the last nonempty
@@ -1153,7 +1185,7 @@ explain the choice of search. The store meter measures files opened.
 
 ### Conditions for reusing a lookup
 
-Both [all-versions selection](../../../crates/provider/src/table_creation.rs)
+Both [cold all-versions selection](../../../crates/provider/src/table_creation.rs)
 and a [cold snapshot capture](../../../crates/provider/src/query_foundation_adapter.rs)
 list every version. Cold capture also reads each footer. The
 [saved evidence](#selecting-logical-leaves) follows the committed series
