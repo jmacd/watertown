@@ -13,7 +13,7 @@ describes the current interfaces on `main`. For a different revision, use the
 | Choose a backup, replica or import | [Operations](manual/guides/operations.md) |
 | Recover under a new pond identity | [Capsule recovery](manual/guides/capsule-recovery.md) |
 | Tune retention or query memory | [Instance settings](manual/reference/settings.md) |
-| Find work that grows with series history | [What one append costs](manual/guides/architecture.md#what-one-append-costs) |
+| Find work that grows with series history | [Incremental storage architecture](manual/guides/incremental-storage.md) and its [cost inventory](manual/guides/incremental-storage.md#cost-inventory) |
 | Check flags, paths or formats | [Commands](manual/reference/cli/commands.md), [global options](manual/reference/cli/global-options.md), [shared concepts](manual/reference/concepts.md) |
 | Extend Watertown | [Architecture](manual/guides/architecture.md) and [working rules](../AGENTS.md) |
 | Trace a design to its implementation or replacement | [Planning history](planning/README.md) or [find a document by its old path](planning/inventory.md) |

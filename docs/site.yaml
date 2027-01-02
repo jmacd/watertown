@@ -64,6 +64,8 @@ sidebar:
     children:
       - label: Architecture for developers
         href: /guides/architecture.html
+      - label: Incremental storage architecture
+        href: /guides/incremental-storage.html
       - label: Timeseries
         href: /guides/timeseries.html
       - label: Timeseries site

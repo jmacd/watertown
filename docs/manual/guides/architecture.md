@@ -107,133 +107,25 @@ replacement publication separately; this sink implements append only.
 ## What one append costs
 
 Suppose a station appends one row after a year of readings. Steward can
-compute the new series identity from the previous identity and that
-append. A query for the last reading can still list a year of versions.
-To find the growing cost, separate **discovering what changed** from
-**processing the change**.
+extend the series identity with that row. A reader can still spend most
+of its time finding it. Count the cost of discovering what changed as
+well as processing the change, locally and on each side of replication.
 
-### How a commit reuses history
+[Incremental storage architecture](incremental-storage.md) follows one
+reading through commit, query, push and pull. Use its
+[cost inventory](incremental-storage.md#cost-inventory) to see which
+operations can still grow with retained history.
 
-When reopening a byte series, TLogFS needs both the last live bytes and
-the greatest physical version. An empty version 7 after data at version 3
-means resume the bytes from 3 and reserve 8. The writer shares one
-set of metadata between these decisions. An allocator without evidence
-of the committed maxima queries them separately.
+## Reuse the query services
 
-To resume an append after reopening the pond, the writer needs at most
-one partial 16 KiB Bao block. Delta file statistics suggest where to
-start reading version metadata. The writer keeps every merge, applies
-pending writes and checks that the suffix still contains a full block
-of live bytes in stream order. Without enough evidence it reads the
-full metadata history. In either case it reads payloads backwards from
-the end of the stream until it has the partial block.
+### Reusing a saved answer
 
-1. **Identify the append.** TLogFS records a logical leaf for each
-   nonempty native series append. A file leaf counts bytes; a table
-   leaf counts rows and records its schema fingerprint. A metadata-only
-   touch contributes no leaf. Repacking preserves the leaves in order.
-2. **Find the previous series.** The committed manifest root names a
-   persistent map from node ID to node metadata. A series entry points
-   to its `SeriesManifest`. Steward checks the local root cursor against
-   the parent commit and can recover the pointer from `.pond-node-index`.
-3. **Extend the series.** The manifest retains a compact summary of the
-   ordered leaf hashes (the Merkle frontier). Steward extends it with the
-   new leaves and builds a pack index describing just that suffix. It
-   reuses unchanged map branches and recomputes affected directory trees.
-   Directory width still matters: hashing a changed directory visits its
-   children.
-4. **Commit the result.** Steward writes the new root pointer and a
-   `.pond-commit-log` entry in the same Delta transaction as the data.
-   The commit identifies the new pack indexes. The local cursor can be
-   refreshed afterwards; a cursor alone cannot establish which commit
-   a reader sees.
-
-An incremental pull uses this same map to look up changed nodes and their
-parents. The destination compares its existing series with the prefix
-the incoming segment extends. It can accept the suffix without enumerating
-the old leaves. On a backup remote, a lookup by series hash locates the
-ordinary append segment. A separate [consolidated pack](operations.md#housekeeping)
-can shorten a fresh clone without changing what an incremental pull reads.
-
-For the commit log and reserved index, Steward asks TLogFS for a lower
-limit on the latest version. A nonempty Delta file known to contain only
-that node can supply one from its minimum version. The reader keeps the
-latest-row query so newer files with missing statistics can still win.
-This works for the highest version, not the highest sensor timestamp.
-
-### Reopening the data table
-
-Steward opens the data table once and uses that snapshot for both pond
-identity and transaction sequence recovery. A [periodic Delta checkpoint](operations.md#housekeeping)
-describes the active files. A fresh reader reconstructs the snapshot
-from the checkpoint and newer commits. The checkpoint itself grows
-with the file inventory.
-
-If all active files belong to one pond, that pond supplies the identity.
-When several ponds share the table, the oldest named local transaction
-identifies the pond. Finding one active file for that writer settles
-both cases. Steward tries a small sample of the loaded file descriptions
-first and checks the full inventory if the sample is inconclusive.
-
-Transaction sequences belong to individual ponds. When a writer knows
-the preceding history has a single sequence owner, it records the
-previous Delta version alongside its new transaction. If the commit
-lands immediately after that version, the reader can recover the
-sequence from one JSON file. Otherwise it works backwards, retaining
-the highest sequence for each pond until it reaches such a record or
-exhausts the retained history. A maintenance commit can advance the
-Delta version without advancing a transaction sequence.
-
-### How the transparency log follows a commit
-
-Each version of `.pond-commit-log` holds one commit object. After the
-write is durable, Steward publishes a Merkle tree over those objects in
-`{POND}/tlog/`. A checkpoint identifies the pond, the number of commits
-and the tree root. A reader can verify that a commit belongs to the tree
-and that an earlier checkpoint describes a prefix of the current history.
-`pond tlog verify` checks the local export. Checkpoints are unsigned.
-
-Steward saves a small receipt in `{POND}/cache/tlog-export` after
-publication. When the checkpoint, parent commit and previous Delta
-version match, a writer that added exactly one log entry can publish
-the bytes it just committed. Losing the receipt costs a lookup in the
-committed log. Losing the export costs a replay. Neither changes the
-committed data.
-
-To append a checkpoint, the writer reads `{POND}/tlog/checkpoints`
-backwards to the last complete line. A larger checkpoint replaces any
-unfinished line at the end. A malformed last complete line stops the
-history append. Use `pond tlog verify` during periodic maintenance to
-check the entire history, including older records.
-
-### What the reader still has to find
-
-The manifest identifies the **ordered contents of one series**. Its
-minimum and maximum summarize the leaves that supplied those endpoints.
-If one leaf lacks a maximum, it could contain a later observation. Even
-complete ranges tell us where the values fall, not their order within
-each leaf. The leaf count tells us how many appends contributed data,
-not which local record holds the last row.
-
-For an exact record, TinyFS uses a `FileID` and `RecordName` (version and
-occurrence). TLogFS can fetch that version directly. When the record is
-unknown, the work depends on the reader:
-
-| Reader | Work it avoids | Work it still does |
-|---|---|---|
-| Batched version listing | A separate query for each file in a partition | Returns the requested files' version histories and resolves live membership. |
-| Native table provider with `LatestVersion` | Reading every version's table rows | Lists versions before selecting the highest nonempty version. |
-| TinyFS snapshot adapter for the query foundation | Decoding table rows during capture | Lists versions and reads Parquet footers to establish membership, schemas and ranges. |
-| Provider `table_summary` with an exact cache hit | Listing table versions and reading their rows | Resolves the committed series identity and checks the computation's recipe and saved result. |
-| Sitegen journal status | Folding old messages again on a warm update | Lists versions to discover the maximum, then requests versions beyond its saved position. |
-| Series materialization | Executing an unchanged source with a matching checkpoint | Checks target versions, source lineage and recipe before deciding to reuse the result. |
-
-For example, a late journal message arrives in a **new version** with an
-**old event time**. The status grid uses the version to decide what to
-process and event time to decide which message to display. Its initial
-seed covers a recent window. A reader that must recover a long-standing
-condition after losing its cache needs a complete history or an exact
-checkpoint for the missing prefix.
+A late journal message arrives in a **new version** with an **old event
+time**. The status grid uses the version to decide what to process and
+event time to decide which message to display. Its initial seed covers
+a recent window. A reader that must recover a long-standing condition
+after losing its cache needs a complete history or an exact checkpoint
+for the missing prefix.
 
 Use `provider::version_cache::table_summary` for a small, deterministic
 result over one local physical table series. Get the provider context
@@ -255,22 +147,6 @@ example when a new observation belongs to a group the fold has already
 closed. The callback can run again on the full table, so keep side
 effects outside it. Propagate errors rather than requesting replay on a
 failed read.
-
-### Check the work as well as the result
-
-Hold the change fixed and vary prior versions, unrelated commits and
-directory width independently. Compare a cold open, an unchanged read and
-one append. Count metadata entries examined, objects opened, bytes read
-and rows decoded separately. `LIMIT 1` describes the result size; one
-Delta scan can still visit many files.
-
-For a correctness comparison, `POND_VERIFY_FOLD=1` makes Steward recompute
-the tree and manifest roots from the full live state and compare them with
-the incremental result during commit preparation. Leave it unset when
-measuring ordinary work. For queries, compare the same snapshot with a
-full read, including ties, late arrivals and missing time ranges.
-
-## Reuse the query services
 
 ### Parsing and exact membership
 

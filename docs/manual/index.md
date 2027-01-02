@@ -62,6 +62,8 @@ visualization downloads are needed.
 Begin with [architecture for developers](guides/architecture.md): storage
 authority, directory locality, query/cache services, transaction boundaries,
 and how to extend the platform without duplicating its infrastructure.
+Follow one append through local reads, writes and replication in
+[incremental storage architecture](guides/incremental-storage.md).
 
 See the [authoring workflow](https://github.com/jmacd/watertown/blob/main/docs/README.md)
 and [documentation inventory](https://github.com/jmacd/watertown/blob/main/docs/documentation-inventory.json).
