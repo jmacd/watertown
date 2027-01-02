@@ -134,6 +134,7 @@ For repeated work, start with the decision and check the resulting work:
 | Did `pond cat` look up a node twice? | Group `watertown.oplog.phase` by `watertown.requested_by`. Compare the file, transaction and snapshot on distinct requests under `inspect cat input` and `resolve table provider`. |
 | How many query rows reached `pond cat`? | Read `watertown.cat.rows` and `watertown.cat.batches` on the final formatter event. `watertown.cat.outcome` distinguishes `complete` from `failed`; a failed count describes rows consumed before the error. |
 | Why did ingestion stop at this byte? | `watertown.ingest.decision` gives the selected range and `watertown.ingest.deferred_bytes`. Match the range to `watertown.ingest.versions_staged`, then check the transaction outcome. |
+| How much work did verification do? | Join the span start's `watertown.ingest.verify.purpose` and `watertown.ingest.source` to its end's `watertown.ingest.verify.method`, `.outcome`, `.bytes_read` and `.bytes_hashed`. Count each end once, including unsuccessful comparisons. |
 | Which rollup level rebuilt? | `watertown.rollup.decision`, `watertown.rollup.resolution_seconds` and `watertown.rollup.reason` on the same event |
 | Why did an export scan earlier rows? | Compare `watertown.export.changed_since` with `watertown.export.rewrite_from` in Unix seconds. |
 | Did materialization skip the scan or just produce no rows? | `watertown.materialize.decision` and `watertown.materialize.outcome` describe source work. `watertown.materialize.watermark_plan` describes the separate target read: empty, metadata, tail or full scan. |
@@ -141,6 +142,14 @@ For repeated work, start with the decision and check the resulting work:
 | Did compaction change any files? | Read `watertown.maintenance.compaction` by table with `watertown.maintenance.compact_files_added` and `watertown.maintenance.compact_files_removed`. |
 | What did replication transfer? | Match `watertown.push.object` to `watertown.pull.object` by content address. `watertown.push.effect` distinguishes created and existing payloads. For blobs, `watertown.pull.stream_outcome` distinguishes EOF, read error and early drop. `watertown.pull.bytes_returned` measures bytes delivered to the reader, independent of network traffic. |
 | Which remote failed? | Follow each `watertown.replication.failure.error` to its attachment and cause. The command links the first failure when several remotes fail. |
+
+Verification measures host bytes delivered to the check and payload bytes
+hashed, separately from disk traffic and bytes ingested. A growing log can
+have two `frontier` checks: `active` detects rotation and `append` rechecks
+the prefix before writing. A block-aligned frontier can need zero host bytes.
+`legacy_prefix` reads the tracked prefix without a saved frontier. `full`
+checks a same-size active log or a known archive. `rotation_prefix` reads
+an entire candidate archive but hashes only the tracked prefix.
 
 The legible form uses Sprintr's own schema, independent of
 OpenTelemetry. Each line is a JSON object you can embed as a field in

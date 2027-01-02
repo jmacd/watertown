@@ -12,6 +12,8 @@
 //! - `MemoryPersistence` for fast testing
 //! - `OpLogPersistence` (tlogfs) for production
 
+mod verification;
+
 use crate::registry::FactoryError;
 use crate::series_append::PondSeriesState;
 use crate::{ExecutionContext, ExecutionMode, FactoryContext, register_executable_factory};
@@ -21,12 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use tinyfs::ResultExt;
 use tinyfs::{EntryType, FileID, Result as TinyFSResult};
-use utilities::bao_outboard::IncrementalHashState;
+use tinyfs::{ResultExt, unique_json};
 use utilities::sprintr::{attributes, reason};
-
-use tinyfs::unique_json;
+use verification::Check;
 
 attributes! {
     /// Host log being ingested
@@ -781,23 +781,6 @@ struct PondFileState {
     frontier: Option<Vec<(u32, [u8; 32], u64)>>,
 }
 
-/// Verify that the host file's tracked prefix still matches the pond's
-/// committed cumulative hash. Thin wrapper around
-/// `series_append::verify_prefix_matches` (shared with exec-factory's
-/// `series_outputs`), since this factory tracks `PondFileState` with a few
-/// extra fields the shared helper doesn't need.
-fn verify_prefix_matches(
-    host_path: &std::path::Path,
-    pond_state: &PondFileState,
-) -> Result<(bool, String), tinyfs::Error> {
-    let series_state = PondSeriesState {
-        blake3: pond_state.blake3.clone(),
-        cumulative_size: pond_state.cumulative_size,
-        frontier: pond_state.frontier.clone(),
-    };
-    crate::series_append::verify_prefix_matches(host_path, &series_state)
-}
-
 /// Summary of ingestion activity for logging
 #[derive(Debug, Default)]
 struct IngestionStats {
@@ -921,7 +904,7 @@ async fn execute_registered(
             // Check if rotation might have occurred:
             // 1. File shrunk (classic case) -> definitely rotated
             // 2. File same size but content differs -> rotated to same-size file (rare)
-            // 3. File grew -> normal append, NO prefix check needed here (verified in ingest_append)
+            // 3. File grew -> check for rotation now and recheck before appending.
             let might_be_rotated = if host_active.size < pond_active.cumulative_size {
                 info!(
                     "Active file {} shrunk from {} to {} bytes - checking for rotation",
@@ -933,16 +916,9 @@ async fn execute_registered(
             {
                 // Same size: could be unchanged OR rotated to a same-size file
                 // Must check content to distinguish
-                let mut prefix_file = std::fs::File::open(&host_active.path).map_other()?;
-                let mut prefix_content = vec![0u8; pond_active.cumulative_size as usize];
-                use std::io::Read;
-                prefix_file.read_exact(&mut prefix_content).map_other()?;
-
-                let mut hasher = IncrementalHashState::new();
-                hasher.ingest(&prefix_content);
-                let host_blake3 = hasher.root_hash().to_hex().to_string();
-
-                if host_blake3 == pond_active.blake3 {
+                let (matches, host_blake3) =
+                    Check::SameSize.verify(&host_active.path, pond_active)?;
+                if matches {
                     debug!(
                         "Active file {} unchanged ({} bytes)",
                         active_filename, host_active.size
@@ -970,7 +946,7 @@ async fn execute_registered(
                 // the trailing partial block, not the whole prefix).
                 if pond_active.cumulative_size > 0 {
                     let (prefix_matches, host_blake3) =
-                        verify_prefix_matches(&host_active.path, pond_active)?;
+                        Check::Growth.verify(&host_active.path, pond_active)?;
 
                     if prefix_matches {
                         debug!(
@@ -1389,18 +1365,9 @@ async fn process_archived_file(
             stats.new_files.1 += written;
         }
         Some(pond_state) => {
-            // Verify archived file hasn't changed (should be immutable)
-            // Use bao-tree root hash (IncrementalHashState), not simple blake3::hash
-            // because metadata.blake3 stores the cumulative bao-tree root
-            let host_content = std::fs::read(&host_file.path).map_other()?;
-
-            let mut state = IncrementalHashState::new();
-            state.ingest(&host_content);
-            let host_hash = state.root_hash();
-
-            if host_hash.to_hex().to_string() != pond_state.blake3 {
+            let (matches, host_hash_str) = Check::Archive.verify(&host_file.path, pond_state)?;
+            if !matches {
                 record_comparison(host_file, pond_state, "reject_changed_archive");
-                let host_hash_str = host_hash.to_hex().to_string();
                 return Err(tinyfs::Error::Other(format!(
                     "Archived file {} CHANGED - violates immutability assumption! \
                      Expected blake3={}, got blake3={}, size={} bytes",
@@ -1551,7 +1518,7 @@ async fn ingest_append(
     // and now (TOCTOU). Uses the stored frontier so it reads only the trailing
     // partial block, not the whole prefix.
     {
-        let (prefix_matches, host_blake3) = verify_prefix_matches(&host_file.path, pond_state)?;
+        let (prefix_matches, host_blake3) = Check::Append.verify(&host_file.path, pond_state)?;
         if !prefix_matches {
             return Err(reason!(
                 "Other: Prefix verification failed for {}: expected blake3={}, got blake3={}. \
@@ -1606,31 +1573,18 @@ async fn ingest_append(
     Ok(new_content.len() as u64)
 }
 
-/// Find which archived file matches the pond's tracked content (for rotation detection)
-/// Uses simple blake3 comparison: if archived file's prefix matches pond's blake3, it's the rotated file
+/// Match each eligible archive's tracked prefix against the prior active log.
 async fn find_rotated_file<'a>(
     archived_files: &[&'a HostFileState],
     pond_state: &PondFileState,
 ) -> Result<Option<&'a HostFileState>, tinyfs::Error> {
-    let tracked_size = pond_state.cumulative_size as usize;
-
     for host_file in archived_files {
         // File must be at least as large as what we tracked
         if host_file.size < pond_state.cumulative_size {
             continue;
         }
 
-        // Read the prefix (first tracked_size bytes)
-        let content = std::fs::read(&host_file.path).map_other()?;
-        let prefix = &content[..tracked_size];
-
-        // Compute blake3 of prefix using same method as tinyfs (bao-tree root)
-        let mut hasher = IncrementalHashState::new();
-        hasher.ingest(prefix);
-        let prefix_blake3 = hasher.root_hash().to_hex().to_string();
-
-        // If prefix matches pond's blake3, this is the rotated file
-        if prefix_blake3 == pond_state.blake3 {
+        if Check::Rotation.verify(&host_file.path, pond_state)?.0 {
             info!(
                 "Found rotated file {} matching pond blake3 {}...",
                 host_file.path.display(),
@@ -1795,7 +1749,7 @@ mod tests {
     }
 
     use std::io::Write;
-    use utilities::bao_outboard::BLOCK_SIZE;
+    use utilities::bao_outboard::{BLOCK_SIZE, IncrementalHashState};
 
     /// Build a `PondFileState` whose blake3/frontier commit to `content`,
     /// mirroring how a FilePhysicalSeries stores its cumulative bao-tree state.
@@ -1817,6 +1771,92 @@ mod tests {
         f.write_all(bytes).unwrap();
         f.flush().unwrap();
         f
+    }
+
+    #[test]
+    fn verification_spans_count_host_work_not_the_observed_file_size() {
+        use std::collections::BTreeMap;
+        use utilities::sprintr::{Argument, Logger, Message, Renderer, span};
+
+        let bytes = vec![b'x'; BLOCK_SIZE + 7];
+        let host = write_host(&bytes);
+        let short = write_host(b"short");
+        let prior = pond_state_for(&bytes, true);
+        let aligned = pond_state_for(&bytes[..BLOCK_SIZE], true);
+        let legacy = pond_state_for(&bytes, false);
+        let mut logger = Logger::new(Vec::new());
+        logger.start().unwrap();
+        logger.with_default(|| {
+            let _factory = span!("execute factory").enter();
+            assert!(Check::SameSize.verify(host.path(), &prior).unwrap().0);
+            assert!(Check::Growth.verify(host.path(), &prior).unwrap().0);
+            assert!(Check::Append.verify(host.path(), &aligned).unwrap().0);
+            assert!(Check::Append.verify(host.path(), &legacy).unwrap().0);
+            assert!(Check::Rotation.verify(host.path(), &aligned).unwrap().0);
+            assert!(!Check::Archive.verify(short.path(), &prior).unwrap().0);
+            assert!(Check::SameSize.verify(short.path(), &prior).is_err());
+            assert!(Check::Rotation.verify(short.path(), &prior).is_err());
+        });
+
+        let mut reader = Renderer::default();
+        let mut starts = BTreeMap::new();
+        let mut reports = Vec::new();
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event.unwrap();
+            _ = reader.render(&event).unwrap();
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            let field = |key: &str| {
+                statement.refs.iter().find_map(|r| {
+                    r.get(key)
+                        .map(|binding| event.args[binding.argument].clone())
+                })
+            };
+            if let Some(why) = field("watertown.ingest.verify.purpose") {
+                assert_eq!(statement.attrs["log.kind"], "SPAN_START");
+                assert!(
+                    starts
+                        .insert(event.address().unwrap().unwrap(), why)
+                        .is_none()
+                );
+            }
+            if let Some(how) = field("watertown.ingest.verify.method") {
+                assert_eq!(statement.attrs["log.kind"], "SPAN_END");
+                let start = event.span_links().unwrap().unwrap().current.address;
+                reports.push([
+                    starts.remove(&start).unwrap(),
+                    how,
+                    field("watertown.ingest.verify.outcome").unwrap(),
+                    field("watertown.ingest.verify.bytes_read").unwrap(),
+                    field("watertown.ingest.verify.bytes_hashed").unwrap(),
+                ]);
+            }
+        }
+        assert!(starts.is_empty());
+        let report = |why: &str, how: &str, status: &str, read: usize, hashed: usize| {
+            [
+                Argument::String(why.into()),
+                Argument::String(how.into()),
+                Argument::String(status.into()),
+                Argument::Unsigned(read as u64),
+                Argument::Unsigned(hashed as u64),
+            ]
+        };
+        let n = bytes.len();
+        assert_eq!(
+            reports,
+            [
+                report("active", "full", "match", n, n),
+                report("active", "frontier", "match", 7, 7),
+                report("append", "frontier", "match", 0, 0),
+                report("append", "legacy_prefix", "match", n, n),
+                report("rotation", "rotation_prefix", "match", n, BLOCK_SIZE),
+                report("archive", "full", "mismatch", 5, 5),
+                report("active", "full", "error", 5, 0),
+                report("rotation", "rotation_prefix", "error", 5, 0),
+            ]
+        );
     }
 
     #[test]
@@ -1929,7 +1969,7 @@ mod tests {
 
         // Intact prefix -> matches, host root equals the committed root.
         let host = write_host(&prefix);
-        let (matches, host_root) = verify_prefix_matches(host.path(), &state).unwrap();
+        let (matches, host_root) = Check::Growth.verify(host.path(), &state).unwrap();
         assert!(matches);
         assert_eq!(host_root, state.blake3);
 
@@ -1937,7 +1977,7 @@ mod tests {
         let mut mutated = prefix.clone();
         *mutated.last_mut().unwrap() ^= 0xFF;
         let host = write_host(&mutated);
-        let (matches, _) = verify_prefix_matches(host.path(), &state).unwrap();
+        let (matches, _) = Check::Growth.verify(host.path(), &state).unwrap();
         assert!(!matches);
     }
 
@@ -1952,7 +1992,7 @@ mod tests {
         grown.extend_from_slice(b"newly appended log line\n");
         let host = write_host(&grown);
 
-        let (matches, host_root) = verify_prefix_matches(host.path(), &state).unwrap();
+        let (matches, host_root) = Check::Growth.verify(host.path(), &state).unwrap();
         assert!(matches);
         assert_eq!(host_root, state.blake3);
     }
@@ -1965,12 +2005,12 @@ mod tests {
         assert!(state.frontier.as_ref().unwrap().is_empty());
 
         let host = write_host(&prefix);
-        assert!(verify_prefix_matches(host.path(), &state).unwrap().0);
+        assert!(Check::Growth.verify(host.path(), &state).unwrap().0);
 
         let mut mutated = prefix.clone();
         mutated[0] ^= 0xFF;
         let host = write_host(&mutated);
-        assert!(!verify_prefix_matches(host.path(), &state).unwrap().0);
+        assert!(!Check::Growth.verify(host.path(), &state).unwrap().0);
     }
 
     #[test]
@@ -1982,12 +2022,12 @@ mod tests {
         assert!(state.frontier.is_none());
 
         let host = write_host(&prefix);
-        assert!(verify_prefix_matches(host.path(), &state).unwrap().0);
+        assert!(Check::Growth.verify(host.path(), &state).unwrap().0);
 
         let mut mutated = prefix.clone();
         mutated[BLOCK_SIZE / 2] ^= 0x01;
         let host = write_host(&mutated);
-        assert!(!verify_prefix_matches(host.path(), &state).unwrap().0);
+        assert!(!Check::Growth.verify(host.path(), &state).unwrap().0);
     }
 
     // ---- event-time bounds -------------------------------------------------

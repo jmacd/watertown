@@ -106,6 +106,44 @@ pub fn verify_prefix_matches(
     host_path: &Path,
     state: &PondSeriesState,
 ) -> Result<(bool, String), tinyfs::Error> {
+    verify_prefix_with_work(host_path, state, &mut VerificationWork::default())
+}
+
+/// Host payload consumed by one comparison, excluding saved subtree hashes.
+#[derive(Default)]
+pub(crate) struct VerificationWork {
+    pub(crate) bytes_read: u64,
+    pub(crate) bytes_hashed: u64,
+}
+
+impl VerificationWork {
+    pub(crate) fn read_exact(
+        &mut self,
+        file: std::fs::File,
+        len: usize,
+    ) -> tinyfs::Result<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        let mut reader = file.take(len as u64);
+        let result = reader.read_exact(&mut bytes);
+        // A short read still delivered bytes, but none reached the hasher.
+        self.bytes_read = len as u64 - reader.limit();
+        result.map_other()?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn hash(&mut self, bytes: &[u8]) -> String {
+        let mut hasher = IncrementalHashState::new();
+        hasher.ingest(bytes);
+        self.bytes_hashed = bytes.len() as u64;
+        hasher.root_hash().to_hex().to_string()
+    }
+}
+
+pub(crate) fn verify_prefix_with_work(
+    host_path: &Path,
+    state: &PondSeriesState,
+    work: &mut VerificationWork,
+) -> tinyfs::Result<(bool, String)> {
     let cumulative_size = state.cumulative_size;
     if cumulative_size == 0 {
         // Nothing tracked yet; any host content is a fresh prefix.
@@ -120,21 +158,18 @@ pub fn verify_prefix_matches(
 
             let mut file = std::fs::File::open(host_path).map_other()?;
             let _ = file.seek(SeekFrom::Start(pending_start)).map_other()?;
-            let mut verified_pending = vec![0u8; pending_len];
-            file.read_exact(&mut verified_pending).map_other()?;
+            let verified_pending = work.read_exact(file, pending_len)?;
 
             let resumed =
                 IncrementalHashState::resume(frontier, cumulative_size, &verified_pending)
                     .map_other()?;
+            work.bytes_hashed = verified_pending.len() as u64;
             resumed.root_hash().to_hex().to_string()
         }
         None => {
-            let mut file = std::fs::File::open(host_path).map_other()?;
-            let mut prefix_content = vec![0u8; cumulative_size as usize];
-            file.read_exact(&mut prefix_content).map_other()?;
-            let mut hasher = IncrementalHashState::new();
-            hasher.ingest(&prefix_content);
-            hasher.root_hash().to_hex().to_string()
+            let file = std::fs::File::open(host_path).map_other()?;
+            let prefix_content = work.read_exact(file, cumulative_size as usize)?;
+            work.hash(&prefix_content)
         }
     };
 
