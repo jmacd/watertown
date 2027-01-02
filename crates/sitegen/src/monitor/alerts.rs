@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::prelude::DataFrame;
 use provider::FactoryContext;
-use provider::version_cache::{Fold, SummaryWork, incremental_table_summary};
+use provider::version_cache::{Fold, Recipe, SummaryWork, incremental_table_summary};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -231,8 +231,8 @@ impl MonitorConfig {
             Some(id) => incremental_table_summary(
                 &context.context,
                 id,
-                "alert-transitions",
-                &(1, self),
+                Recipe::AlertTransitions.name(),
+                &(Recipe::AlertTransitions.identity(), self),
                 |prior, frame| async {
                     let rows = read_rows(frame, ledger).await?;
                     _ = ledger_rows_read.fetch_add(rows.len(), Ordering::Relaxed);
@@ -365,6 +365,19 @@ mod tests {
         assert_eq!(total, 2);
         assert!(!states["pressure"].condition.active);
         assert_eq!(states["pressure"].condition.sequence, 6);
+        let failure = StateRow {
+            kind: "monitor".into(),
+            ..row(7, true)
+        };
+        let Fold::Complete(state) =
+            fold_rows(Some((states, total)), vec![failure], "alerts", "water", 9)?
+        else {
+            panic!("monitor transition required replay");
+        };
+        provider::testing::assert_golden(
+            Recipe::AlertTransitions,
+            &serde_json::to_string(&state).expect("serialize ledger summary"),
+        );
         Ok(())
     }
 }

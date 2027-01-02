@@ -40,6 +40,7 @@ use tinyfs::{
 };
 
 use crate::TinyFsPathBuilder;
+use crate::cache_identity::Recipe;
 
 mod pages;
 use pages::Page;
@@ -391,8 +392,8 @@ async fn with_index<T>(
             crate::version_cache::table_leaf_summary::<Footers>(
                 context,
                 file_id,
-                "event-time-footers",
-                &(4, contract.column()),
+                Recipe::EventTimeIndex.name(),
+                &(Recipe::EventTimeIndex.identity(), contract.column()),
                 rebuild,
                 async |previous, current| {
                     if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
@@ -827,4 +828,52 @@ fn parquet_event_time_bounds(
 
 fn external_error(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
     DataFusionError::External(Box::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tinyfs::arrow::ParquetExt;
+
+    #[tokio::test]
+    async fn event_time_recipe_tracks_native_footer_evidence() -> Result<()> {
+        let storage = tinyfs::MemoryPersistence::default();
+        let fs = tinyfs::FS::new(storage.clone())
+            .await
+            .map_err(external_error)?;
+        let root = fs.root().await.map_err(external_error)?;
+        let batch =
+            arrow_array::record_batch!(("ts", Int64, [11, -4, 0]), ("other", Int64, [1, 3, 2]))?;
+        _ = root
+            .write_series_from_batch("/sample", &batch, Some("ts"))
+            .await
+            .map_err(external_error)?;
+        let id = root
+            .get_node_path("/sample")
+            .await
+            .map_err(external_error)?
+            .id();
+        let context = ProviderContext::new(Arc::new(SessionContext::new()), Arc::new(storage));
+        let mut rendered = Vec::new();
+        for column in ["ts", "other"] {
+            let index =
+                capture_footers(&context, id, Some(&EventTimeContract::new(column)), None).await?;
+            let chunks = index
+                .all_chunks(&context, id, None)
+                .await?
+                .expect("resident");
+            let chunk = &chunks[0];
+            let range = chunk.event_time_bounds().expect("complete statistics");
+            let field = chunk.schema().field_with_name(column)?;
+            rendered.push(format!(
+                "{column}:{:?}:{}:{}:{}",
+                field.data_type(),
+                chunk.logical_count(),
+                range.min(),
+                range.max()
+            ));
+        }
+        crate::cache_identity::assert_golden(Recipe::EventTimeIndex, &rendered.join(";"));
+        Ok(())
+    }
 }

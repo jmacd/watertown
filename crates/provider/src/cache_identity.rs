@@ -19,7 +19,7 @@ macro_rules! recipes {
     ($($(#[$doc:meta])* $variant:ident => $name:literal, $golden:literal;)*) => {
         /// A reader or recipe whose output is cached under derived keys.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) enum Recipe {
+        pub enum Recipe {
             $($(#[$doc])* $variant,)*
         }
 
@@ -28,13 +28,12 @@ macro_rules! recipes {
             pub(crate) const ALL: &'static [Self] = &[$(Self::$variant,)*];
 
             #[must_use]
-            pub(crate) const fn name(self) -> &'static str {
+            pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
                 }
             }
 
-            #[cfg(test)]
             #[must_use]
             pub(crate) const fn golden(self) -> &'static str {
                 match self {
@@ -44,7 +43,7 @@ macro_rules! recipes {
 
             /// The name and golden hash; the only version a cache key carries.
             #[must_use]
-            pub(crate) const fn identity(self) -> &'static str {
+            pub const fn identity(self) -> &'static str {
                 match self {
                     $(Self::$variant => concat!($name, "@", $golden),)*
                 }
@@ -54,6 +53,12 @@ macro_rules! recipes {
 }
 
 recipes! {
+    /// Native table footer evidence by event-time column.
+    EventTimeIndex => "event-time-footers",
+        "a98eb75484319e5046bcfbb2947d71e074c1399cdc7f36bcd41cb56f1ecb7ccc";
+    /// Alert condition and evaluator health folded from committed transitions.
+    AlertTransitions => "alert-transitions",
+        "46d1be22df6e1bacb02e23fa7a380c96782b40193f5fb9f52016151a40d78938";
     /// The oteljson per-file pivot and the contribution proofs used to prune it.
     OtelJsonRows => "oteljson-rows",
         "ed4193fde33a3ffb81d2c54843ca0b1aa414acc9dec6b63e841d13db661b426d";
@@ -93,8 +98,7 @@ impl Recipe {
 
 /// Fail unless `rendered` hashes to the recipe's recorded golden. The
 /// failure message carries the hash to record when the change is intended.
-#[cfg(test)]
-pub(crate) fn assert_golden(recipe: Recipe, rendered: &str) {
+pub fn assert_golden(recipe: Recipe, rendered: &str) {
     let actual = blake3::hash(rendered.as_bytes()).to_hex();
     assert!(
         actual.as_str() == recipe.golden(),

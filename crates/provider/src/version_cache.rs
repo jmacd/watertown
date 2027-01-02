@@ -63,6 +63,7 @@ use std::sync::Arc;
 use tinyfs::FileVersionInfo;
 
 mod summary;
+pub use crate::cache_identity::Recipe;
 pub(crate) use summary::table_leaf_summary;
 pub use summary::{Fold, SummaryWork, incremental_table_summary, table_summary};
 

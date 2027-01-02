@@ -4,6 +4,8 @@
 
 //! Reusable provider contract assertions for persistence backends.
 
+pub use crate::cache_identity::assert_golden;
+
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, RecordBatch};
