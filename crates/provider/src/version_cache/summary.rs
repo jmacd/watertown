@@ -4,9 +4,10 @@
 
 //! One replaceable derived answer per physical table series and computation.
 
+use arrow::datatypes::SchemaRef;
 use datafusion::prelude::DataFrame;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tinyfs::{FileID, FileVersionInfo, ProviderContext, Result, ResultExt};
 
@@ -48,15 +49,24 @@ impl RowPrefix {
 #[serde(untagged)]
 enum Prefix {
     Rows(RowPrefix),
-    LegacyRecords { identity: String, physical: String },
-    Leaves { identity: String },
+    LegacyRecords {
+        identity: String,
+        physical: String,
+    },
+    Leaves {
+        identity: String,
+        // Keep the inferred SQL schema as bytes: serializing Arrow metadata
+        // maps a second time can change their order and the prefix checksum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sql: Option<String>,
+    },
 }
 
 impl Prefix {
     fn identity(&self) -> Option<&str> {
         match self {
             Self::Rows(prefix) => Some(&prefix.identity),
-            Self::Leaves { identity } => Some(identity),
+            Self::Leaves { identity, .. } => Some(identity),
             Self::LegacyRecords { .. } => None,
         }
     }
@@ -73,6 +83,18 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
+    fn path(dir: &Path, id: FileID, name: &str) -> Result<PathBuf> {
+        let scope =
+            serde_json::to_vec(&(id.to_string(), name)).map_other_context("table summary scope")?;
+        Ok(dir.join(format!("summary_{}.json", blake3::hash(&scope).to_hex())))
+    }
+
+    fn key(id: FileID, name: &str, recipe: &impl Serialize, identity: &str) -> Result<String> {
+        let bytes = serde_json::to_vec(&(id.to_string(), name, recipe, identity))
+            .map_other_context("table summary identity")?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
     fn checksum(&self) -> Result<String> {
         let mut hash = blake3::Hasher::new();
         _ = hash
@@ -110,6 +132,35 @@ impl Checkpoint {
         serde_json::from_str(&self.result)
             .map_other_context(format!("decode result from {}", path.display()))
     }
+
+    async fn write(&mut self, path: &Path) -> Result<()> {
+        self.checksum = self.checksum()?;
+        super::write_cache_json(path, self)
+            .await
+            .map_other_context(format!("save table summary {}", path.display()))
+    }
+}
+
+#[derive(Default)]
+struct CacheUse<'a> {
+    rebuild: bool,
+    sql: Option<(&'a str, &'a SchemaRef)>,
+}
+
+impl CacheUse<'_> {
+    fn attach_schema(&self, checkpoint: &mut Checkpoint) -> Result<bool> {
+        if let Some(input) = self.sql
+            && let Some(Prefix::Leaves { sql, .. }) = &mut checkpoint.prefix
+            && sql.is_none()
+        {
+            *sql = Some(
+                serde_json::to_string(&input)
+                    .map_other_context("encode SQL schema for event-time index")?,
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 /// Reuse a deterministic fold of one live table series. Include all other
@@ -122,11 +173,60 @@ pub async fn table_summary<T: Serialize + DeserializeOwned>(
     recipe: &impl Serialize,
     fold: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<T> {
-    cached_summary(context, id, name, recipe, false, |_, _| async move {
-        Ok((fold().await?, None))
-    })
+    cached_summary(
+        context,
+        id,
+        name,
+        recipe,
+        CacheUse::default(),
+        |_, _| async move { Ok((fold().await?, None)) },
+    )
     .await
     .map(|(value, _)| value)
+}
+
+fn event_recipe(page_size: usize, column: &str) -> (&'static str, usize, &str) {
+    (super::Recipe::EventTimeIndex.identity(), page_size, column)
+}
+
+/// Only reuse the SQL schema inferred from this exact committed input. The
+/// schema of a prefix says nothing about columns introduced by an append.
+pub(crate) async fn saved_sql_schema(
+    context: &ProviderContext,
+    id: FileID,
+    page_size: usize,
+) -> Result<Option<(String, SchemaRef)>> {
+    let Some(dir) = context.cache_dir() else {
+        return Ok(None);
+    };
+    let name = super::Recipe::EventTimeIndex.name();
+    let path = Checkpoint::path(dir, id, name)?;
+    if !tokio::fs::try_exists(&path)
+        .await
+        .map_other_context(format!("check {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    let Some(identity) = context.table_series_identity(id).await? else {
+        return Ok(None);
+    };
+    let Some(saved) = Checkpoint::read(&path).await? else {
+        return Ok(None);
+    };
+    let Some(Prefix::Leaves {
+        identity: prior,
+        sql: Some(sql),
+    }) = saved.prefix
+    else {
+        return Ok(None);
+    };
+    if prior != identity {
+        return Ok(None);
+    }
+    let (column, schema): (String, SchemaRef) = serde_json::from_str(&sql)
+        .map_other_context(format!("decode SQL schema in {}", path.display()))?;
+    let expected = Checkpoint::key(id, name, &event_recipe(page_size, &column), &identity)?;
+    Ok((expected == saved.input).then_some((column, schema)))
 }
 
 /// A logical index can extend a prior manifest of the same recipe even if
@@ -134,24 +234,31 @@ pub async fn table_summary<T: Serialize + DeserializeOwned>(
 pub(crate) async fn table_leaf_summary<T: Serialize + DeserializeOwned>(
     context: &ProviderContext,
     id: FileID,
-    name: &str,
-    recipe: &impl Serialize,
+    column: &str,
+    page_size: usize,
+    sql_schema: Option<&SchemaRef>,
     rebuild: bool,
     refresh: impl AsyncFnOnce(Option<(T, String)>, Option<&str>) -> Result<T>,
 ) -> Result<T> {
     cached_summary(
         context,
         id,
-        name,
-        recipe,
-        rebuild,
+        super::Recipe::EventTimeIndex.name(),
+        &event_recipe(page_size, column),
+        CacheUse {
+            rebuild,
+            sql: sql_schema.map(|schema| (column, schema)),
+        },
         |identity, saved| async move {
             let previous = match saved {
-                Some((value, Prefix::Leaves { identity })) => Some((value, identity)),
+                Some((value, Prefix::Leaves { identity, .. })) => Some((value, identity)),
                 _ => None,
             };
             let value = refresh(previous, identity.as_deref()).await?;
-            let prefix = identity.map(|identity| Prefix::Leaves { identity });
+            let prefix = identity.map(|identity| Prefix::Leaves {
+                identity,
+                sql: None,
+            });
             Ok((value, prefix))
         },
     )
@@ -196,7 +303,7 @@ where
         id,
         name,
         recipe,
-        false,
+        CacheUse::default(),
         |identity, saved| async move {
             if let (Some(identity), Some((prior, Prefix::Rows(prefix)))) =
                 (identity.as_deref(), saved)
@@ -245,7 +352,7 @@ async fn frame(
     id: FileID,
     versions: &[FileVersionInfo],
 ) -> Result<DataFrame> {
-    let table = crate::table_creation::summary_provider(id, context, versions)
+    let table = crate::table_creation::membership_provider(id, context, versions)
         .await
         .map_other()?;
     context.datafusion_session.read_table(table).map_other()
@@ -256,7 +363,7 @@ async fn cached_summary<T: Serialize + DeserializeOwned, F>(
     id: FileID,
     name: &str,
     recipe: &impl Serialize,
-    rebuild: bool,
+    usage: CacheUse<'_>,
     fold: impl FnOnce(Option<String>, Option<(T, Prefix)>) -> F,
 ) -> Result<(T, Duration)>
 where
@@ -273,22 +380,22 @@ where
     let Some(identity) = identity else {
         return Ok((fold(None, None).await?.0, elapsed));
     };
-    let scope =
-        serde_json::to_vec(&(id.to_string(), name)).map_other_context("table summary scope")?;
-    let path = dir.join(format!("summary_{}.json", blake3::hash(&scope).to_hex()));
-    let key = |identity: &str| -> Result<String> {
-        let bytes = serde_json::to_vec(&(id.to_string(), name, recipe, identity))
-            .map_other_context("table summary identity")?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
-    };
+    let path = Checkpoint::path(dir, id, name)?;
+    let key = |identity: &str| Checkpoint::key(id, name, recipe, identity);
     let input = key(&identity)?;
     let mut prior = None;
     if let Some(mut saved) = Checkpoint::read(&path).await?
-        && !rebuild
+        && !usage.rebuild
     {
         if saved.input == input {
             coherence.ensure_generation(generation)?;
-            return Ok((saved.decode(&path)?, elapsed));
+            let value = saved.decode(&path)?;
+            // A direct read may have built the index before SQL inferred its schema.
+            if usage.attach_schema(&mut saved)? {
+                saved.write(&path).await?;
+                coherence.ensure_generation(generation)?;
+            }
+            return Ok((value, elapsed));
         }
         if let Some(prefix) = saved.prefix.take()
             && let Some(prior_identity) = prefix.identity()
@@ -307,10 +414,8 @@ where
         result,
         prefix,
     };
-    saved.checksum = saved.checksum()?;
-    super::write_cache_json(&path, &saved)
-        .await
-        .map_other_context(format!("save table summary {}", path.display()))?;
+    _ = usage.attach_schema(&mut saved)?;
+    saved.write(&path).await?;
     coherence.ensure_generation(generation)?;
     Ok((value, elapsed))
 }

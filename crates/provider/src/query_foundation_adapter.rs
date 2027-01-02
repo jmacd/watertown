@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -41,7 +41,6 @@ use tinyfs::{
 };
 
 use crate::TinyFsPathBuilder;
-use crate::cache_identity::Recipe;
 
 mod pages;
 mod sql;
@@ -329,7 +328,7 @@ pub async fn capture_tinyfs_snapshot(
     if let Some(state) = &coherence {
         state.ensure_open().map_err(external_error)?;
     }
-    let chunks = with_index(context, file_id, event_time.as_ref(), |index| {
+    let chunks = with_index(context, file_id, event_time.as_ref(), None, |index| {
         index.chunks(
             context,
             file_id,
@@ -367,7 +366,7 @@ pub async fn latest_tinyfs_by_event_time(
         .map(|(state, generation)| state.begin_query(generation))
         .transpose()
         .map_err(external_error)?;
-    let rows = with_index(context, file_id, Some(&event_time), |index| {
+    let rows = with_index(context, file_id, Some(&event_time), None, |index| {
         index.latest(context, file_id, schema.clone(), &event_time, window)
     })
     .await?;
@@ -383,6 +382,7 @@ async fn with_index<T, F: Future<Output = Result<Option<T>>>>(
     context: &ProviderContext,
     file_id: FileID,
     event_time: Option<&EventTimeContract>,
+    sql_schema: Option<&SchemaRef>,
     mut read: impl FnMut(Footers) -> F,
 ) -> Result<T> {
     for rebuild in [false, true] {
@@ -396,12 +396,9 @@ async fn with_index<T, F: Future<Output = Result<Option<T>>>>(
             crate::version_cache::table_leaf_summary::<Footers>(
                 context,
                 file_id,
-                Recipe::EventTimeIndex.name(),
-                &(
-                    Recipe::EventTimeIndex.identity(),
-                    pages::PAGE_SIZE,
-                    contract.column(),
-                ),
+                contract.column(),
+                pages::PAGE_SIZE,
+                sql_schema,
                 rebuild,
                 async |previous, current| {
                     if let (Some((mut saved, prior)), Some(identity)) = (previous, current) {
@@ -775,10 +772,7 @@ fn parquet_event_time_bounds(
             "TinyFS Parquet schema is missing event-time column '{event_time}'"
         ))
     })?;
-    if !matches!(
-        schema.field(field_index).data_type(),
-        DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _)
-    ) {
+    if !EventTimeContract::supports(schema.field(field_index).data_type()) {
         return Err(DataFusionError::Plan(format!(
             "TinyFS Parquet event-time column '{event_time}' has unsupported type {}",
             schema.field(field_index).data_type()
@@ -797,6 +791,7 @@ fn external_error(error: impl std::error::Error + Send + Sync + 'static) -> Data
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_identity::Recipe;
     use tinyfs::arrow::ParquetExt;
 
     #[tokio::test]

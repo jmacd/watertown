@@ -733,7 +733,14 @@ async fn sql_time_windows_keep_ties_filters_and_projection() -> anyhow::Result<(
         let tx = ship.begin_read(&meta).await?;
         let id = tx.root().await?.get_node_path(name).await?.id();
         let context = tx.provider_context()?;
+        metrics.reset();
         let table = provider::create_listing_table_provider(id, &context).await?;
+        let discovery = metrics.snapshot();
+        assert_eq!(
+            files_read(&discovery, id.node_id()),
+            if cold { 4 } else { 0 },
+            "provider discovery: {discovery:?}"
+        );
         let session = &context.datafusion_session;
         let binding = provider::TemporaryTable::register(session, "pressure", table)?;
         let query = async {
@@ -763,7 +770,53 @@ async fn sql_time_windows_keep_ties_filters_and_projection() -> anyhow::Result<(
         }.await;
         binding.finish_with(query, datafusion::error::DataFusionError::Execution)?;
         _ = tx.commit().await?;
+        if cold {
+            let tx = ship.begin_write(&meta).await?;
+            tx.root()
+                .await?
+                .write_file_path_from_slice("/unrelated", b"change")
+                .await?;
+            _ = tx.commit().await?;
+        }
     }
+
+    let mut ship = Ship::open_pond(&path).await?;
+    let tx = ship.begin_write(&meta).await?;
+    let root = tx.root().await?;
+    let id = root.get_node_path(name).await?.id();
+    let context = tx.provider_context()?;
+    let old = provider::create_listing_table_provider(id, &context).await?;
+    let old = context.datafusion_session.read_table(old)?;
+    let extra = record_batch!(
+        ("producer_seq", Int64, [5]),
+        ("timestamp", Int64, [3000]),
+        ("active", Boolean, [false]),
+        ("new_field", Int64, [42])
+    )?;
+    _ = root.write_series_from_batch(name, &extra, None).await?;
+
+    assert!(
+        old.collect().await.is_err(),
+        "a reopened provider must go stale"
+    );
+    let pending = provider::create_listing_table_provider(id, &context).await?;
+    assert!(pending.schema().field_with_name("new_field").is_ok());
+    _ = tx.commit().await?;
+    let tx = ship.begin_read(&meta).await?;
+    let context = tx.provider_context()?;
+    let grown = provider::create_listing_table_provider(id, &context).await?;
+    assert!(grown.schema().field_with_name("new_field").is_ok());
+    let rows = context
+        .datafusion_session
+        .read_table(grown)?
+        .filter(datafusion::prelude::col("timestamp").gt(datafusion::prelude::lit(2000_i64)))?
+        .collect()
+        .await?;
+    assert_eq!(
+        arrow::compute::concat_batches(&extra.schema(), &rows)?,
+        extra
+    );
+    _ = tx.commit().await?;
     Ok(())
 }
 

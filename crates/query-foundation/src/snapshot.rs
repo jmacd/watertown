@@ -40,6 +40,15 @@ impl EventTimeContract {
     pub fn column(&self) -> &str {
         &self.column
     }
+
+    /// Physical columns whose native values can be compared to range endpoints.
+    #[must_use]
+    pub fn supports(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _)
+        )
+    }
 }
 
 /// Verify that a selected occurrence is present in the snapshot that supplied
@@ -334,10 +343,7 @@ pub(crate) fn validate_event_time(
             event_time.column()
         ))
     })?;
-    if !matches!(
-        field.data_type(),
-        DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _)
-    ) {
+    if !EventTimeContract::supports(field.data_type()) {
         return Err(DataFusionError::Plan(format!(
             "event-time column '{}' has unsupported type {}",
             event_time.column(),

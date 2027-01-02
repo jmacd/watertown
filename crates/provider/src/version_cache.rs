@@ -64,8 +64,8 @@ use tinyfs::{FileID, FileVersionInfo, ProviderContext};
 
 mod summary;
 pub use crate::cache_identity::Recipe;
-pub(crate) use summary::table_leaf_summary;
 pub use summary::{Fold, SummaryWork, incremental_table_summary, table_summary};
+pub(crate) use summary::{saved_sql_schema, table_leaf_summary};
 
 type Result<T> = std::result::Result<T, crate::error::Error>;
 

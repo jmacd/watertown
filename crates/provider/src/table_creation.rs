@@ -213,9 +213,9 @@ pub async fn create_table_provider(
     create_provider(file_id, context, options, None).await
 }
 
-/// A summary owns its exact membership. A suffix must never enter the
-/// transaction's all-versions provider cache or reuse an entry from it.
-pub(crate) async fn summary_provider(
+/// Scan exactly the provided records. A suffix must never enter the
+/// all-versions provider cache, and an unpruned scan must not select itself.
+pub(crate) async fn membership_provider(
     file_id: FileID,
     context: &ProviderContext,
     versions: &[tinyfs::FileVersionInfo],
@@ -274,8 +274,19 @@ async fn create_provider(
         debug!("CACHE BYPASS: explicit inputs, creating fresh TableProvider");
     }
 
+    let can_index = cacheable
+        && file_id.entry_type() == tinyfs::EntryType::TablePhysicalSeries
+        && options.version_selection == VersionSelection::AllVersions
+        && options.bounds == tinyfs::SeriesReadBounds::NONE
+        && context.cache_dir().is_some()
+        && coherence.is_some();
+    let reopened = if can_index {
+        WindowTable::reopen(file_id, context).await?
+    } else {
+        None
+    };
     let mut event_time = None;
-    let selected_versions = if options.additional_urls.is_empty() {
+    let selected_versions = if reopened.is_none() && options.additional_urls.is_empty() {
         let live;
         let latest;
         let versions = match membership {
@@ -289,12 +300,7 @@ async fn create_provider(
             }
             None => {
                 live = LiveVersions::load(context, file_id).await?;
-                if file_id.entry_type() == tinyfs::EntryType::TablePhysicalSeries
-                    && options.version_selection == VersionSelection::AllVersions
-                    && options.bounds == tinyfs::SeriesReadBounds::NONE
-                    && context.cache_dir().is_some()
-                    && coherence.is_some()
-                {
+                if can_index {
                     event_time = WindowTable::common_axis(live.as_slice());
                 }
                 live.as_slice()
@@ -314,82 +320,90 @@ async fn create_provider(
 
     // Use explicit version URLs so DataFusion's list-files cache cannot hide a
     // version completed after an earlier provider was built.
-    let (table_urls, schema_sources, debug_info) = if let Some(versions) = &selected_versions {
-        if versions.is_empty() {
-            return Err(crate::Error::TinyFs(tinyfs::Error::not_found(format!(
-                "No readable versions found for {file_id}"
-            ))));
-        }
-        // Prefer a retained representative of each schema, avoiding historical
-        // footer reads when the hot versions already describe it.
-        let retained_schemas: HashMap<_, _> = versions
-            .iter()
-            .filter(|version| version.retained)
-            .filter_map(|version| {
-                version
+    let table_provider = if let Some(table) = reopened {
+        utilities::pond_trace_event!(
+            "reopened SQL schema from the event-time index for {}",
+            utilities::recording::file = file_id.to_string()
+        );
+        table
+    } else {
+        let (table_urls, schema_sources, debug_info) = if let Some(versions) = &selected_versions {
+            if versions.is_empty() {
+                return Err(crate::Error::TinyFs(tinyfs::Error::not_found(format!(
+                    "No readable versions found for {file_id}"
+                ))));
+            }
+            // Prefer a retained representative of each schema, avoiding historical
+            // footer reads when the hot versions already describe it.
+            let retained_schemas: HashMap<_, _> = versions
+                .iter()
+                .filter(|version| version.retained)
+                .filter_map(|version| {
+                    version
+                        .schema_fingerprint
+                        .as_ref()
+                        .map(|fingerprint| (fingerprint, version))
+                })
+                .collect();
+            let mut table_urls = Vec::new();
+            let mut schema_sources = Vec::new();
+            let mut seen_schemas = HashSet::new();
+            for version in versions {
+                if version.retained {
+                    table_urls.push(ListingTableUrl::parse(&version.url)?);
+                }
+                if let Some(fingerprint) = &version.schema_fingerprint
+                    && !seen_schemas.insert(fingerprint)
+                {
+                    continue;
+                }
+                let representative = version
                     .schema_fingerprint
                     .as_ref()
-                    .map(|fingerprint| (fingerprint, version))
-            })
-            .collect();
-        let mut table_urls = Vec::new();
-        let mut schema_sources = Vec::new();
-        let mut seen_schemas = HashSet::new();
-        for version in versions {
-            if version.retained {
-                table_urls.push(ListingTableUrl::parse(&version.url)?);
+                    .and_then(|fingerprint| retained_schemas.get(fingerprint).copied())
+                    .unwrap_or(version);
+                schema_sources.push(ListingTableUrl::parse(&representative.url)?);
+                if representative.scope.is_some() {
+                    _ = schema_records.insert(representative.record);
+                }
             }
-            if let Some(fingerprint) = &version.schema_fingerprint
-                && !seen_schemas.insert(fingerprint)
-            {
-                continue;
+
+            let debug_info = format!("{} explicit version URL(s)", table_urls.len());
+            (table_urls, schema_sources, debug_info)
+        } else {
+            // Multiple URLs provided via options - use only the provided URLs, not the default pattern
+            let mut table_urls = Vec::new();
+
+            // Add only the additional URLs (no default pattern when explicit URLs are provided)
+            for url_str in &options.additional_urls {
+                table_urls.push(ListingTableUrl::parse(url_str)?);
             }
-            let representative = version
-                .schema_fingerprint
-                .as_ref()
-                .and_then(|fingerprint| retained_schemas.get(fingerprint).copied())
-                .unwrap_or(version);
-            schema_sources.push(ListingTableUrl::parse(&representative.url)?);
-            if representative.scope.is_some() {
-                _ = schema_records.insert(representative.record);
-            }
+
+            let urls_str: Vec<String> = table_urls.iter().map(|u| u.to_string()).collect();
+            let schema_sources = table_urls.clone();
+            (
+                table_urls,
+                schema_sources,
+                format!("multiple URLs: [{}]", urls_str.join(", ")),
+            )
+        };
+
+        debug!("Creating table provider with {debug_info}");
+
+        // Merge the logical schema before restricting the data files. Bounds
+        // select rows, not columns; explicit version selection still scopes both.
+        let config =
+            listing_config_with_merged_schema(context, table_urls, &schema_sources).await?;
+        let table: Arc<dyn TableProvider> = Arc::new(ListingTable::try_new(config)?);
+        match event_time {
+            Some(contract) => WindowTable::wrap(file_id, context, contract, table),
+            None => table,
         }
-
-        let debug_info = format!("{} explicit version URL(s)", table_urls.len());
-        (table_urls, schema_sources, debug_info)
-    } else {
-        // Multiple URLs provided via options - use only the provided URLs, not the default pattern
-        let mut table_urls = Vec::new();
-
-        // Add only the additional URLs (no default pattern when explicit URLs are provided)
-        for url_str in &options.additional_urls {
-            table_urls.push(ListingTableUrl::parse(url_str)?);
-        }
-
-        let urls_str: Vec<String> = table_urls.iter().map(|u| u.to_string()).collect();
-        let schema_sources = table_urls.clone();
-        (
-            table_urls,
-            schema_sources,
-            format!("multiple URLs: [{}]", urls_str.join(", ")),
-        )
     };
-
-    debug!("Creating table provider with {debug_info}");
-
-    // Merge the logical schema before restricting the data files. Bounds
-    // select rows, not columns; explicit version selection still scopes both.
-    let config_with_schema =
-        listing_config_with_merged_schema(context, table_urls, &schema_sources).await?;
     if let (Some(coherence), Some(generation)) = (&coherence, provider_generation) {
         coherence.ensure_generation(generation)?;
     }
 
-    let mut table_provider: Arc<dyn TableProvider> =
-        Arc::new(ListingTable::try_new(config_with_schema)?);
-    if let Some(contract) = event_time {
-        table_provider = WindowTable::wrap(file_id, context, contract, table_provider);
-    }
     let table_provider =
         tinyfs::coherent_table_provider(table_provider, coherence, provider_generation);
     let table_provider = utilities::recording::resolved_provider(
@@ -424,7 +438,7 @@ async fn create_provider(
         }
     }
 
-    log::debug!("[LIST] CREATED TableProvider: file_id={file_id}, urls={debug_info}");
+    log::debug!("[LIST] CREATED TableProvider: file_id={file_id}");
 
     // Cache the result (only for simple cases without additional_urls)
     if cacheable {
