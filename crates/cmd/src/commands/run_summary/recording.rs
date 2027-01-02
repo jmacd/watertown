@@ -4,6 +4,7 @@
 
 use crate::common::failure::{ABORTED, diagnostic};
 use sprintr_prototype::{Instrument, attributes, info, span};
+pub(crate) use utilities::recording::run_factory as factory;
 use utilities::recording::{active, span_role};
 
 attributes! {
@@ -13,8 +14,6 @@ attributes! {
     pub(super) step: str = "watertown.run.step";
     /// Result of the command, independent of recording success
     outcome: result = "watertown.run.outcome";
-    /// Registered factory implementation
-    pub(crate) factory: str = "watertown.run.factory";
     /// Stage of a pond-backed run
     pub(super) phase: str = "watertown.run.phase";
     /// Wall time spent in this stage, in microseconds
@@ -72,7 +71,68 @@ pub(super) fn resolved_factory(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sprintr_prototype::{Argument, Logger, Message, reason};
+    use crate::commands::run_summary::RunWork;
+    use sprintr_prototype::{
+        Argument, GlobalRecordRef, Logger, Message, Renderer, context, reason,
+    };
+
+    #[test]
+    fn explicit_factory_links_the_pond_attempt_only_on_its_span_start() -> anyhow::Result<()> {
+        let mut logger = Logger::new(Vec::new());
+        logger.start()?;
+        let begin = logger.with_default(|| {
+            let root = span!("pond");
+            root.in_scope(|| {
+                let begin = GlobalRecordRef {
+                    guid: utilities::recording::execution_guid(),
+                    record: context!("begin").origin().unwrap(),
+                };
+                for attempt in [Some(begin), None] {
+                    futures::executor::block_on(
+                        async { info!("inside factory") }.in_factory("logfile-ingest", attempt),
+                    );
+                }
+                begin
+            })
+        });
+        let mut reader = Renderer::default();
+        let mut calls = Vec::new();
+        let mut members = Vec::new();
+        for event in
+            serde_json::Deserializer::from_slice(&logger.into_inner()).into_iter::<Message>()
+        {
+            let event = event?;
+            _ = reader.render(&event)?;
+            let statement = reader.statement(event.attrs["log.statement"]).unwrap();
+            let link = statement
+                .refs
+                .iter()
+                .find_map(|r| r.get("watertown.transaction"));
+            if statement
+                .refs
+                .iter()
+                .any(|r| r.contains_key("watertown.run.factory"))
+            {
+                calls.push((
+                    event.address()?.unwrap(),
+                    link.map(|b| event.args[b.argument].clone()),
+                ));
+            } else if statement.msg == "inside factory" {
+                assert!(link.is_none() && !event.context.contains_key("watertown.transaction"));
+                members.push(event.span_links()?.unwrap().current.address);
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(members, [calls[0].0, calls[1].0]);
+        assert_eq!(
+            calls[0].1,
+            Some(Argument::Reference {
+                target: begin.to_string()
+            })
+        );
+        assert_eq!(calls[1].1, None);
+        Ok(())
+    }
 
     #[test]
     fn aborted_run_links_the_original_diagnostic_and_returns_the_steward_error() {

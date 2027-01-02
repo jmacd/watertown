@@ -10,7 +10,18 @@ use utilities::sprintr::{Argument, GlobalRecordRef, Logger, Message, Renderer, s
 
 struct Row {
     address: Argument,
+    span_start: Option<Argument>,
     fields: BTreeMap<String, Argument>,
+}
+
+fn reference(record: utilities::sprintr::RecordAddress) -> Argument {
+    Argument::Reference {
+        target: GlobalRecordRef {
+            guid: utilities::recording::execution_guid(),
+            record,
+        }
+        .to_string(),
+    }
 }
 
 fn record(work: impl Future<Output = Result<()>>) -> Result<Vec<Row>> {
@@ -34,18 +45,17 @@ fn record(work: impl Future<Output = Result<()>>) -> Result<Vec<Row>> {
             .flatten()
             .map(|(name, binding)| (name.clone(), event.args[binding.argument].clone()))
             .collect();
-        if fields
-            .keys()
-            .any(|k| k.starts_with("watertown.transaction"))
-        {
-            let origin = GlobalRecordRef {
-                guid: utilities::recording::execution_guid(),
-                record: event.address()?.expect("addressed transaction event"),
-            };
+        if fields.keys().any(|k| {
+            k.starts_with("watertown.transaction")
+                || k == "watertown.run.factory"
+                || k == "watertown.ingest.decision"
+        }) {
+            assert!(!event.context.contains_key("watertown.transaction"));
             rows.push(Row {
-                address: Argument::Reference {
-                    target: origin.to_string(),
-                },
+                address: reference(event.address()?.expect("addressed transaction event")),
+                span_start: event
+                    .span_links()?
+                    .map(|links| reference(links.current.address)),
                 fields,
             });
         }
@@ -55,6 +65,82 @@ fn record(work: impl Future<Output = Result<()>>) -> Result<Vec<Row>> {
 
 fn text(value: &str) -> Argument {
     Argument::String(value.to_owned())
+}
+
+#[test]
+fn sibling_factory_spans_distinguish_attempts_with_the_same_sequence() -> Result<()> {
+    let rows = record(async {
+        let dir = tempfile::tempdir()?;
+        let mut ship = Ship::create_pond(&dir.path().join("pond"), "test").await?;
+        let tx = ship
+            .begin_write(&PondUserMetadata::new(vec!["test".into()]))
+            .await?;
+        let root = tx.root().await?;
+        _ = root.create_dir_all("/system/run").await?;
+        for name in ["first", "second"] {
+            let input = dir.path().join(name);
+            _ = root
+                .create_dynamic_path(
+                    format!("/system/run/{name}"),
+                    tinyfs::EntryType::FileDynamic,
+                    "logfile-ingest",
+                    format!(
+                        "archived_pattern: '{}.*'\nactive_pattern: '{}'\npond_path: /{name}\n",
+                        input.display(),
+                        input.display()
+                    )
+                    .into_bytes(),
+                )
+                .await?;
+        }
+        _ = tx.commit().await?;
+        Ok(())
+    })?;
+    let children: Vec<_> = rows
+        .iter()
+        .filter(|r| r.fields.contains_key("watertown.transaction.parent"))
+        .collect();
+    assert_eq!(children.len(), 2);
+    assert_eq!(
+        children[0].fields["watertown.transaction.sequence"],
+        children[1].fields["watertown.transaction.sequence"]
+    );
+    let decisions: Vec<_> = rows
+        .iter()
+        .filter(|r| r.fields.contains_key("watertown.ingest.decision"))
+        .collect();
+    assert_eq!(decisions.len(), 2);
+    for (index, name) in ["first", "second"].into_iter().enumerate() {
+        let destination = text(&format!("/{name}"));
+        let decision = decisions
+            .iter()
+            .find(|r| r.fields.get("watertown.ingest.destination") == Some(&destination))
+            .expect("decision for this input");
+        assert!(!decision.fields.contains_key("watertown.transaction"));
+        let invocation = rows
+            .iter()
+            .find(|r| Some(&r.address) == decision.span_start.as_ref())
+            .expect("decision belongs to a recorded invocation");
+        assert_eq!(
+            invocation.fields["watertown.run.factory"],
+            text("logfile-ingest")
+        );
+        assert_eq!(
+            invocation.fields["watertown.file.path"],
+            text(&format!("/system/run/{name}"))
+        );
+        let ordinal = Argument::Unsigned(index as u64 + 1);
+        let child = children
+            .iter()
+            .find(|r| r.fields["watertown.post_commit.execution_sequence"] == ordinal)
+            .expect("child attempt for this queue entry");
+        assert_eq!(invocation.fields["watertown.transaction"], child.address);
+        assert_eq!(
+            invocation.fields["watertown.post_commit.execution_sequence"],
+            ordinal
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -146,6 +232,14 @@ fn failed_dispatch_preserves_parent_and_child_commit_evidence() -> Result<()> {
             )
             .await?;
         _ = create_file_path(&root, "/system/run/plain", b"not a factory").await?;
+        _ = root
+            .create_dynamic_path(
+                "/system/run/20-reader",
+                tinyfs::EntryType::FileDynamic,
+                "test-executor",
+                b"message: read-only\nfail: true\n".to_vec(),
+            )
+            .await?;
         _ = create_file_path(&root, "/sys/remotes/broken.yaml", b"[").await?;
         let error = tx.commit().await.expect_err("both dispatches must fail");
         assert!(error.to_string().contains("broken.yaml"), "{error}");
@@ -178,6 +272,17 @@ fn failed_dispatch_preserves_parent_and_child_commit_evidence() -> Result<()> {
         rows[child].address
     );
     assert_eq!(&rows[factory].fields["watertown.transaction"], parent);
+    let reader = rows
+        .iter()
+        .find(|r| r.fields.get("watertown.run.factory") == Some(&text("test-executor")))
+        .expect("read-only factory invocation");
+    assert_eq!(reader.span_start.as_ref(), Some(&reader.address));
+    assert_eq!(&reader.fields["watertown.transaction"], parent);
+    assert_eq!(reader.fields["watertown.post_commit.access"], text("read"));
+    assert_eq!(
+        reader.fields["watertown.post_commit.execution_sequence"],
+        Argument::Unsigned(2)
+    );
     assert_eq!(
         rows[factory].fields["watertown.post_commit.execution_sequence"],
         rows[child].fields["watertown.post_commit.execution_sequence"]

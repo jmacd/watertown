@@ -175,7 +175,7 @@ async fn run_host_command(
         factory_context,
         execution_context,
     };
-    invocation.execute().await?;
+    invocation.execute(None).await?;
 
     _ = tx.commit().await?;
     debug!("[OK] Host factory execution complete");
@@ -207,6 +207,9 @@ async fn run_pond_command(
     };
     phases.enter("setup");
 
+    let begin = tx
+        .as_pond()
+        .and_then(steward::StewardTransactionGuard::recorded_begin);
     let result = prepare_factory(
         &mut tx,
         config_path,
@@ -218,7 +221,7 @@ async fn run_pond_command(
     .in_span("prepare factory")
     .and_then(|invocation| {
         phases.enter("factory");
-        invocation.execute()
+        invocation.execute(begin)
     })
     .await;
     if let Err(error) = result {
@@ -244,7 +247,7 @@ struct Invocation {
 }
 
 impl Invocation {
-    async fn execute(self) -> Result<()> {
+    async fn execute(self, begin: Option<sprintr_prototype::GlobalRecordRef>) -> Result<()> {
         let name = &self.factory_name;
         FactoryRegistry::execute::<FactoryError>(
             name,
@@ -252,7 +255,7 @@ impl Invocation {
             self.factory_context,
             self.execution_context,
         )
-        .in_factory(name)
+        .in_factory(name, begin)
         .await
         .inspect_err(|error| {
             error!("Factory '{name}' execution error: {error}");

@@ -109,12 +109,21 @@ data result: `read`, `unchanged`, `committed`, `aborted`, `failed` or
 `dropped`. A committed Delta version is durable even if later bookkeeping
 or publication fails.
 
+To attribute work to a factory, follow the event's span and its parents
+to the nearest span start with `watertown.run.factory`. Follow
+`watertown.transaction` **on that start** to the owning attempt. The
+factory's events inherit the scope through their span IDs; a reference
+on an individual event describes a separate relationship. A host-only
+run has no pond transaction.
+
 Read `watertown.post_commit.factories` and `watertown.post_commit.remotes`
 on the same dispatch record. A no-change write can retry publication
 without running factories. An automatic factory's child write links to
 the parent's begin record through `watertown.transaction.parent`; match
 `watertown.post_commit.execution_sequence` within that parent to see the
-factory result separately from the child's data result.
+factory result separately from the child's data result. A read-only
+post-commit factory uses the dispatching commit's snapshot and links to
+that parent directly. A pre-commit hook uses the producer's open write.
 
 For repeated work, start with the decision and check the resulting work:
 

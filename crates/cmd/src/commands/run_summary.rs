@@ -31,12 +31,22 @@ pub(super) trait RunWork: Future + Sized {
         utilities::pond_trace_await!(self, "{}", recording::step = name)
     }
 
-    async fn in_factory(self, name: &str) -> Self::Output {
-        utilities::pond_trace_await!(
-            self,
-            "execute factory {}",
-            recording::factory = recording::registered_name(name)
-        )
+    async fn in_factory(
+        self,
+        name: &str,
+        begin: Option<sprintr_prototype::GlobalRecordRef>,
+    ) -> Self::Output {
+        utilities::recording::trace_work(self, &utilities::recording::operation, || {
+            let name = recording::registered_name(name);
+            match begin {
+                Some(start) => {
+                    sprintr_prototype::span!("execute factory {}", recording::factory = name;
+                    utilities::recording::transaction = start)
+                }
+                None => sprintr_prototype::span!("execute factory {}", recording::factory = name),
+            }
+        })
+        .await
     }
 }
 

@@ -4,9 +4,13 @@
 
 //! Link decisions to the accepted begin record, not to a reusable write sequence.
 
+use super::StewardTransactionGuard;
 use crate::{ControlTable, PondTxnMetadata, TransactionType};
 use utilities::{
-    recording::{active, best_effort, execution_guid},
+    recording::{
+        active, best_effort, execution_guid, file_path, operation, run_factory, trace_work,
+        transaction,
+    },
     sprintr::{self, GlobalRecordRef, context, info},
 };
 
@@ -19,8 +23,6 @@ sprintr::attributes! {
     sequence: u64 = "watertown.transaction.sequence";
     /// Delta version returned by a changed write
     delta_version: u64 = "watertown.transaction.delta_version";
-    /// Begin record for the transaction making this decision
-    transaction: entity(sprintr::schema::log_record) = "watertown.transaction";
     /// Begin record of the write that dispatched this factory
     parent: entity(sprintr::schema::log_record) = "watertown.transaction.parent";
     /// Pending records before writing reserved nodes
@@ -55,6 +57,14 @@ sprintr::attributes! {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Trace(Option<GlobalRecordRef>);
+
+impl StewardTransactionGuard<'_> {
+    /// The accepted begin record for this attempt, independent of sequence reuse.
+    #[must_use]
+    pub fn recorded_begin(&self) -> Option<GlobalRecordRef> {
+        self.trace.0
+    }
+}
 
 impl Trace {
     pub(super) fn begin(
@@ -168,6 +178,43 @@ impl Trace {
         });
     }
 
+    pub(super) fn pre_commit_work<F: Future>(
+        self,
+        name: &str,
+        hook: &str,
+        work: F,
+    ) -> impl Future<Output = F::Output> {
+        trace_work(work, &operation, move || {
+            let path = format!("/system/precommit/{hook}");
+            match self.0 {
+                Some(start) => sprintr::span!("pre-commit factory {}", run_factory = name;
+                    transaction = start, file_path = path),
+                None => {
+                    sprintr::span!("pre-commit factory {}", run_factory = name; file_path = path)
+                }
+            }
+        })
+    }
+
+    pub(super) fn post_commit_work<F: Future>(
+        self,
+        index: i64,
+        name: &str,
+        path: &str,
+        mode: provider::PostCommitAccess,
+        work: F,
+    ) -> impl Future<Output = F::Output> {
+        trace_work(work, &operation, move || {
+            let mode = Self::access_name(mode);
+            match self.0 {
+                Some(start) => sprintr::span!("execute factory {}", run_factory = name;
+                    transaction = start, ordinal = index as u64, file_path = path, access = mode),
+                None => sprintr::span!("execute factory {}", run_factory = name;
+                    ordinal = index as u64, file_path = path, access = mode),
+            }
+        })
+    }
+
     pub(super) fn factory(
         self,
         index: i64,
@@ -179,21 +226,25 @@ impl Trace {
         self.record(|start| {
             info!("post-commit factory {} ({}) {}",
                 factory = name,
-                access = match mode {
-                    provider::PostCommitAccess::ReadOnly => "read",
-                    provider::PostCommitAccess::ReadWrite => "write",
-                },
+                access = Self::access_name(mode),
                 factory_result = result;
                 transaction = start, ordinal = index as u64,
-                utilities::recording::file_path = path
+                file_path = path
             );
         });
+    }
+
+    fn access_name(mode: provider::PostCommitAccess) -> &'static str {
+        match mode {
+            provider::PostCommitAccess::ReadOnly => "read",
+            provider::PostCommitAccess::ReadWrite => "write",
+        }
     }
 
     pub(super) fn skipped_factory(self, path: &str, reason: &str) {
         self.record(|start| {
             info!("skipped post-commit factory {}: {}",
-                utilities::recording::file_path = path, factory_result = reason;
+                file_path = path, factory_result = reason;
                 transaction = start);
         });
     }

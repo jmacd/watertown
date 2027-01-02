@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 sprintr_prototype::attributes! {
+    /// Registered factory implementation
+    pub run_factory: str = "watertown.run.factory";
+    /// Begin record of the transaction responsible for this work
+    pub transaction: entity(sprintr_prototype::schema::log_record) = "watertown.transaction";
     /// Resolution of the output time bucket, in seconds
     pub resolution: u64 = "watertown.rollup.resolution_seconds";
     /// Input to this level: original sources or the next-finer level

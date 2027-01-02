@@ -10,6 +10,7 @@ use tinyfs::{EntryType, FileID, WD};
 
 pub(super) struct Hook {
     name: String,
+    factory: &'static str,
     id: FileID,
     config: serde_json::Value,
     execute: PreCommitFn,
@@ -77,6 +78,7 @@ impl StewardTransactionGuard<'_> {
             })?;
             self.pre_commit_hooks.push(Hook {
                 name: name.to_owned(),
+                factory: descriptor.name,
                 id,
                 config,
                 execute,
@@ -96,7 +98,9 @@ impl StewardTransactionGuard<'_> {
                 self.control_table.pond_metadata().clone(),
             )
             .with_txn_seq(self.txn_meta.txn_seq);
-            (hook.execute)(hook.config, context, hook.evaluation_time)
+            let work = async { (hook.execute)(hook.config, context, hook.evaluation_time).await };
+            self.trace
+                .pre_commit_work(hook.factory, &hook.name, work)
                 .await
                 .and_then(|()| coherence.ensure_quiescent())
                 .map_err(|error| {

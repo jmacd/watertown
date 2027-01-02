@@ -420,13 +420,23 @@ impl PostCommit<'_> {
         let factory_context = self.factory_context(discovery_tx, config)?;
         let expanded_config =
             Self::expand_post_commit_config(&config.config_path, &config.config_bytes)?;
-        let result = FactoryRegistry::execute::<tlogfs::TLogFSError>(
+        let work = FactoryRegistry::execute::<tlogfs::TLogFSError>(
             &config.factory_name,
             &expanded_config,
             factory_context,
             ExecutionContext::control_reader(vec![mode]),
-        )
-        .await;
+        );
+        // Readers share the dispatching commit's snapshot and have no child write.
+        let result = self
+            .trace
+            .post_commit_work(
+                execution_seq,
+                &config.factory_name,
+                &config.config_path,
+                PostCommitAccess::ReadOnly,
+                work,
+            )
+            .await;
         let duration_ms = factory_start.elapsed().as_millis() as i64;
         let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
         let record_result = self
@@ -523,13 +533,21 @@ impl PostCommit<'_> {
         let expanded_config =
             Self::expand_post_commit_config(&config.config_path, &config.config_bytes)
                 .inspect_err(|_| trace.stopped("dropped", "factory_setup"))?;
-        let result = FactoryRegistry::execute(
+        let work = FactoryRegistry::execute(
             &config.factory_name,
             &expanded_config,
             factory_context,
             ExecutionContext::control_writer(vec![mode]),
-        )
-        .await;
+        );
+        let result = trace
+            .post_commit_work(
+                execution_seq,
+                &config.factory_name,
+                &config.config_path,
+                PostCommitAccess::ReadWrite,
+                work,
+            )
+            .await;
 
         self.finish_factory_write(
             factory_tx,
