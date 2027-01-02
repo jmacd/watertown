@@ -15,7 +15,6 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, SortExpr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
-use object_store::ObjectStoreExt;
 
 use crate::metrics::ChunkPruningMetrics;
 use crate::snapshot::{ChunkDescriptor, DatasetSnapshot};
@@ -98,10 +97,7 @@ impl TableProvider for ChunkTableProvider {
 
         let mut objects = Vec::with_capacity(selected.len());
         for chunk in &selected {
-            let object = chunk.object_url().await?;
-            let store = state.runtime_env().object_store(object.object_store())?;
-            _ = store.head(object.prefix()).await?;
-            objects.push(object);
+            objects.push(chunk.scan_url(state).await?);
         }
 
         let format = ParquetFormat::default().with_enable_pruning(true);

@@ -42,7 +42,8 @@ impl EventTimeContract {
     }
 }
 
-/// Resolve a selected occurrence in the snapshot that supplied its metadata.
+/// Verify that a selected occurrence is present in the snapshot that supplied
+/// its metadata, returning its exact URL. A missing object must be an error.
 #[async_trait]
 pub trait ObjectResolver: Send + Sync {
     async fn resolve(&self, chunk: &ChunkDescriptor) -> Result<ListingTableUrl>;
@@ -147,6 +148,22 @@ impl ChunkDescriptor {
                 Ok(url)
             }
         }
+    }
+
+    pub(crate) async fn scan_url(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+    ) -> Result<ListingTableUrl> {
+        use object_store::ObjectStoreExt;
+
+        let url = self.object_url().await?;
+        // A deferred lookup already checked this record. A bare URL still
+        // needs an existence check before ListingTable can treat it as empty.
+        if matches!(self.object, ObjectDescriptor::Exact(_)) {
+            let store = state.runtime_env().object_store(url.object_store())?;
+            _ = store.head(url.prefix()).await?;
+        }
+        Ok(url)
     }
 
     fn validate_url(&self, url: &ListingTableUrl) -> Result<()> {

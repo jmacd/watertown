@@ -298,6 +298,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn resolving_a_selected_chunk_checks_presence_once() -> Result<()> {
+        use crate::snapshot::ObjectResolver;
+        use datafusion::datasource::listing::ListingTableUrl;
+
+        struct Checked {
+            store: Arc<InstrumentedObjectStore>,
+            url: ListingTableUrl,
+        }
+
+        #[async_trait]
+        impl ObjectResolver for Checked {
+            async fn resolve(&self, _: &ChunkDescriptor) -> Result<ListingTableUrl> {
+                _ = self.store.head(self.url.prefix()).await?;
+                Ok(self.url.clone())
+            }
+        }
+
+        let batch = RecordBatch::try_from_iter([(
+            "ts",
+            Arc::new(arrow::array::Int64Array::from(vec![7])) as arrow::array::ArrayRef,
+        )])?;
+        let fixture = FoundationFixture::new(batch.schema());
+        let ctx = fixture.context()?;
+        let name = "tables/checked.parquet";
+        _ = fixture.put_parquet(name, &[batch], 1).await?;
+        let resolver = Checked {
+            store: fixture.store.clone(),
+            url: fixture.object_url(name)?,
+        };
+        for object in [
+            fixture.object_descriptor(name)?,
+            ObjectDescriptor::Deferred(Arc::new(resolver)),
+        ] {
+            fixture.metrics.reset();
+            let chunk = ChunkDescriptor::new("checked", 0, object, fixture.schema.clone(), 1, None);
+            _ = chunk.scan_url(&ctx.state()).await?;
+            assert_eq!(fixture.metrics.snapshot().metadata_calls, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unordered_commit_listing_preserves_gaps_and_errors() -> object_store::Result<()> {
         let commit = |v| ObjectMeta {
             location: Path::from(format!("_delta_log/{v:020}.json")),
